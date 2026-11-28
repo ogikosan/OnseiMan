@@ -294,11 +294,14 @@ async fn main() {
     let overlay = Arc::new(RecordingOverlay::start());
 
     // バックグラウンドでサーバーの生死確認＋トレイ色を状態に合わせる＋マイク待機（keep_mic_open）
+    // マイク待機より先にサーバー確認を済ませ、管理画面を開いた直後から ai_available 等を参照できるようにする
     {
         let ctx_health = ctx.clone();
         let tray_health = Arc::clone(&tray);
         thread::spawn(move || {
             let cfg = ctx_health.config.lock().unwrap().clone();
+            let _ = ctx_health.transcriber.check_server_health(&cfg);
+            restore_idle_tray(&ctx_health, &tray_health);
             if cfg.keep_mic_open {
                 let mic = cfg.microphone.as_ref().and_then(|v| v.as_str());
                 match warm_mic(mic) {
@@ -309,8 +312,6 @@ async fn main() {
                     Err(e) => append_log(&ctx_health.root_dir, &format!("マイク待機失敗: {e}")),
                 }
             }
-            let _ = ctx_health.transcriber.check_server_health(&cfg);
-            restore_idle_tray(&ctx_health, &tray_health);
         });
     }
 

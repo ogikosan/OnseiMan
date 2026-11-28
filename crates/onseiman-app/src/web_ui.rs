@@ -62,7 +62,9 @@ fn write_json_obj(path: &FsPath, obj: &Map<String, Value>) -> Result<(), String>
 }
 
 use crate::chatgpt_auth;
-use crate::discovery::{find_llm_servers, find_servers};
+use crate::discovery::{
+    asr_servers_to_llm_candidates, find_llm_servers, find_servers, merge_llm_discovery,
+};
 use crate::pipeline::format_utterance_with_root;
 use crate::transcriber::HybridTranscriber;
 
@@ -455,6 +457,22 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
     } else {
         cfg.recognition_place.as_str()
     };
+    let mut server_info = ctx.transcriber.server_info_snapshot();
+    if cfg.uses_servers() && !cfg.server_urls.is_empty() {
+        let trans = Arc::clone(&ctx.transcriber);
+        let cfg_check = cfg.clone();
+        if server_info.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = trans.check_server_health(&cfg_check);
+            })
+            .await;
+            server_info = ctx.transcriber.server_info_snapshot();
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let _ = trans.check_server_health(&cfg_check);
+            });
+        }
+    }
 
     json_no_store(
         StatusCode::OK,
@@ -492,7 +510,7 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "preferred_server": cfg.preferred_server,
             "recognition_place": place,
             "local_fallback": cfg.local_fallback,
-            "server_info": ctx.transcriber.server_info_snapshot(),
+            "server_info": server_info,
             "dict_share": if matches!(cfg.dict_share.as_str(), "server" | "folder") { cfg.dict_share.as_str() } else { "" },
             "dict_share_folder": cfg.dict_share_folder,
             "dict_share_name": cfg.dict_share_name,
@@ -1629,7 +1647,16 @@ async fn post_find_llm_servers(State(ctx): State<Arc<AppContext>>) -> Response {
         )
     };
     let servers = tokio::task::spawn_blocking(move || {
-        find_llm_servers(&llm_url, &server_urls, &server_names)
+        let (direct, asr) = std::thread::scope(|s| {
+            let h_direct = s.spawn(|| find_llm_servers(&llm_url, &server_urls, &server_names));
+            let h_asr = s.spawn(|| find_servers(&server_urls));
+            (
+                h_direct.join().unwrap_or_default(),
+                h_asr.join().unwrap_or_default(),
+            )
+        });
+        let server_ai = asr_servers_to_llm_candidates(&asr, &server_names);
+        merge_llm_discovery(server_ai, direct)
     })
     .await
     .unwrap_or_default();

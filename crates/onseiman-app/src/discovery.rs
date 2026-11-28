@@ -49,6 +49,8 @@ pub struct DiscoveredLlmServer {
     pub via: String,
     pub ms: u64,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,6 +502,17 @@ fn extract_openai_compat_models(v: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn via_label(ip: Ipv4Addr) -> String {
+    if ip.is_loopback() {
+        "このパソコン"
+    } else if is_tailscale_ip(ip) {
+        "Tailscale"
+    } else {
+        "家のネットワーク"
+    }
+    .to_string()
+}
+
 /// 指定 `(ip, port)` のローカル AI サーバー（Ollama / OpenAI 互換 API）をプローブする。
 pub fn probe_llm_candidate(
     ip: Ipv4Addr,
@@ -514,14 +527,7 @@ pub fn probe_llm_candidate(
     let t0 = Instant::now();
     TcpStream::connect_timeout(&addr, Duration::from_millis(LLM_TCP_TIMEOUT_MS)).ok()?;
     let url = format!("http://{ip}:{port}");
-    let via = if ip.is_loopback() {
-        "このパソコン"
-    } else if is_tailscale_ip(ip) {
-        "Tailscale"
-    } else {
-        "家のネットワーク"
-    }
-    .to_string();
+    let via = via_label(ip);
     let clean_hint = sanitize_label(hint_name, 64);
     let name = if ip.is_loopback() {
         "このパソコン".to_string()
@@ -548,6 +554,7 @@ pub fn probe_llm_candidate(
                             via,
                             ms: t0.elapsed().as_millis() as u64,
                             models,
+                            aliases: Vec::new(),
                         });
                     }
                 }
@@ -573,6 +580,7 @@ pub fn probe_llm_candidate(
                             via,
                             ms: t0.elapsed().as_millis() as u64,
                             models,
+                            aliases: Vec::new(),
                         });
                     }
                 }
@@ -702,6 +710,73 @@ pub fn find_llm_servers(
             b.ms,
             &b.url,
         ))
+    });
+    out
+}
+
+/// 稼動中で AI 整形に対応した OnseiMan 認識サーバーを、AI 探索結果の候補へ変換する。
+pub fn asr_servers_to_llm_candidates(
+    asr: &[DiscoveredServer],
+    server_names: &BTreeMap<String, String>,
+) -> Vec<DiscoveredLlmServer> {
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_string();
+    let mut out = Vec::new();
+    for s in asr {
+        if !s.ready || !s.ai_available {
+            continue;
+        }
+        let via = parse_ipv4_url(&s.url, DEFAULT_SERVER_PORT)
+            .map(|(ip, _)| via_label(ip))
+            .unwrap_or_default();
+        let primary_norm = norm(&s.url);
+        let custom_name = server_names.iter().find_map(|(k, v)| {
+            let kn = norm(k);
+            let matched = kn == primary_norm || s.aliases.iter().any(|a| norm(a) == kn);
+            if matched {
+                let clean = sanitize_label(v, 64);
+                (!clean.is_empty()).then_some(clean)
+            } else {
+                None
+            }
+        });
+        let name = custom_name.unwrap_or_else(|| s.name.clone());
+        let models = if s.ai_model.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.ai_model.clone()]
+        };
+        out.push(DiscoveredLlmServer {
+            url: s.url.clone(),
+            name,
+            kind: "onseiman_server".to_string(),
+            label: "認識サーバーの AI・安全".to_string(),
+            via,
+            ms: s.ms,
+            models,
+            aliases: s.aliases.clone(),
+        });
+    }
+    out
+}
+
+/// 認識サーバー内蔵 AI 候補と直接探索 LLM 候補を結合し、安全・低遅延順に並べる。
+pub fn merge_llm_discovery(
+    server_ai: Vec<DiscoveredLlmServer>,
+    direct: Vec<DiscoveredLlmServer>,
+) -> Vec<DiscoveredLlmServer> {
+    let mut out = server_ai;
+    out.extend(direct);
+    out.sort_by(|a, b| {
+        let rank = |s: &DiscoveredLlmServer| -> u8 {
+            if s.kind == "onseiman_server" {
+                0
+            } else if s.via == "このパソコン" {
+                1
+            } else {
+                2
+            }
+        };
+        (rank(a), a.ms, &a.url).cmp(&(rank(b), b.ms, &b.url))
     });
     out
 }
@@ -951,6 +1026,109 @@ mod tests {
         assert_eq!(res_pref.len(), 1);
         assert_eq!(res_pref[0].url, ts.url);
         assert_eq!(res_pref[0].aliases, vec![lan.url]);
+    }
+
+    #[test]
+    fn asr_servers_to_llm_candidates_filters_ready_ai_and_applies_custom_name() {
+        let asr = vec![
+            DiscoveredServer {
+                url: "http://100.64.0.10:8765".into(),
+                name: "home-mac".into(),
+                provider: "speech.cpp-gpu".into(),
+                engine: "haas".into(),
+                version: "2.0.17".into(),
+                id: "id-mac".into(),
+                ready: true,
+                ms: 12,
+                aliases: vec!["http://192.168.1.50:8765".into()],
+                ai_available: true,
+                ai_model: "gemma4:e4b".into(),
+            },
+            DiscoveredServer {
+                url: "http://192.168.1.60:8765".into(),
+                name: "LoadingMac".into(),
+                provider: "speech.cpp-gpu".into(),
+                engine: "haas".into(),
+                version: "2.0.17".into(),
+                id: "id-load".into(),
+                ready: false,
+                ms: 5,
+                aliases: vec![],
+                ai_available: true,
+                ai_model: "gemma4:e4b".into(),
+            },
+            DiscoveredServer {
+                url: "http://192.168.1.70:8765".into(),
+                name: "NoAiServer".into(),
+                provider: "cpu".into(),
+                engine: "haas".into(),
+                version: "2.0.17".into(),
+                id: "id-noai".into(),
+                ready: true,
+                ms: 3,
+                aliases: vec![],
+                ai_available: false,
+                ai_model: String::new(),
+            },
+        ];
+        let mut names = BTreeMap::new();
+        names.insert("http://192.168.1.50:8765/".into(), "Mac".into());
+
+        let cands = asr_servers_to_llm_candidates(&asr, &names);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].url, "http://100.64.0.10:8765");
+        assert_eq!(cands[0].name, "Mac");
+        assert_eq!(cands[0].kind, "onseiman_server");
+        assert_eq!(cands[0].label, "認識サーバーの AI・安全");
+        assert_eq!(cands[0].via, "Tailscale");
+        assert_eq!(cands[0].models, vec!["gemma4:e4b"]);
+        assert_eq!(cands[0].aliases, vec!["http://192.168.1.50:8765"]);
+    }
+
+    #[test]
+    fn merge_llm_discovery_orders_server_ai_before_direct_lan() {
+        let server_ai = vec![DiscoveredLlmServer {
+            url: "http://192.168.1.50:8765".into(),
+            name: "Mac".into(),
+            kind: "onseiman_server".into(),
+            label: "認識サーバーの AI・安全".into(),
+            via: "家のネットワーク".into(),
+            ms: 25,
+            models: vec!["gemma4:e4b".into()],
+            aliases: vec![],
+        }];
+        let direct = vec![
+            DiscoveredLlmServer {
+                url: "http://100.64.0.20:11434".into(),
+                name: "other".into(),
+                kind: "ollama".into(),
+                label: "Ollama".into(),
+                via: "Tailscale".into(),
+                ms: 4,
+                models: vec!["qwen3:8b".into()],
+                aliases: vec![],
+            },
+            DiscoveredLlmServer {
+                url: "http://127.0.0.1:11434".into(),
+                name: "このパソコン".into(),
+                kind: "ollama".into(),
+                label: "Ollama".into(),
+                via: "このパソコン".into(),
+                ms: 8,
+                models: vec!["gemma4:e4b".into()],
+                aliases: vec![],
+            },
+        ];
+
+        let merged = merge_llm_discovery(server_ai, direct);
+        assert_eq!(
+            merged.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+            vec![
+                "http://192.168.1.50:8765",
+                "http://127.0.0.1:11434",
+                "http://100.64.0.20:11434",
+            ]
+        );
     }
 
     #[test]
