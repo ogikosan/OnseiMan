@@ -273,11 +273,20 @@ pub fn format_utterance_full(
         text = strip_trailing_period(&text);
     }
 
+    let effective_provider = if cfg.llm_provider == "ollama" {
+        if cfg.uses_servers() {
+            "server"
+        } else {
+            ""
+        }
+    } else {
+        cfg.llm_provider.trim()
+    };
     let mut used_llm = false;
     let mut llm_error = None;
-    let want_llm = (force_llm || cfg.llm_auto_refine) && !cfg.llm_provider.trim().is_empty();
+    let want_llm = (force_llm || cfg.llm_auto_refine) && !effective_provider.is_empty();
     if want_llm && !text.trim().is_empty() {
-        if cfg.llm_provider == "server" {
+        if effective_provider == "server" {
             if !cfg.uses_servers() {
                 llm_error =
                     Some("先に「声を文字にする場所」で「別のパソコン」を設定してください".into());
@@ -299,7 +308,7 @@ pub fn format_utterance_full(
                     }
                 }
             }
-        } else if cfg.llm_provider == "chatgpt" {
+        } else if effective_provider == "chatgpt" {
             let context_hint = build_llm_context_hint(dict, target_app);
             if let Some(root) = root_dir {
                 match crate::chatgpt_auth::refine_dictation_with_context(
@@ -325,19 +334,17 @@ pub fn format_utterance_full(
             let context_hint = build_llm_context_hint(dict, target_app);
             let stored = cfg
                 .llm_api_keys
-                .get(&cfg.llm_provider)
+                .get(effective_provider)
                 .cloned()
                 .unwrap_or_default();
             let api_key = secret_store::unprotect(&stored);
             match LlmRefiner::new(
-                &cfg.llm_provider,
+                effective_provider,
                 &cfg.llm_model,
                 &api_key,
-                &cfg.llm_base_url,
+                "",
                 cfg.llm_timeout_sec.clamp(5.0, 120.0),
-            )
-            .map(|r| r.with_keep_alive(&cfg.llm_keep_alive))
-            {
+            ) {
                 Ok(refiner) => match refiner.refine_dictation_with_context(&text, &context_hint) {
                     Ok(res) if !res.text.trim().is_empty() => {
                         let cleaned = sanitize_llm_output(&res.text);

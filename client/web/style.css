@@ -468,21 +468,6 @@ details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); fon
 }
 .model-chip:hover { border-color: var(--accent); color: var(--accent); }
 .model-chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.link-btn {
-  align-self: flex-start; border: 0; background: transparent; color: var(--muted);
-  font-size: 12.5px; padding: 2px 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px;
-}
-.link-btn:hover { color: var(--accent); }
-.llm-server-hint {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  padding: 10px 14px; border-radius: 12px;
-  border: 1px solid var(--accent); border-left: 4px solid var(--good);
-  background: var(--accent-soft);
-}
-.llm-server-hint[hidden] { display: none; }
-.llm-server-hint-text { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.llm-server-hint-text b { font-size: 13.5px; color: var(--text); }
-.llm-server-hint-text small { font-size: 12px; color: var(--muted); line-height: 1.5; }
 @media (max-width: 640px) {
   .set-layout { flex-direction: column; }
   .set-nav { width: auto; flex-direction: row; flex-wrap: wrap; }

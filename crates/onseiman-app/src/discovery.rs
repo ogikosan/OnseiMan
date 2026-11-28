@@ -1,6 +1,6 @@
-//! LAN / Tailscale 内の OnseiMan 認識サーバーとローカル AI（Ollama / LM Studio 等）を自動探索する。
+//! LAN / Tailscale 内の OnseiMan 認識サーバーを自動探索する。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
@@ -13,17 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_SERVER_PORT: u16 = 8765;
-pub const OLLAMA_PORT: u16 = 11434;
-pub const LM_STUDIO_PORT: u16 = 1234;
-pub const LLAMA_CPP_PORT: u16 = 8080;
-pub const VLLM_PORT: u16 = 8000;
 
 const ASR_TCP_TIMEOUT_MS: u64 = 250;
-const LLM_TCP_TIMEOUT_MS: u64 = 200;
 const HTTP_PROBE_TIMEOUT_MS: u64 = 900;
 const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(2);
-const LLM_PORTS_FULL: [u16; 4] = [OLLAMA_PORT, LM_STUDIO_PORT, LLAMA_CPP_PORT, VLLM_PORT];
-const LLM_PORTS_SUBNET: [u16; 2] = [OLLAMA_PORT, LM_STUDIO_PORT];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredServer {
@@ -38,19 +31,6 @@ pub struct DiscoveredServer {
     pub aliases: Vec<String>,
     pub ai_available: bool,
     pub ai_model: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredLlmServer {
-    pub url: String,
-    pub name: String,
-    pub kind: String,
-    pub label: String,
-    pub via: String,
-    pub ms: u64,
-    pub models: Vec<String>,
-    #[serde(default)]
-    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,332 +435,6 @@ pub fn find_servers(extra_urls: &[String]) -> Vec<DiscoveredServer> {
     dedup_asr_servers(raw, extra_urls)
 }
 
-fn push_unique_model(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
-    if out.len() >= 50 {
-        return;
-    }
-    let clean = sanitize_label(raw, 128);
-    if !clean.is_empty() && seen.insert(clean.clone()) {
-        out.push(clean);
-    }
-}
-
-fn extract_ollama_models(v: &Value) -> Option<Vec<String>> {
-    let arr = v.as_object()?.get("models")?.as_array()?;
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for item in arr {
-        if let Some(name) = item
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("model").and_then(Value::as_str))
-        {
-            push_unique_model(&mut out, &mut seen, name);
-        }
-    }
-    Some(out)
-}
-
-fn extract_openai_compat_models(v: &Value) -> Option<Vec<String>> {
-    let obj = v.as_object()?;
-    let arr = obj.get("data")?.as_array()?;
-    let looks_like_model_list = obj.get("object").and_then(Value::as_str) == Some("list")
-        || (!arr.is_empty()
-            && arr
-                .iter()
-                .all(|item| item.get("id").and_then(Value::as_str).is_some()));
-    if !looks_like_model_list {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for item in arr {
-        if let Some(id) = item.get("id").and_then(Value::as_str) {
-            push_unique_model(&mut out, &mut seen, id);
-        }
-    }
-    Some(out)
-}
-
-fn via_label(ip: Ipv4Addr) -> String {
-    if ip.is_loopback() {
-        "このパソコン"
-    } else if is_tailscale_ip(ip) {
-        "Tailscale"
-    } else {
-        "家のネットワーク"
-    }
-    .to_string()
-}
-
-/// 指定 `(ip, port)` のローカル AI サーバー（Ollama / OpenAI 互換 API）をプローブする。
-pub fn probe_llm_candidate(
-    ip: Ipv4Addr,
-    port: u16,
-    hint_name: &str,
-    try_ollama: bool,
-) -> Option<DiscoveredLlmServer> {
-    if !is_allowed_scan_ip(ip) || port == 0 {
-        return None;
-    }
-    let addr = SocketAddr::new(IpAddr::V4(ip), port);
-    let t0 = Instant::now();
-    TcpStream::connect_timeout(&addr, Duration::from_millis(LLM_TCP_TIMEOUT_MS)).ok()?;
-    let url = format!("http://{ip}:{port}");
-    let via = via_label(ip);
-    let clean_hint = sanitize_label(hint_name, 64);
-    let name = if ip.is_loopback() {
-        "このパソコン".to_string()
-    } else if !clean_hint.is_empty() {
-        clean_hint
-    } else {
-        ip.to_string()
-    };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(HTTP_PROBE_TIMEOUT_MS))
-        .redirects(0)
-        .build();
-
-    if try_ollama || port == OLLAMA_PORT {
-        if let Ok(resp) = agent.get(&format!("{url}/api/tags")).call() {
-            if resp.status() == 200 {
-                if let Ok(v) = resp.into_json::<Value>() {
-                    if let Some(models) = extract_ollama_models(&v) {
-                        return Some(DiscoveredLlmServer {
-                            url,
-                            name,
-                            kind: "ollama".to_string(),
-                            label: "Ollama".to_string(),
-                            via,
-                            ms: t0.elapsed().as_millis() as u64,
-                            models,
-                            aliases: Vec::new(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if port != OLLAMA_PORT || try_ollama {
-        if let Ok(resp) = agent.get(&format!("{url}/v1/models")).call() {
-            if resp.status() == 200 {
-                if let Ok(v) = resp.into_json::<Value>() {
-                    if let Some(models) = extract_openai_compat_models(&v) {
-                        let label = if port == LM_STUDIO_PORT {
-                            "LM Studio"
-                        } else {
-                            "OpenAI 互換"
-                        };
-                        return Some(DiscoveredLlmServer {
-                            url,
-                            name,
-                            kind: "openai_compat".to_string(),
-                            label: label.to_string(),
-                            via,
-                            ms: t0.elapsed().as_millis() as u64,
-                            models,
-                            aliases: Vec::new(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// このパソコン・Tailscale・LAN `/24`・登録済みサーバーからローカル AI（Ollama 等）を並列探索する。
-pub fn find_llm_servers(
-    current_llm_url: &str,
-    asr_server_urls: &[String],
-    server_names: &BTreeMap<String, String>,
-) -> Vec<DiscoveredLlmServer> {
-    let peers = tailscale_peers();
-    let me = local_ipv4();
-    let mut ip_hints: HashMap<Ipv4Addr, String> = HashMap::new();
-    for peer in &peers {
-        ip_hints
-            .entry(peer.ip)
-            .or_insert_with(|| peer.hostname.clone());
-    }
-    for raw_url in asr_server_urls {
-        if let Some((ip, _)) = parse_ipv4_url(raw_url, DEFAULT_SERVER_PORT) {
-            if let Some(custom) = server_names.get(raw_url) {
-                let clean = sanitize_label(custom, 64);
-                if !clean.is_empty() {
-                    ip_hints.insert(ip, clean);
-                }
-            }
-        }
-    }
-
-    let mut target_idx: HashMap<(Ipv4Addr, u16), usize> = HashMap::new();
-    let mut targets: Vec<(Ipv4Addr, u16, String, bool)> = Vec::new();
-    let mut push_target = |ip: Ipv4Addr, port: u16, hint: String, try_ollama: bool| {
-        if !is_allowed_scan_ip(ip) || port == 0 {
-            return;
-        }
-        if let Some(&idx) = target_idx.get(&(ip, port)) {
-            if try_ollama {
-                targets[idx].3 = true;
-            }
-            if targets[idx].2.is_empty() && !hint.is_empty() {
-                targets[idx].2 = hint;
-            }
-        } else {
-            target_idx.insert((ip, port), targets.len());
-            targets.push((ip, port, hint, try_ollama));
-        }
-    };
-
-    // 1. このパソコン (127.0.0.1)
-    for &port in &LLM_PORTS_FULL {
-        push_target(
-            Ipv4Addr::LOCALHOST,
-            port,
-            "このパソコン".to_string(),
-            port == OLLAMA_PORT,
-        );
-    }
-
-    // 2. いま設定されている AI のアドレス
-    if let Some((ip, port)) = parse_ipv4_url(current_llm_url, OLLAMA_PORT) {
-        let hint = if ip.is_loopback() {
-            "このパソコン".to_string()
-        } else {
-            ip_hints.get(&ip).cloned().unwrap_or_default()
-        };
-        push_target(ip, port, hint, true);
-    }
-
-    // 3. 登録済み認識サーバーのホスト
-    for raw_url in asr_server_urls {
-        if let Some((ip, _)) = parse_ipv4_url(raw_url, DEFAULT_SERVER_PORT) {
-            if ip.is_loopback() || me == Some(ip) {
-                continue;
-            }
-            let hint = ip_hints.get(&ip).cloned().unwrap_or_default();
-            for &port in &LLM_PORTS_FULL {
-                push_target(ip, port, hint.clone(), port == OLLAMA_PORT);
-            }
-        }
-    }
-
-    // 4. オンラインの Tailscale ピア
-    for peer in &peers {
-        for &port in &LLM_PORTS_FULL {
-            push_target(peer.ip, port, peer.hostname.clone(), port == OLLAMA_PORT);
-        }
-    }
-
-    // 5. 家の LAN サブネット /24（主要 2 ポート）
-    if let Some(local) = me {
-        let [a, b, c, _] = local.octets();
-        for host in 1u8..=254u8 {
-            let ip = Ipv4Addr::new(a, b, c, host);
-            if ip == local {
-                continue;
-            }
-            let hint = ip_hints.get(&ip).cloned().unwrap_or_default();
-            for &port in &LLM_PORTS_SUBNET {
-                push_target(ip, port, hint.clone(), port == OLLAMA_PORT);
-            }
-        }
-    }
-
-    let raw = run_parallel(targets, 64, |(ip, port, hint, try_ollama)| {
-        probe_llm_candidate(ip, port, &hint, try_ollama)
-    });
-
-    let mut dedup: HashMap<String, DiscoveredLlmServer> = HashMap::new();
-    for srv in raw {
-        match dedup.get_mut(&srv.url) {
-            Some(existing) if srv.ms < existing.ms => *existing = srv,
-            Some(_) => {}
-            None => {
-                dedup.insert(srv.url.clone(), srv);
-            }
-        }
-    }
-    let mut out: Vec<DiscoveredLlmServer> = dedup.into_values().collect();
-    out.sort_by(|a, b| {
-        (if a.via == "このパソコン" { 0 } else { 1 }, a.ms, &a.url).cmp(&(
-            if b.via == "このパソコン" { 0 } else { 1 },
-            b.ms,
-            &b.url,
-        ))
-    });
-    out
-}
-
-/// 稼動中で AI 整形に対応した OnseiMan 認識サーバーを、AI 探索結果の候補へ変換する。
-pub fn asr_servers_to_llm_candidates(
-    asr: &[DiscoveredServer],
-    server_names: &BTreeMap<String, String>,
-) -> Vec<DiscoveredLlmServer> {
-    let norm = |u: &str| u.trim().trim_end_matches('/').to_string();
-    let mut out = Vec::new();
-    for s in asr {
-        if !s.ready || !s.ai_available {
-            continue;
-        }
-        let via = parse_ipv4_url(&s.url, DEFAULT_SERVER_PORT)
-            .map(|(ip, _)| via_label(ip))
-            .unwrap_or_default();
-        let primary_norm = norm(&s.url);
-        let custom_name = server_names.iter().find_map(|(k, v)| {
-            let kn = norm(k);
-            let matched = kn == primary_norm || s.aliases.iter().any(|a| norm(a) == kn);
-            if matched {
-                let clean = sanitize_label(v, 64);
-                (!clean.is_empty()).then_some(clean)
-            } else {
-                None
-            }
-        });
-        let name = custom_name.unwrap_or_else(|| s.name.clone());
-        let models = if s.ai_model.is_empty() {
-            Vec::new()
-        } else {
-            vec![s.ai_model.clone()]
-        };
-        out.push(DiscoveredLlmServer {
-            url: s.url.clone(),
-            name,
-            kind: "onseiman_server".to_string(),
-            label: "認識サーバーの AI・安全".to_string(),
-            via,
-            ms: s.ms,
-            models,
-            aliases: s.aliases.clone(),
-        });
-    }
-    out
-}
-
-/// 認識サーバー内蔵 AI 候補と直接探索 LLM 候補を結合し、安全・低遅延順に並べる。
-pub fn merge_llm_discovery(
-    server_ai: Vec<DiscoveredLlmServer>,
-    direct: Vec<DiscoveredLlmServer>,
-) -> Vec<DiscoveredLlmServer> {
-    let mut out = server_ai;
-    out.extend(direct);
-    out.sort_by(|a, b| {
-        let rank = |s: &DiscoveredLlmServer| -> u8 {
-            if s.kind == "onseiman_server" {
-                0
-            } else if s.via == "このパソコン" {
-                1
-            } else {
-                2
-            }
-        };
-        (rank(a), a.ms, &a.url).cmp(&(rank(b), b.ms, &b.url))
-    });
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,10 +502,10 @@ mod tests {
         assert!(!is_allowed_scan_ip(Ipv4Addr::new(100, 128, 0, 1)));
         assert!(!is_allowed_scan_ip(Ipv4Addr::new(8, 8, 8, 8)));
         assert!(!is_allowed_scan_ip(Ipv4Addr::new(1, 1, 1, 1)));
-        assert!(parse_ipv4_url("http://8.8.8.8:11434", OLLAMA_PORT).is_none());
+        assert!(parse_ipv4_url("http://8.8.8.8:8765", DEFAULT_SERVER_PORT).is_none());
         assert_eq!(
-            parse_ipv4_url("http://localhost:11434/", OLLAMA_PORT),
-            Some((Ipv4Addr::LOCALHOST, 11434))
+            parse_ipv4_url("http://localhost:8765/", DEFAULT_SERVER_PORT),
+            Some((Ipv4Addr::LOCALHOST, 8765))
         );
     }
 
@@ -886,66 +540,6 @@ mod tests {
         );
         assert!(parse_tailscale_status_json(r#"{"Peer": null}"#).is_empty());
         assert!(parse_tailscale_status_json("not json").is_empty());
-    }
-
-    #[test]
-    fn probe_llm_candidate_detects_ollama_models() {
-        let (port, stop, handle) = spawn_mock_http_server(|path| {
-            if path == "/api/tags" {
-                (
-                    "200 OK",
-                    r#"{"models":[{"name":"gemma4:e4b"},{"name":"qwen3:8b"},{"name":"gemma4:e4b"}]}"#
-                        .to_string(),
-                )
-            } else {
-                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
-            }
-        });
-
-        let found =
-            probe_llm_candidate(Ipv4Addr::LOCALHOST, port, "", true).expect("should detect Ollama");
-        assert_eq!(found.kind, "ollama");
-        assert_eq!(found.label, "Ollama");
-        assert_eq!(found.via, "このパソコン");
-        assert_eq!(found.models, vec!["gemma4:e4b", "qwen3:8b"]);
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-    }
-
-    #[test]
-    fn probe_llm_candidate_detects_openai_compat_and_rejects_unrelated_json() {
-        let (port, stop, handle) = spawn_mock_http_server(|path| {
-            if path == "/v1/models" {
-                (
-                    "200 OK",
-                    r#"{"object":"list","data":[{"id":"qwen2.5-7b-instruct"},{"id":"llama-3"}]}"#
-                        .to_string(),
-                )
-            } else {
-                ("404 Not Found", "{}".to_string())
-            }
-        });
-        let found = probe_llm_candidate(Ipv4Addr::LOCALHOST, port, "Mac", false)
-            .expect("should detect OpenAI compat");
-        assert_eq!(found.kind, "openai_compat");
-        assert_eq!(found.label, "OpenAI 互換");
-        assert_eq!(found.models, vec!["qwen2.5-7b-instruct", "llama-3"]);
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-
-        let (bad_port, stop2, handle2) = spawn_mock_http_server(|path| {
-            if path == "/v1/models" {
-                ("200 OK", r#"{"ok":true,"status":"unrelated"}"#.to_string())
-            } else if path == "/api/tags" {
-                ("200 OK", "<html>hello</html>".to_string())
-            } else {
-                ("404 Not Found", "{}".to_string())
-            }
-        });
-        assert!(probe_llm_candidate(Ipv4Addr::LOCALHOST, bad_port, "", true).is_none());
-        stop2.store(true, Ordering::Relaxed);
-        let _ = handle2.join();
     }
 
     #[test]
@@ -1029,123 +623,8 @@ mod tests {
     }
 
     #[test]
-    fn asr_servers_to_llm_candidates_filters_ready_ai_and_applies_custom_name() {
-        let asr = vec![
-            DiscoveredServer {
-                url: "http://100.64.0.10:8765".into(),
-                name: "home-mac".into(),
-                provider: "speech.cpp-gpu".into(),
-                engine: "haas".into(),
-                version: "2.0.17".into(),
-                id: "id-mac".into(),
-                ready: true,
-                ms: 12,
-                aliases: vec!["http://192.168.1.50:8765".into()],
-                ai_available: true,
-                ai_model: "gemma4:e4b".into(),
-            },
-            DiscoveredServer {
-                url: "http://192.168.1.60:8765".into(),
-                name: "LoadingMac".into(),
-                provider: "speech.cpp-gpu".into(),
-                engine: "haas".into(),
-                version: "2.0.17".into(),
-                id: "id-load".into(),
-                ready: false,
-                ms: 5,
-                aliases: vec![],
-                ai_available: true,
-                ai_model: "gemma4:e4b".into(),
-            },
-            DiscoveredServer {
-                url: "http://192.168.1.70:8765".into(),
-                name: "NoAiServer".into(),
-                provider: "cpu".into(),
-                engine: "haas".into(),
-                version: "2.0.17".into(),
-                id: "id-noai".into(),
-                ready: true,
-                ms: 3,
-                aliases: vec![],
-                ai_available: false,
-                ai_model: String::new(),
-            },
-        ];
-        let mut names = BTreeMap::new();
-        names.insert("http://192.168.1.50:8765/".into(), "Mac".into());
-
-        let cands = asr_servers_to_llm_candidates(&asr, &names);
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].url, "http://100.64.0.10:8765");
-        assert_eq!(cands[0].name, "Mac");
-        assert_eq!(cands[0].kind, "onseiman_server");
-        assert_eq!(cands[0].label, "認識サーバーの AI・安全");
-        assert_eq!(cands[0].via, "Tailscale");
-        assert_eq!(cands[0].models, vec!["gemma4:e4b"]);
-        assert_eq!(cands[0].aliases, vec!["http://192.168.1.50:8765"]);
-    }
-
-    #[test]
-    fn merge_llm_discovery_orders_server_ai_before_direct_lan() {
-        let server_ai = vec![DiscoveredLlmServer {
-            url: "http://192.168.1.50:8765".into(),
-            name: "Mac".into(),
-            kind: "onseiman_server".into(),
-            label: "認識サーバーの AI・安全".into(),
-            via: "家のネットワーク".into(),
-            ms: 25,
-            models: vec!["gemma4:e4b".into()],
-            aliases: vec![],
-        }];
-        let direct = vec![
-            DiscoveredLlmServer {
-                url: "http://100.64.0.20:11434".into(),
-                name: "other".into(),
-                kind: "ollama".into(),
-                label: "Ollama".into(),
-                via: "Tailscale".into(),
-                ms: 4,
-                models: vec!["qwen3:8b".into()],
-                aliases: vec![],
-            },
-            DiscoveredLlmServer {
-                url: "http://127.0.0.1:11434".into(),
-                name: "このパソコン".into(),
-                kind: "ollama".into(),
-                label: "Ollama".into(),
-                via: "このパソコン".into(),
-                ms: 8,
-                models: vec!["gemma4:e4b".into()],
-                aliases: vec![],
-            },
-        ];
-
-        let merged = merge_llm_discovery(server_ai, direct);
-        assert_eq!(
-            merged.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
-            vec![
-                "http://192.168.1.50:8765",
-                "http://127.0.0.1:11434",
-                "http://100.64.0.20:11434",
-            ]
-        );
-    }
-
-    #[test]
     #[ignore]
     fn live_smoke_discovery_check() {
-        let t0 = Instant::now();
-        let llm = find_llm_servers("", &[], &BTreeMap::new());
-        let llm_elapsed = t0.elapsed();
-        println!(
-            "find_llm_servers took {:?}, found {}:",
-            llm_elapsed,
-            llm.len()
-        );
-        for s in &llm {
-            println!("  LLM: {:?}", s);
-        }
-
         let t1 = Instant::now();
         let asr = find_servers(&[]);
         let asr_elapsed = t1.elapsed();

@@ -33,11 +33,10 @@ use serde_json::{json, Map, Value};
 
 fn providers_json() -> Value {
     json!({
-        "server":    { "label": "認識サーバーの AI",            "default_model": "",                       "needs_key": false, "needs_url": false },
-        "openai":    { "label": "OpenAI",                       "default_model": "gpt-5.4-mini",           "needs_key": true,  "needs_url": false },
-        "anthropic": { "label": "Anthropic (Claude)",           "default_model": "claude-haiku-5-5",       "needs_key": true,  "needs_url": false },
-        "gemini":    { "label": "Google Gemini",                "default_model": "gemini-3.5-flash-lite",  "needs_key": true,  "needs_url": false },
-        "ollama":    { "label": "別の AI サーバー (Ollama 等)", "default_model": "",                       "needs_key": false, "needs_url": true  }
+        "server":    { "label": "認識サーバーの AI",   "default_model": "",                      "needs_key": false, "needs_url": false },
+        "openai":    { "label": "OpenAI",              "default_model": "gpt-5.4-mini",          "needs_key": true,  "needs_url": false },
+        "anthropic": { "label": "Anthropic (Claude)",  "default_model": "claude-haiku-5-5",      "needs_key": true,  "needs_url": false },
+        "gemini":    { "label": "Google Gemini",       "default_model": "gemini-3.5-flash-lite", "needs_key": true,  "needs_url": false }
     })
 }
 
@@ -62,9 +61,7 @@ fn write_json_obj(path: &FsPath, obj: &Map<String, Value>) -> Result<(), String>
 }
 
 use crate::chatgpt_auth;
-use crate::discovery::{
-    asr_servers_to_llm_candidates, find_llm_servers, find_servers, merge_llm_discovery,
-};
+use crate::discovery::find_servers;
 use crate::pipeline::format_utterance_with_root;
 use crate::transcriber::HybridTranscriber;
 
@@ -203,7 +200,6 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/quick_dict", post(post_quick_dict))
         .route("/api/llm/test", post(post_llm_test))
         .route("/api/llm/models", post(post_llm_models))
-        .route("/api/llm/find_servers", post(post_find_llm_servers))
         .route("/api/retranscribe", post(post_retranscribe))
         .route("/api/retry", post(post_retry))
         .route("/api/find_servers", post(post_find_servers))
@@ -446,7 +442,6 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
         "openai": !cfg.llm_api_keys.get("openai").map(|s| s.is_empty()).unwrap_or(true),
         "anthropic": !cfg.llm_api_keys.get("anthropic").map(|s| s.is_empty()).unwrap_or(true),
         "gemini": !cfg.llm_api_keys.get("gemini").map(|s| s.is_empty()).unwrap_or(true),
-        "ollama": false,
     });
     let place = if cfg.recognition_place.is_empty() {
         if cfg.server_urls.is_empty() {
@@ -456,6 +451,15 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
         }
     } else {
         cfg.recognition_place.as_str()
+    };
+    let llm_provider = if cfg.llm_provider == "ollama" {
+        if place == "server" {
+            "server"
+        } else {
+            ""
+        }
+    } else {
+        cfg.llm_provider.as_str()
     };
     let mut server_info = ctx.transcriber.server_info_snapshot();
     if cfg.uses_servers() && !cfg.server_urls.is_empty() {
@@ -514,11 +518,9 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "dict_share": if matches!(cfg.dict_share.as_str(), "server" | "folder") { cfg.dict_share.as_str() } else { "" },
             "dict_share_folder": cfg.dict_share_folder,
             "dict_share_name": cfg.dict_share_name,
-            "llm_provider": cfg.llm_provider,
+            "llm_provider": llm_provider,
             "llm_auto_refine": cfg.llm_auto_refine,
-            "llm_base_url": cfg.llm_base_url,
             "llm_model": cfg.llm_model,
-            "llm_keep_alive": cfg.llm_keep_alive,
             "llm_key_set": llm_key_set,
             "llm_providers": providers_json(),
         }),
@@ -1004,20 +1006,6 @@ async fn post_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) 
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
-fn valid_keep_alive(s: &str) -> bool {
-    let t = s.trim();
-    if matches!(t, "" | "-1" | "0") {
-        return true;
-    }
-    let Some(unit) = t.chars().last() else {
-        return false;
-    };
-    let digits = &t[..t.len() - unit.len_utf8()];
-    matches!(unit, 's' | 'm' | 'h')
-        && (1..=4).contains(&digits.len())
-        && digits.chars().all(|c| c.is_ascii_digit())
-}
-
 async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
     let cancel = body
         .get("cancel_key")
@@ -1086,18 +1074,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         }
     }
 
-    let llm_url = body
-        .get("llm_base_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !llm_url.is_empty() && !(llm_url.starts_with("http://") || llm_url.starts_with("https://")) {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": format!("AI のアドレスの書き方が正しくありません（http:// から）: {llm_url}") }),
-        );
-    }
     let llm_provider = body
         .get("llm_provider")
         .and_then(|v| v.as_str())
@@ -1106,26 +1082,13 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     if !llm_provider.is_empty()
         && !matches!(
             llm_provider.as_str(),
-            "server" | "chatgpt" | "openai" | "anthropic" | "gemini" | "ollama"
+            "server" | "chatgpt" | "openai" | "anthropic" | "gemini"
         )
     {
         return json_no_store(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": "AI の選び方が正しくありません" }),
         );
-    }
-
-    let llm_keep_alive = body
-        .get("llm_keep_alive")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string());
-    if let Some(ref ka) = llm_keep_alive {
-        if !valid_keep_alive(ka) {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "メモリ保持時間の形式が正しくありません" }),
-            );
-        }
     }
 
     let prev_cfg = ctx.config.lock().unwrap().clone();
@@ -1299,27 +1262,17 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         cfg.dict_share_name = name;
     }
 
-    let prev_llm_url = cfg.llm_base_url.trim().trim_end_matches('/').to_string();
-    let next_llm_url = llm_url.trim().trim_end_matches('/');
-    let llm_url_changed = prev_llm_url != next_llm_url;
     cfg.llm_provider = llm_provider.clone();
     cfg.llm_auto_refine = body
         .get("llm_auto_refine")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    cfg.llm_base_url = llm_url;
-    if llm_url_changed {
-        cfg.llm_api_keys.remove("ollama");
-    }
     cfg.llm_model = body
         .get("llm_model")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    if let Some(ka) = llm_keep_alive {
-        cfg.llm_keep_alive = ka;
-    }
 
     if !llm_provider.is_empty() {
         if let Some(new_key) = body
@@ -1395,6 +1348,9 @@ fn refiner_from_body(ctx: &AppContext, body: &Value) -> Result<LlmRefiner, Strin
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    if !matches!(provider.as_str(), "openai" | "anthropic" | "gemini") {
+        return Err("AI の選び方が正しくありません".into());
+    }
     let inline_key = body
         .get("api_key")
         .and_then(|v| v.as_str())
@@ -1402,23 +1358,13 @@ fn refiner_from_body(ctx: &AppContext, body: &Value) -> Result<LlmRefiner, Strin
         .trim()
         .to_string();
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    let base_url = body.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
-    let keep_alive = body
-        .get("keep_alive")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&cfg.llm_keep_alive);
     let key = if !inline_key.is_empty() {
         inline_key
-    } else if provider == "ollama"
-        && base_url.trim().trim_end_matches('/') != cfg.llm_base_url.trim().trim_end_matches('/')
-    {
-        // 保存済みの Ollama/独自互換 API キーは、保存済みの URL と一致するときだけ送る
-        String::new()
     } else {
         let stored = cfg.llm_api_keys.get(&provider).cloned().unwrap_or_default();
         secret_store::unprotect(&stored)
     };
-    LlmRefiner::new(&provider, model, &key, base_url, 20.0).map(|r| r.with_keep_alive(keep_alive))
+    LlmRefiner::new(&provider, model, &key, "", 20.0)
 }
 
 async fn get_chatgpt_status(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -1635,32 +1581,6 @@ async fn post_find_servers(State(ctx): State<Arc<AppContext>>) -> Response {
         .await
         .unwrap_or_default();
     json_no_store(StatusCode::OK, json!({ "servers": servers }))
-}
-
-async fn post_find_llm_servers(State(ctx): State<Arc<AppContext>>) -> Response {
-    let (llm_url, server_urls, server_names) = {
-        let cfg = ctx.config.lock().unwrap();
-        (
-            cfg.llm_base_url.clone(),
-            cfg.server_urls.clone(),
-            cfg.server_names.clone(),
-        )
-    };
-    let servers = tokio::task::spawn_blocking(move || {
-        let (direct, asr) = std::thread::scope(|s| {
-            let h_direct = s.spawn(|| find_llm_servers(&llm_url, &server_urls, &server_names));
-            let h_asr = s.spawn(|| find_servers(&server_urls));
-            (
-                h_direct.join().unwrap_or_default(),
-                h_asr.join().unwrap_or_default(),
-            )
-        });
-        let server_ai = asr_servers_to_llm_candidates(&asr, &server_names);
-        merge_llm_discovery(server_ai, direct)
-    })
-    .await
-    .unwrap_or_default();
-    json_no_store(StatusCode::OK, json!({ "ok": true, "servers": servers }))
 }
 
 fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<String, String> {
@@ -2428,12 +2348,12 @@ mod tests {
             .unwrap();
         assert_eq!(bad_ctype.status(), StatusCode::FORBIDDEN);
 
-        // /api/llm/find_servers も外部 Origin からの POST を拒否すること
-        let bad_llm_find = app
+        // /api/find_servers も外部 Origin からの POST を拒否すること
+        let bad_find_srv = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/llm/find_servers")
+                    .uri("/api/find_servers")
                     .header(header::HOST, "127.0.0.1:18765")
                     .header(header::ORIGIN, "https://evil.example")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2442,7 +2362,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(bad_llm_find.status(), StatusCode::FORBIDDEN);
+        assert_eq!(bad_find_srv.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2477,6 +2397,7 @@ mod tests {
         let app = router(ctx.clone());
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2499,5 +2420,25 @@ mod tests {
         let saved = ClientConfig::load(&ctx.config_path);
         assert_eq!(saved.llm_provider, "server");
         assert!(saved.llm_auto_refine);
+
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "llm_provider": "ollama",
+                            "recognition_place": "local"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     }
 }
