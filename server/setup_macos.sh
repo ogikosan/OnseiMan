@@ -153,6 +153,17 @@ EOF
     launchctl load "$HOME/Library/LaunchAgents/com.onseiman.ollama.plist"
     sleep 2
     ollama pull qwen2.5:7b
+    if [ ! -f "$BASE_DIR/server_data/ai_config.json" ]; then
+      mkdir -p "$BASE_DIR/server_data"
+      cat > "$BASE_DIR/server_data/ai_config.json" <<'AIEOF'
+{
+  "enabled": true,
+  "base_url": "http://127.0.0.1:11434",
+  "model": "qwen2.5:7b",
+  "keep_alive": "30m"
+}
+AIEOF
+    fi
   fi
 fi
 

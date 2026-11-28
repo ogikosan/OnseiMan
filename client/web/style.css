@@ -427,7 +427,8 @@ details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); fon
 .found-item { display: flex; gap: 10px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; cursor: pointer; }
 .found-item:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
 .found-item span { display: flex; flex-direction: column; }
-.found-item small { color: var(--muted); font-size: 12px; }
+.found-item small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.found-title { font-weight: 700; font-size: 14px; color: var(--text); }
 
 /* 録音を聞く */
 .play-btn { width: 24px; height: 24px; border-radius: 50%; border: 0; cursor: pointer; flex: none;

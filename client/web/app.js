@@ -183,7 +183,8 @@
     for (const s of list) {
       const row = document.createElement("label");
       row.className = "found-item";
-      const kind = s.saved ? "" : s.ready ? (s.provider === "cuda" || s.provider === "coreml" ? " ・ GPU" : " ・ CPU") : " ・ 準備中（データを読み込み中）";
+      const kind = s.saved ? "" : s.ready ? (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? " ・ GPU" : " ・ CPU") : " ・ 準備中（データを読み込み中）";
+      const aiTag = !s.saved && s.ready && s.ai_available ? " ・ AI 整形あり" : "";
       const speed = s.saved ? "" : ` ・ 返事 ${Number(s.ms) || 0}ms`;
       const shown = serverNames[s.url] || s.name;
       const checked = using.has(s.url);
@@ -195,7 +196,7 @@
       const roleNote = !checked ? "" : isPref ? "" : "予備 ・ ";
       row.innerHTML = `<input type="checkbox" ${using.has(s.url) ? "checked" : ""}>
         <span class="srv-info"><input class="srv-name" maxlength="40" title="クリックで名前を変えられます">
-        <small>${esc([roleNote.replace(/ ・ $/, ""), s.via, kind.replace(/^ ・ /, ""), speed.replace(/^ ・ /, ""), `${/^100\./.test(ipOf(s.url)) ? "Tailscale" : "家のネットワーク"} ${ipOf(s.url)}`].filter(Boolean).join(" ・ "))}</small></span>
+        <small>${esc([roleNote.replace(/ ・ $/, ""), s.via, kind.replace(/^ ・ /, ""), aiTag.replace(/^ ・ /, ""), speed.replace(/^ ・ /, ""), `${/^100\./.test(ipOf(s.url)) ? "Tailscale" : "家のネットワーク"} ${ipOf(s.url)}`].filter(Boolean).join(" ・ "))}</small></span>
         ${role}<span class="srv-edit" aria-hidden="true">✎</span>`;
       const roleBtn = row.querySelector("button.srv-role");
       if (roleBtn) roleBtn.addEventListener("click", (e) => {
@@ -259,6 +260,16 @@
       // 見つかったもの（準備できているもの）は自動で使う
       for (const s of list) if (s.ready && !lines.includes(s.url)) lines.push(s.url);
       for (const s of list) if (!serverNames[s.url]) serverNames[s.url] = s.name;
+      for (const s of list) {
+        serverInfo[s.url] = {
+          ...(serverInfo[s.url] || {}),
+          name: s.name,
+          provider: s.provider,
+          version: s.version,
+          ai_available: !!s.ai_available,
+          ai_model: s.ai_model || "",
+        };
+      }
       if (!preferredServer || !lines.includes(preferredServer)) {
         // GPU で聞き取るパソコン（聞き間違いが少ない）を先に。同じなら返事の速いほう
         const fastest = list.filter((s) => s.ready)
@@ -291,7 +302,9 @@
   async function autoSaveServers(msg) {
     try {
       await saveSettings(true);
+      updateLlmServerStatus();
       if (msg) toast(msg);
+      setTimeout(loadHeader, 600);
     } catch (e) {
       toast(e.message, "err");
     }
@@ -300,6 +313,7 @@
   $("#set-servers").addEventListener("input", () => {
     const searched = foundServers.filter((s) => !s.saved);
     renderFound(searched.length ? searched : savedAsFound());
+    updateLlmServerStatus();
   });
 
   // 設定: 左の項目を押すと、その項目だけを出す（最後に見た項目を覚えておく）
@@ -308,6 +322,7 @@
     $$(".set-nav button").forEach((b) => b.setAttribute("aria-current", String(b.dataset.sec === sec)));
     $$("#view-settings .setting-card").forEach((c) => { c.hidden = c.dataset.sec !== sec; });
     try { localStorage.setItem("onseiman.settingsSection", sec); } catch {}
+    if (sec === "ai" && $("#set-llm-provider").value === "server") updateLlmServerStatus();
   }
   $$(".set-nav button").forEach((b) => b.addEventListener("click", () => showSettingsSection(b.dataset.sec)));
   (() => {
@@ -1253,8 +1268,8 @@
     } catch (e) { toast(e.message, "err"); }
   });
 
-  function updateLlmKeyVisibility(own, isChatgpt, has) {
-    const showKey = !isChatgpt && (!own || has || llmKeyManualOpen);
+  function updateLlmKeyVisibility(own, noKeyProvider, has) {
+    const showKey = !noKeyProvider && (!own || has || llmKeyManualOpen);
     $("#llm-key-wrap").hidden = !showKey;
     $("#btn-llm-key-toggle").hidden = !(own && !has && !llmKeyManualOpen);
   }
@@ -1267,29 +1282,62 @@
   $("#btn-llm-key-toggle").addEventListener("click", () => {
     llmKeyManualOpen = true;
     const p = $("#set-llm-provider").value;
-    updateLlmKeyVisibility(p === "ollama", p === "chatgpt", !!llmKeySet[p]);
+    updateLlmKeyVisibility(p === "ollama", p === "chatgpt" || p === "server", !!llmKeySet[p]);
     $("#set-llm-key").focus();
   });
+
+  function updateLlmServerStatus() {
+    const el = $("#llm-server-status");
+    if (!el) return;
+    el.classList.remove("ok-text", "err-text");
+    const place = ($('input[name="rec_place"]:checked') || {}).value || "local";
+    const lines = serverLines();
+    if (place !== "server" || !lines.length) {
+      el.textContent = "先に「声を文字にする場所」で「別のパソコン」を設定してください";
+      el.classList.add("err-text");
+      return;
+    }
+    const target = (preferredServer && lines.includes(preferredServer)) ? preferredServer : lines[0];
+    const info = serverInfo[target];
+    const name = serverNames[target] || (info && info.name) || ipOf(target);
+    if (info && info.ai_available) {
+      el.textContent = `✓ ${name} の AI（${info.ai_model || "設定済み"}）を使えます`;
+      el.classList.add("ok-text");
+    } else if (info) {
+      el.textContent = `${name} のサーバー側で AI 整形が有効になっていません（サーバー側で許可設定すると使えます）`;
+    } else {
+      el.textContent = `${name} の状態を確認中です（「接続テスト」で確かめられます）`;
+    }
+  }
 
   function renderLlmFields() {
     const p = $("#set-llm-provider").value;
     const info = llmProviders[p] || {};
     const own = p === "ollama";
     const isChatgpt = p === "chatgpt";
-    $("#llm-intro").textContent = own
-      ? "話した文を自分のパソコンや LAN 内の AI（Ollama 等）で整えます。音声や文字が外部の会社に送られることはありません。"
-      : "話した文を AI に渡して、句読点や誤変換・言い直しを整えた、読みやすい文にします。使うときだけ、文字（音声ではありません）を選んだ AI に送ります。";
+    const isServer = p === "server";
+    $("#llm-intro").textContent = isServer
+      ? "話した文を、認識役のパソコン（Mac 等）のサーバー内部にある AI で整えます。音声も文字も外部の会社に送られず、Ollama の外部公開も不要です。"
+      : own
+        ? "話した文を、指定した AI サーバー（Ollama 等）に送って整えます。外部の会社には送信されません。"
+        : "話した文を外部の AI サーバーに送って、句読点や誤変換・言い直しを整えます。送るのは文字だけで、音声は送りません。";
     $("#llm-fields").hidden = !p;
+    $("#llm-server-row").hidden = !isServer;
+    $("#llm-server-note").hidden = !isServer;
     $("#llm-chatgpt-row").hidden = !isChatgpt;
     $("#llm-chatgpt-note").hidden = !isChatgpt;
-    $("#llm-url-row").hidden = !own;
+    $("#llm-local-wrap").hidden = !own;
+    $("#llm-model-row").hidden = isServer;
     $("#llm-keepalive-row").hidden = !own;
     $("#llm-keepalive-note").hidden = !own;
+    if (isServer) {
+      updateLlmServerStatus();
+    }
     if (isChatgpt) {
       refreshChatgptStatus();
     }
     const has = !!llmKeySet[p];
-    updateLlmKeyVisibility(own, isChatgpt, has);
+    updateLlmKeyVisibility(own, isChatgpt || isServer, has);
     $("#set-llm-key").placeholder = has ? "保存してあります（変えるときだけ貼り付け）" : (own ? "いらなければ空のまま" : "ここに貼り付け");
     $("#btn-llm-key-clear").hidden = !has;
     const note = $("#llm-key-note");
@@ -1310,6 +1358,120 @@
     st.classList.remove("err-text", "ok-text");
     updateManualAiKeyVisibility();
   }
+  function renderLlmModelOptions(models) {
+    const list = $("#llm-model-list");
+    const chips = $("#llm-model-chips");
+    list.innerHTML = "";
+    chips.innerHTML = "";
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m;
+      list.appendChild(o);
+    }
+    for (const m of models.slice(0, 24)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "model-chip";
+      chip.dataset.model = m;
+      chip.textContent = m;
+      chip.addEventListener("click", () => {
+        $("#set-llm-model").value = m;
+        updateActiveModelChip();
+        $("#set-llm-model").dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      chips.appendChild(chip);
+    }
+    chips.hidden = models.length === 0;
+    updateActiveModelChip();
+  }
+
+  let foundLlmServers = [];
+  let findingLlm = false;
+  const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "");
+
+  async function applySelectedLlmServer(srv, { save = true, announce = true } = {}) {
+    $("#set-llm-url").value = srv.url;
+    const models = srv.models || [];
+    if (models.length > 0) {
+      const cur = $("#set-llm-model").value.trim();
+      if (!cur || !models.includes(cur)) {
+        $("#set-llm-model").value = models[0];
+      }
+    }
+    renderLlmModelOptions(models);
+    const st = $("#llm-test-status");
+    st.textContent = "設定した AI に通信できるか確認します";
+    st.classList.remove("err-text", "ok-text");
+    renderFoundLlm(foundLlmServers);
+    if (save) {
+      try {
+        await saveSettings(true);
+        if (announce) toast(`✓ ${srv.name}（${srv.label}）を設定しました`);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+  }
+
+  function renderFoundLlm(list) {
+    foundLlmServers = list;
+    const box = $("#found-llm-servers");
+    box.innerHTML = "";
+    const curUrl = normUrl($("#set-llm-url").value);
+    for (const s of list) {
+      const row = document.createElement("label");
+      row.className = "found-item";
+      const selected = curUrl !== "" && curUrl === normUrl(s.url);
+      const models = s.models || [];
+      const modelNote = models.length === 0
+        ? "モデル未読み込み"
+        : models.length === 1
+          ? `モデル: ${models[0]}`
+          : `モデル: ${models[0]} ほか ${models.length - 1} 個`;
+      const addrLabel = `${s.via || ""} ${String(s.url || "").replace(/^https?:\/\//, "")}`.trim();
+      const meta = [modelNote, `返事 ${Number(s.ms) || 0}ms`, addrLabel].filter(Boolean).join(" ・ ");
+      const badge = selected
+        ? '<span class="srv-role main">使用中</span>'
+        : '<span class="srv-role sub">これを使う</span>';
+      row.innerHTML = `<input type="radio" name="llm_found_srv" ${selected ? "checked" : ""}>
+        <span class="srv-info"><b class="found-title">${esc(s.name)}（${esc(s.label)}）</b>
+        <small>${esc(meta)}</small></span>
+        ${badge}`;
+      row.querySelector("input").addEventListener("change", () => {
+        applySelectedLlmServer(s);
+      });
+      box.appendChild(row);
+    }
+  }
+
+  async function findLlmServers() {
+    if (findingLlm) return;
+    findingLlm = true;
+    const btn = $("#btn-find-llm");
+    const st = $("#llm-find-status");
+    btn.disabled = true;
+    st.textContent = "さがしています…（数秒かかります）";
+    try {
+      const r = await api("/api/llm/find_servers", {});
+      const list = r.servers || [];
+      renderFoundLlm(list);
+      if (!list.length) {
+        st.textContent = "見つかりませんでした。Ollama 等が動いているか（別 PC なら外部接続許可）を確かめるか、下の「AI のアドレス」を直接入力してください";
+      } else {
+        st.textContent = `${list.length} 台見つかりました。信頼できる自分のサーバーを選んでクリックしてください`;
+      }
+    } catch (e) {
+      st.textContent = "さがせませんでした: " + e.message;
+    } finally {
+      findingLlm = false;
+      btn.disabled = false;
+    }
+  }
+  $("#btn-find-llm").addEventListener("click", findLlmServers);
+  $("#set-llm-url").addEventListener("input", () => {
+    if (foundLlmServers.length) renderFoundLlm(foundLlmServers);
+  });
+
   function llmBody() {
     return {
       provider: $("#set-llm-provider").value,
@@ -1323,6 +1485,9 @@
     llmKeyManualOpen = false;
     $("#set-llm-model").value = "";   // 頼む先を変えたら、その AI のはじめのモデルにする
     $("#llm-model-list").innerHTML = "";
+    foundLlmServers = [];
+    $("#found-llm-servers").innerHTML = "";
+    $("#llm-find-status").textContent = "ボタンを押したときだけ、このパソコン・家のネットワーク・Tailscale から探します（自動接続はしません）";
     renderLlmFields();
   });
   $("#set-llm-model").addEventListener("input", updateActiveModelChip);
@@ -1335,38 +1500,15 @@
   });
   $("#btn-llm-models").addEventListener("click", async () => {
     const btn = $("#btn-llm-models");
-    const chips = $("#llm-model-chips");
     btn.disabled = true;
     try {
       const r = await api("/api/llm/models", llmBody());
       const models = r.models || [];
-      const list = $("#llm-model-list");
-      list.innerHTML = "";
-      chips.innerHTML = "";
-      for (const m of models) {
-        const o = document.createElement("option");
-        o.value = m;
-        list.appendChild(o);
-      }
-      for (const m of models.slice(0, 24)) {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "model-chip";
-        chip.dataset.model = m;
-        chip.textContent = m;
-        chip.addEventListener("click", () => {
-          $("#set-llm-model").value = m;
-          updateActiveModelChip();
-          $("#set-llm-model").dispatchEvent(new Event("change", { bubbles: true }));
-        });
-        chips.appendChild(chip);
-      }
-      chips.hidden = models.length === 0;
       if (models.length === 1 && !$("#set-llm-model").value.trim()) {
         $("#set-llm-model").value = models[0];
         $("#set-llm-model").dispatchEvent(new Event("change", { bubbles: true }));
       }
-      updateActiveModelChip();
+      renderLlmModelOptions(models);
       toast(models.length ? `${models.length} 個のモデルが見つかりました` : "使えるモデルが見つかりませんでした");
     } catch (err) {
       toast(err.message, "err");
@@ -1494,7 +1636,7 @@
     // 「文末の「。」をつけない」がオンなら、チャットアプリだけの設定は意味がないので出さない
     if (e.target.id === "set-strip-period") $("#app-rules-row").hidden = e.target.checked;
     // サーバーの一覧・名前・アドレスの欄は、それぞれ自分で保存している
-    if (e.target.closest("#found-servers") || e.target.id === "set-servers") return;
+    if (e.target.closest("#found-servers") || e.target.closest("#found-llm-servers") || e.target.id === "set-servers") return;
     // 同期フォルダを選んだのに、置く場所がまだ空なら、決まるまで待つ
     if (dictShareValue() === "folder" && !$("#set-dict-folder").value.trim()) {
       noteSaved("置くフォルダを選ぶと保存します");
@@ -1505,6 +1647,7 @@
       try {
         await saveSettings(true);
         noteSaved("✓ 保存しました");
+        if (e.target.name === "rec_place") setTimeout(loadHeader, 600);
       } catch (err) {
         noteSaved(`保存できませんでした: ${err.message}`, true);
         toast(err.message, "err");

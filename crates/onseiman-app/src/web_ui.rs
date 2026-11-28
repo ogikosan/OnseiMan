@@ -33,10 +33,11 @@ use serde_json::{json, Map, Value};
 
 fn providers_json() -> Value {
     json!({
-        "openai":    { "label": "OpenAI",               "default_model": "gpt-5.4-mini",           "needs_key": true,  "needs_url": false },
-        "anthropic": { "label": "Anthropic (Claude)",   "default_model": "claude-haiku-5-5",       "needs_key": true,  "needs_url": false },
-        "gemini":    { "label": "Google Gemini",        "default_model": "gemini-3.5-flash-lite",  "needs_key": true,  "needs_url": false },
-        "ollama":    { "label": "ローカル AI (Ollama)", "default_model": "",                       "needs_key": false, "needs_url": true  }
+        "server":    { "label": "認識サーバーの AI",            "default_model": "",                       "needs_key": false, "needs_url": false },
+        "openai":    { "label": "OpenAI",                       "default_model": "gpt-5.4-mini",           "needs_key": true,  "needs_url": false },
+        "anthropic": { "label": "Anthropic (Claude)",           "default_model": "claude-haiku-5-5",       "needs_key": true,  "needs_url": false },
+        "gemini":    { "label": "Google Gemini",                "default_model": "gemini-3.5-flash-lite",  "needs_key": true,  "needs_url": false },
+        "ollama":    { "label": "別の AI サーバー (Ollama 等)", "default_model": "",                       "needs_key": false, "needs_url": true  }
     })
 }
 
@@ -61,7 +62,7 @@ fn write_json_obj(path: &FsPath, obj: &Map<String, Value>) -> Result<(), String>
 }
 
 use crate::chatgpt_auth;
-use crate::discovery::find_servers;
+use crate::discovery::{find_llm_servers, find_servers};
 use crate::pipeline::format_utterance_with_root;
 use crate::transcriber::HybridTranscriber;
 
@@ -200,6 +201,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/quick_dict", post(post_quick_dict))
         .route("/api/llm/test", post(post_llm_test))
         .route("/api/llm/models", post(post_llm_models))
+        .route("/api/llm/find_servers", post(post_find_llm_servers))
         .route("/api/retranscribe", post(post_retranscribe))
         .route("/api/retry", post(post_retry))
         .route("/api/find_servers", post(post_find_servers))
@@ -341,7 +343,7 @@ fn json_no_store(status: StatusCode, val: Value) -> Response {
 async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
     let cfg = ctx.config.lock().unwrap().clone();
     let backend = ctx.transcriber.last_backend_status();
-    let server_name = ctx.transcriber.preferred_server_name();
+    let server_name = ctx.transcriber.preferred_server_name(&cfg);
     let (history_entries, stats) = {
         let hist = ctx.history.lock().unwrap();
         let entries = hist
@@ -1086,7 +1088,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     if !llm_provider.is_empty()
         && !matches!(
             llm_provider.as_str(),
-            "chatgpt" | "openai" | "anthropic" | "gemini" | "ollama"
+            "server" | "chatgpt" | "openai" | "anthropic" | "gemini" | "ollama"
         )
     {
         return json_no_store(
@@ -1108,6 +1110,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         }
     }
 
+    let prev_cfg = ctx.config.lock().unwrap().clone();
     let mut cfg = ClientConfig::load(&ctx.config_path);
     cfg.hotkey_mode = if body
         .get("hotkey_mode")
@@ -1345,8 +1348,24 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             json!({ "ok": false, "error": e.to_string() }),
         );
     }
+    let should_recheck_health = cfg.recognition_place != prev_cfg.recognition_place
+        || cfg.server_urls != prev_cfg.server_urls
+        || cfg.preferred_server != prev_cfg.preferred_server
+        || cfg.local_fallback != prev_cfg.local_fallback
+        || (cfg.recognition_place == "server" && ctx.transcriber.server_info_snapshot().is_empty());
+    let cfg_for_health = if should_recheck_health {
+        Some(cfg.clone())
+    } else {
+        None
+    };
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
+    }
+    if let Some(cfg_check) = cfg_for_health {
+        let trans = Arc::clone(&ctx.transcriber);
+        tokio::task::spawn_blocking(move || {
+            let _ = trans.check_server_health(&cfg_check);
+        });
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
@@ -1445,6 +1464,50 @@ async fn post_chatgpt_signout(State(ctx): State<Arc<AppContext>>) -> Response {
 
 async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
     let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    if provider == "server" {
+        let cfg = ClientConfig::load(&ctx.config_path);
+        if !cfg.uses_servers() {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "先に「声を文字にする場所」で「別のパソコン」を設定してください" }),
+            );
+        }
+        let servers = ctx.transcriber.ordered_servers(&cfg);
+        if servers.is_empty() {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "先に「声を文字にする場所」で「別のパソコン」を設定してください" }),
+            );
+        }
+        let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
+        return match tokio::task::spawn_blocking(move || {
+            crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &[], false, timeout)
+        })
+        .await
+        {
+            Ok(Ok(res)) if !res.text.is_empty() => json_no_store(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "before": TEST_TEXT,
+                    "text": res.text,
+                    "model": res.model,
+                    "ms": res.elapsed_ms.round() as i64,
+                }),
+            ),
+            Ok(Ok(_)) => json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "認識サーバーの AI から返事がありませんでした" }),
+            ),
+            Ok(Err(e)) => {
+                json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
+            }
+            Err(e) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": e.to_string() }),
+            ),
+        };
+    }
     if provider == "chatgpt" {
         let root = ctx.root_dir.clone();
         let model = body
@@ -1511,6 +1574,12 @@ async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
 
 async fn post_llm_models(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
     let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    if provider == "server" {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "認識サーバー側で設定されたモデルを使います" }),
+        );
+    }
     if provider == "chatgpt" {
         let root = ctx.root_dir.clone();
         return match tokio::task::spawn_blocking(move || chatgpt_auth::list_models(&root)).await {
@@ -1548,6 +1617,23 @@ async fn post_find_servers(State(ctx): State<Arc<AppContext>>) -> Response {
         .await
         .unwrap_or_default();
     json_no_store(StatusCode::OK, json!({ "servers": servers }))
+}
+
+async fn post_find_llm_servers(State(ctx): State<Arc<AppContext>>) -> Response {
+    let (llm_url, server_urls, server_names) = {
+        let cfg = ctx.config.lock().unwrap();
+        (
+            cfg.llm_base_url.clone(),
+            cfg.server_urls.clone(),
+            cfg.server_names.clone(),
+        )
+    };
+    let servers = tokio::task::spawn_blocking(move || {
+        find_llm_servers(&llm_url, &server_urls, &server_names)
+    })
+    .await
+    .unwrap_or_default();
+    json_no_store(StatusCode::OK, json!({ "ok": true, "servers": servers }))
 }
 
 fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<String, String> {
@@ -2301,6 +2387,7 @@ mod tests {
 
         // form POST（非 JSON）拒否
         let bad_ctype = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2313,6 +2400,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_ctype.status(), StatusCode::FORBIDDEN);
+
+        // /api/llm/find_servers も外部 Origin からの POST を拒否すること
+        let bad_llm_find = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/llm/find_servers")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_llm_find.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2337,5 +2440,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&dev_bytes[..], b"STALE");
+    }
+
+    #[tokio::test]
+    async fn post_settings_accepts_server_llm_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let app = router(ctx.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "llm_provider": "server",
+                            "llm_auto_refine": true,
+                            "recognition_place": "local"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = ClientConfig::load(&ctx.config_path);
+        assert_eq!(saved.llm_provider, "server");
+        assert!(saved.llm_auto_refine);
     }
 }

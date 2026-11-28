@@ -42,19 +42,22 @@ fn is_chat_app(app: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
-fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> String {
-    let mut parts = Vec::new();
+/// 辞書から AI 整形時に優先したい固有名詞・用語の一覧を集める。
+pub fn collect_llm_hint_terms(dict: &CustomDictionary) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for w in dict.active_hotwords() {
-        if !w.is_empty() && !terms.contains(&w) {
-            terms.push(w);
+        let clean: String = w.chars().filter(|c| !c.is_control()).collect();
+        let t = clean.trim().to_string();
+        if !t.is_empty() && !terms.contains(&t) {
+            terms.push(t);
         }
         if terms.len() >= 40 {
             break;
         }
     }
     for (_, v) in dict.replacements() {
-        let t = v.trim().to_string();
+        let clean: String = v.chars().filter(|c| !c.is_control()).collect();
+        let t = clean.trim().to_string();
         if !t.is_empty() && !terms.contains(&t) {
             terms.push(t);
         }
@@ -62,6 +65,12 @@ fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> 
             break;
         }
     }
+    terms
+}
+
+fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    let terms = collect_llm_hint_terms(dict);
     if !terms.is_empty() {
         parts.push(format!(
             "以下の用語・固有名詞は、文脈に合う場合この表記を優先してください: {}",
@@ -72,6 +81,118 @@ fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> 
         parts.push("チャットアプリ向けの自然な短文にし、文末の「。」は省いてください。".into());
     }
     parts.join("\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerRefineResult {
+    pub text: String,
+    pub model: String,
+    pub elapsed_ms: f64,
+}
+
+/// 設定から認識サーバー URL 一覧（優先サーバーを先頭）を正規化して返す。
+pub fn ordered_server_urls(cfg: &ClientConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let pref = cfg.preferred_server.trim().trim_end_matches('/');
+    if !pref.is_empty() {
+        out.push(pref.to_string());
+    }
+    for raw in &cfg.server_urls {
+        let u = raw.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// 認識サーバー（`onseiman-server`）の `POST /refine` にテキストを送って AI 整形する。
+pub fn refine_via_server(
+    server_url: &str,
+    text: &str,
+    hints: &[String],
+    chat_mode: bool,
+    timeout_sec: f64,
+) -> Result<ServerRefineResult, String> {
+    let base = server_url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("認識サーバーの URL が正しくありません".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs_f64(
+            timeout_sec.clamp(2.0, 120.0),
+        ))
+        .redirects(0)
+        .build();
+    let url = format!("{base}/refine");
+    let payload = serde_json::json!({
+        "text": text,
+        "hints": hints,
+        "chat_mode": chat_mode,
+    });
+    match agent.post(&url).send_json(payload) {
+        Ok(resp) => {
+            let data: serde_json::Value = resp
+                .into_json()
+                .map_err(|e| format!("認識サーバー AI の返事を読めませんでした: {e}"))?;
+            let out = data["text"].as_str().unwrap_or("").trim().to_string();
+            let model = data["model"].as_str().unwrap_or("").to_string();
+            let elapsed_ms = data["elapsed_ms"].as_f64().unwrap_or(0.0);
+            Ok(ServerRefineResult {
+                text: out,
+                model,
+                elapsed_ms,
+            })
+        }
+        Err(ureq::Error::Status(404, _)) => Err(
+            "認識サーバーが古い版のため AI 整形に対応していません（サーバー側を更新してください）"
+                .into(),
+        ),
+        Err(ureq::Error::Status(503, _)) => Err(
+            "認識サーバー側で AI 整形が有効になっていません（サーバー側の設定を確認してください）"
+                .into(),
+        ),
+        Err(ureq::Error::Status(code, resp)) => {
+            let raw = resp.into_string().unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(String::from))
+                .unwrap_or(raw);
+            let detail: String = detail.chars().take(160).collect();
+            Err(if detail.is_empty() {
+                format!("認識サーバーの AI でエラーが起きました（{code}）")
+            } else {
+                format!("認識サーバーの AI でエラーが起きました（{code}）: {detail}")
+            })
+        }
+        Err(ureq::Error::Transport(e)) => Err(format!(
+            "認識サーバーの AI につながりませんでした: {}",
+            e.message().unwrap_or("接続エラー")
+        )),
+    }
+}
+
+/// 候補となる認識サーバー URL 一覧へ順に `/refine` を試す。
+pub fn refine_via_server_list(
+    urls: &[String],
+    text: &str,
+    hints: &[String],
+    chat_mode: bool,
+    timeout_sec: f64,
+) -> Result<ServerRefineResult, String> {
+    let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
+    for url in urls {
+        match refine_via_server(url, text, hints, chat_mode, timeout_sec) {
+            Ok(res) if !res.text.trim().is_empty() => return Ok(res),
+            Ok(_) => {
+                last_err = "認識サーバーの AI から返事がありませんでした".into();
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// AI 仕上げ後のテキストから改行・制御文字（CR/LF/ESC/C0/C1/U+2028/U+2029）を除去し上限長へ収める。
@@ -156,8 +277,30 @@ pub fn format_utterance_full(
     let mut llm_error = None;
     let want_llm = (force_llm || cfg.llm_auto_refine) && !cfg.llm_provider.trim().is_empty();
     if want_llm && !text.trim().is_empty() {
-        let context_hint = build_llm_context_hint(dict, target_app);
-        if cfg.llm_provider == "chatgpt" {
+        if cfg.llm_provider == "server" {
+            if !cfg.uses_servers() {
+                llm_error =
+                    Some("先に「声を文字にする場所」で「別のパソコン」を設定してください".into());
+            } else {
+                let urls = ordered_server_urls(cfg);
+                let hints = collect_llm_hint_terms(dict);
+                let chat_mode = is_chat_app(target_app);
+                let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
+                match refine_via_server_list(&urls, &text, &hints, chat_mode, timeout) {
+                    Ok(res) => {
+                        let cleaned = sanitize_llm_output(&res.text);
+                        if !cleaned.is_empty() {
+                            text = cleaned;
+                            used_llm = true;
+                        }
+                    }
+                    Err(e) => {
+                        llm_error = Some(e);
+                    }
+                }
+            }
+        } else if cfg.llm_provider == "chatgpt" {
+            let context_hint = build_llm_context_hint(dict, target_app);
             if let Some(root) = root_dir {
                 match crate::chatgpt_auth::refine_dictation_with_context(
                     root,
@@ -179,6 +322,7 @@ pub fn format_utterance_full(
                 }
             }
         } else {
+            let context_hint = build_llm_context_hint(dict, target_app);
             let stored = cfg
                 .llm_api_keys
                 .get(&cfg.llm_provider)
@@ -252,5 +396,77 @@ mod tests {
             sanitize_llm_output("  <transcript>こんにちは\r\n世界</transcript>  "),
             "こんにちは 世界"
         );
+    }
+
+    #[test]
+    fn refine_via_server_and_format_utterance_handle_success_and_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn start_mock(
+            status: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_cl = Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                while !stop_cl.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{addr}"), stop, h)
+        }
+
+        let (url_ok, stop1, h1) = start_mock(
+            "200 OK",
+            r#"{"text":"<transcript>テスト整文。</transcript>","model":"gemma4:e4b","elapsed_ms":42.0}"#,
+        );
+        let cfg = ClientConfig {
+            recognition_place: "server".into(),
+            server_urls: vec![url_ok.clone()],
+            llm_provider: "server".into(),
+            llm_auto_refine: true,
+            ..Default::default()
+        };
+        let dict = CustomDictionary::from_value(&json!({"hotwords": ["OnseiMan"]}));
+        let out = format_utterance_full("えーとてすと", &cfg, &dict, false, None, None);
+        assert!(out.used_llm);
+        assert_eq!(out.text, "テスト整文。");
+        assert!(out.llm_error.is_none());
+        stop1.store(true, Ordering::Relaxed);
+        let _ = h1.join();
+
+        let (url_404, stop2, h2) = start_mock("404 Not Found", r#"{"detail":"Not Found"}"#);
+        let err_404 = refine_via_server(&url_404, "テスト", &[], false, 5.0).unwrap_err();
+        assert!(err_404.contains("古い版"), "{err_404}");
+        stop2.store(true, Ordering::Relaxed);
+        let _ = h2.join();
+
+        let (url_503, stop3, h3) =
+            start_mock("503 Service Unavailable", r#"{"detail":"disabled"}"#);
+        let err_503 = refine_via_server(&url_503, "テスト", &[], false, 5.0).unwrap_err();
+        assert!(err_503.contains("有効になっていません"), "{err_503}");
+        stop3.store(true, Ordering::Relaxed);
+        let _ = h3.join();
     }
 }

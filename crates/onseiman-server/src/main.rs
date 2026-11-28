@@ -12,7 +12,7 @@ use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use onseiman_server::{app, log, Config, Limits};
+use onseiman_server::{app, is_loopback_http_url, log, AiConfig, Config, Limits};
 use onseiman_speech::{setup, SpeechEngine};
 
 struct Args {
@@ -22,6 +22,10 @@ struct Args {
     threads: u32,
     device: String,
     root: PathBuf,
+    ai_model: Option<String>,
+    ai_url: Option<String>,
+    ai_keep_alive: Option<String>,
+    no_ai: bool,
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -49,6 +53,10 @@ fn parse_args() -> Result<Args, String> {
         root: std::env::var_os("ONSEIMAN_ROOT")
             .map(PathBuf::from)
             .unwrap_or(exe_dir),
+        ai_model: None,
+        ai_url: None,
+        ai_keep_alive: None,
+        no_ai: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -71,12 +79,17 @@ fn parse_args() -> Result<Args, String> {
             }
             "--device" => a.device = value("--device")?,
             "--root" => a.root = PathBuf::from(value("--root")?),
+            "--ai-model" => a.ai_model = Some(value("--ai-model")?),
+            "--ai-url" => a.ai_url = Some(value("--ai-url")?),
+            "--ai-keep-alive" => a.ai_keep_alive = Some(value("--ai-keep-alive")?),
+            "--no-ai" => a.no_ai = true,
             // 前の版の起動の登録（Mac の launchd など）が付けている。受け取って使わない
             "--provider" => {
                 value("--provider")?;
             }
             "-h" | "--help" => {
                 println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--root <フォルダ>]");
+                println!("                [--ai-model <モデル名>] [--ai-url http://127.0.0.1:11434] [--ai-keep-alive 30m] [--no-ai]");
                 println!("onseiman-server setup [--root <フォルダ>]   聞き取りの部品を用意する");
                 std::process::exit(0);
             }
@@ -181,10 +194,72 @@ fn main() {
     let data_dir = std::env::var_os("ONSEIMAN_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| args.root.join("server_data"));
+    let ai_cfg_path = data_dir.join("ai_config.json");
+    let mut ai = match AiConfig::load_file(&ai_cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            log!("警告: {e}");
+            AiConfig::default()
+        }
+    };
+    if let Ok(u) = std::env::var("ONSEIMAN_AI_URL") {
+        if !u.trim().is_empty() {
+            ai.base_url = u.trim().to_string();
+        }
+    }
+    if let Ok(m) = std::env::var("ONSEIMAN_AI_MODEL") {
+        if !m.trim().is_empty() {
+            ai.model = m.trim().to_string();
+            ai.enabled = true;
+        }
+    }
+    if let Ok(ka) = std::env::var("ONSEIMAN_AI_KEEP_ALIVE") {
+        if !ka.trim().is_empty() {
+            ai.keep_alive = ka.trim().to_string();
+        }
+    }
+    if let Ok(en) = std::env::var("ONSEIMAN_AI_ENABLED") {
+        match en.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => ai.enabled = true,
+            "0" | "false" | "no" | "off" => ai.enabled = false,
+            _ => {}
+        }
+    }
+    if let Some(ref u) = args.ai_url {
+        ai.base_url = u.trim().to_string();
+    }
+    if let Some(ref m) = args.ai_model {
+        ai.model = m.trim().to_string();
+        ai.enabled = !ai.model.is_empty();
+    }
+    if let Some(ref ka) = args.ai_keep_alive {
+        ai.keep_alive = ka.trim().to_string();
+    }
+    if args.no_ai {
+        ai.enabled = false;
+    }
+    if ai.enabled && !is_loopback_http_url(&ai.base_url) {
+        log!("警告: AI サーバー URL は 127.0.0.1 / localhost のみ許可されます（AI 整形を無効にします）");
+        ai.enabled = false;
+    }
+    if ai.enabled && ai.model.trim().is_empty() {
+        log!("警告: AI モデル名が未設定のため、AI 整形を無効にします");
+        ai.enabled = false;
+    }
+    if ai.is_ready() {
+        log!(
+            "AI 整形: 有効 (model={}, keep_alive={})",
+            ai.model,
+            ai.keep_alive
+        );
+    } else {
+        log!("AI 整形: 無効");
+    }
     let cfg = Config {
         dict_dir: data_dir.join("dicts"),
         server_name: server_name.clone(),
         limits: Limits::default(),
+        ai,
     };
     let provider = engine.active_provider();
     let router = app(engine.clone(), cfg);

@@ -471,14 +471,20 @@
                 <label class="lbl">頼む AI</label>
                 <select id="set-llm-provider" class="inp">
                   <option value="">使わない</option>
+                  <option value="server">認識サーバーの AI を使う（Mac 等・おすすめ）</option>
                   <option value="chatgpt">ChatGPT（Plus / Pro サブスクでサインイン）</option>
                   <option value="openai">GPT（OpenAI API キー）</option>
                   <option value="anthropic">Claude（Anthropic）</option>
                   <option value="gemini">Gemini（Google）</option>
-                  <option value="ollama">自分で動かす AI（Ollama など）</option>
+                  <option value="ollama">別の AI サーバーを直接指定（Ollama 等・上級者向け）</option>
                 </select>
               </div>
               <div id="llm-fields" class="sub-fields" hidden>
+                <div class="form-row" id="llm-server-row" hidden>
+                  <label class="lbl">使うサーバー</label>
+                  <span id="llm-server-status" class="muted" style="flex:1"></span>
+                </div>
+                <p class="muted field-note" id="llm-server-note" hidden>認識サーバー（Mac 等）の内部にある Ollama で整形します。Ollama を外部公開せず、サーバーの持ち主が許可したモデルだけで安全に動きます。</p>
                 <div class="form-row" id="llm-chatgpt-row" hidden>
                   <label class="lbl">ChatGPT</label>
                   <span id="chatgpt-status" class="muted" style="flex:1">未サインイン</span>
@@ -486,9 +492,17 @@
                   <button type="button" class="btn sm" id="btn-chatgpt-signout" style="flex:none" hidden>サインアウト</button>
                 </div>
                 <p class="muted field-note" id="llm-chatgpt-note" hidden>ブラウザで ChatGPT にサインインして Plus / Pro プランで利用します（API 課金不要）。トークンはこのパソコン専用に暗号化保存します。</p>
-                <div class="form-row" id="llm-url-row">
-                  <label class="lbl">AI のアドレス</label>
-                  <input type="text" id="set-llm-url" class="inp" placeholder="http://192.168.1.50:11434">
+                <div id="llm-local-wrap" class="sub-fields" hidden>
+                  <p class="muted field-note">信頼できる自宅ネットワークや Tailscale 内でのみ使ってください。同じ PC に認識サーバーがある場合は「認識サーバーの AI を使う」のほうが安全です。</p>
+                  <div class="find-row">
+                    <button type="button" class="btn primary sm" id="btn-find-llm">AI サーバーをさがす</button>
+                    <span class="muted" id="llm-find-status">ボタンを押したときだけ、このパソコン・家のネットワーク・Tailscale から探します（自動接続はしません）</span>
+                  </div>
+                  <div id="found-llm-servers" class="found-list"></div>
+                  <div class="form-row" id="llm-url-row">
+                    <label class="lbl">AI のアドレス</label>
+                    <input type="text" id="set-llm-url" class="inp" placeholder="http://192.168.1.50:11434">
+                  </div>
                 </div>
                 <button type="button" class="link-btn" id="btn-llm-key-toggle" hidden>認証キーを設定（Ollama では通常不要）</button>
                 <div id="llm-key-wrap">
@@ -499,7 +513,7 @@
                   </div>
                   <p class="muted field-note" id="llm-key-note"></p>
                 </div>
-                <div class="form-row">
+                <div class="form-row" id="llm-model-row">
                   <label class="lbl">モデル</label>
                   <input type="text" id="set-llm-model" class="inp" list="llm-model-list" spellcheck="false">
                   <datalist id="llm-model-list"></datalist>

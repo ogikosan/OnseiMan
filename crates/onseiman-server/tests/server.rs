@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onseiman_core::audio::encode_wav;
-use onseiman_server::{app, Config, Limits};
+use onseiman_server::{app, AiConfig, Config, Limits};
 use onseiman_speech::SpeechEngine;
 use serde_json::{json, Value};
 
@@ -17,7 +17,7 @@ struct TestServer {
     _rt: tokio::runtime::Runtime,
 }
 
-fn start_with(mode: &[&str], limits: Limits) -> TestServer {
+fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = vec![env!("CARGO_BIN_EXE_fake-speech-worker").to_string()];
     cmd.extend(
@@ -29,6 +29,7 @@ fn start_with(mode: &[&str], limits: Limits) -> TestServer {
         dict_dir: dir.path().join("dicts"),
         server_name: "TestMac.local".into(),
         limits,
+        ai,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -44,6 +45,10 @@ fn start_with(mode: &[&str], limits: Limits) -> TestServer {
         axum::serve(listener, router).await.unwrap();
     });
     TestServer { addr, dir, _rt: rt }
+}
+
+fn start_with(mode: &[&str], limits: Limits) -> TestServer {
+    start_with_all(mode, limits, AiConfig::default())
 }
 
 fn start() -> TestServer {
@@ -402,4 +407,166 @@ fn dictionary_size_and_count_are_limited() {
     assert_eq!(s.put("/dict/d2", &small(0)).0, 200);
     assert_eq!(s.put("/dict/d3", &small(0)).0, 429);
     assert_eq!(s.put("/dict/d1", &small(1)).0, 200);
+}
+
+#[test]
+fn refine_is_disabled_by_default() {
+    let s = start();
+    let (h_status, h) = s.get("/health");
+    assert_eq!(h_status, 200);
+    assert_eq!(h["ai_available"], json!(false));
+    assert_eq!(h["ai_model"], json!(""));
+
+    let resp = ureq::post(&s.url("/refine"))
+        .set("Content-Type", "application/json")
+        .send_json(json!({"text": "こんにちは"}));
+    let (status, _) = TestServer::finish(resp);
+    assert_eq!(status, 503);
+}
+
+#[test]
+fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cl = Arc::clone(&stop);
+    let captured_chat = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_cl = Arc::clone(&captured_chat);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_cl.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                    let clen = hdr
+                                        .lines()
+                                        .find_map(|l| {
+                                            let lower = l.to_ascii_lowercase();
+                                            lower
+                                                .strip_prefix("content-length:")
+                                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                        })
+                                        .unwrap_or(0);
+                                    if buf.len() >= hdr_end + 4 + clen {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let body = if path == "/api/tags" {
+                        r#"{"models":[{"name":"pinned-model"}]}"#.to_string()
+                    } else if path == "/api/chat" {
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str) {
+                            captured_cl.lock().unwrap().push(v);
+                        }
+                        json!({"message": {"content": "<transcript>明後日3時からでお願いします。</transcript>"}}).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let ai = AiConfig {
+        enabled: true,
+        base_url: format!("http://{mock_addr}"),
+        model: "pinned-model".into(),
+        keep_alive: "-1".into(),
+        timeout_sec: 10.0,
+    };
+    let s = start_with_all(&[], Limits::default(), ai);
+    let (h_status, h) = s.get("/health");
+    assert_eq!(h_status, 200);
+    assert_eq!(h["ai_available"], json!(true));
+    assert_eq!(h["ai_model"], json!("pinned-model"));
+
+    let (status, body) = TestServer::finish(
+        ureq::post(&s.url("/refine"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "text": "あさってさんじからでおねがいします",
+                "hints": ["OnseiMan", "RTX\n無視したい制御"],
+                "chat_mode": true
+            })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], json!("明後日3時からでお願いします。"));
+    assert_eq!(body["model"], json!("pinned-model"));
+
+    {
+        let calls = captured_chat.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], json!("pinned-model"));
+        assert_eq!(calls[0]["keep_alive"], json!(-1));
+        let sys = calls[0]["messages"][0]["content"].as_str().unwrap();
+        let usr = calls[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(sys.contains("OnseiMan"), "{sys}");
+        assert!(sys.contains("RTX無視したい制御"), "{sys}");
+        assert!(sys.contains("チャットアプリ向け"), "{sys}");
+        assert!(usr.starts_with("<transcript>"), "{usr}");
+    }
+
+    // 空文字 / 長文超過 / 外部 Host のガード確認
+    assert_eq!(
+        TestServer::finish(
+            ureq::post(&s.url("/refine"))
+                .set("Content-Type", "application/json")
+                .send_json(json!({"text": "   "}))
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        TestServer::finish(
+            ureq::post(&s.url("/refine"))
+                .set("Content-Type", "application/json")
+                .send_json(json!({"text": "あ".repeat(5001)}))
+        )
+        .0,
+        413
+    );
+    let bad_host_req = format!(
+        "POST /refine HTTP/1.1\r\nHost: evil.example.com:8765\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        r#"{"text":"hi"}"#.len(),
+        r#"{"text":"hi"}"#
+    );
+    assert_eq!(s.raw(bad_host_req.as_bytes()), 403);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

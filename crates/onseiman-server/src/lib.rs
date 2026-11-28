@@ -23,12 +23,148 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use onseiman_core::audio::{decode_wav, AudioError};
 use onseiman_core::dict_format::{clean_data, valid_name};
+use onseiman_core::llm_refine::{strip_transcript_tags, LlmRefiner};
 use onseiman_core::segmenter::{
     join_segments, split_on_pauses_tagged, AudioSegment, CutKind, SegmentOptions,
 };
 use onseiman_speech::{SpeechEngine, MAX_SEGMENT_SEC};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
+
+const MAX_REFINE_OUT_CHARS: usize = 5000;
+
+/// サーバー内部のローカル LLM 接続先として許可する ループバック HTTP(S) URL か判定する。
+///
+/// 外部サーバー・LAN・Tailscale・ユーザー情報付き URL (`@`) への SSRF や誤送信を防ぐため、
+/// `127.0.0.0/8`・`localhost`・`[::1]` のみを許可する。
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((h, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+        }
+        h
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if h.contains(':')
+            || port.is_empty()
+            || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// サーバー側 AI 整形設定（サーバー起動中のローカル Ollama 等を利用する）。
+#[derive(Debug, Clone)]
+pub struct AiConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub keep_alive: String,
+    pub timeout_sec: f64,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: String::new(),
+            keep_alive: "30m".to_string(),
+            timeout_sec: 25.0,
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.model.trim().is_empty() && is_loopback_http_url(&self.base_url)
+    }
+
+    pub fn load_file(path: &FsPath) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "AI 設定ファイルを読めませんでした ({}): {e}",
+                path.display()
+            )
+        })?;
+        let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "AI 設定ファイルの JSON が不正です ({}): {e}",
+                path.display()
+            )
+        })?;
+        let Some(obj) = val.as_object() else {
+            return Err(format!(
+                "AI 設定ファイルは JSON オブジェクトにしてください ({})",
+                path.display()
+            ));
+        };
+        let mut cfg = Self::default();
+        if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+            cfg.enabled = enabled;
+        }
+        if let Some(base_url) = obj.get("base_url").and_then(Value::as_str) {
+            let u = base_url.trim();
+            if !u.is_empty() {
+                cfg.base_url = u.to_string();
+            }
+        }
+        if let Some(model) = obj.get("model").and_then(Value::as_str) {
+            cfg.model = model.trim().to_string();
+        }
+        if let Some(ka) = obj.get("keep_alive") {
+            if let Some(s) = ka.as_str() {
+                cfg.keep_alive = s.trim().to_string();
+            } else if let Some(n) = ka.as_i64() {
+                cfg.keep_alive = n.to_string();
+            }
+        }
+        if let Some(t) = obj.get("timeout_sec").and_then(Value::as_f64) {
+            if t.is_finite() {
+                cfg.timeout_sec = t.clamp(1.0, 120.0);
+            }
+        }
+        Ok(cfg)
+    }
+}
 
 #[macro_export]
 macro_rules! log {
@@ -49,6 +185,8 @@ pub struct Limits {
     pub max_concurrent_transcribe: usize,
     pub max_dict_bytes: usize,
     pub max_dict_files: usize,
+    pub max_refine_chars: usize,
+    pub max_concurrent_refine: usize,
 }
 
 impl Default for Limits {
@@ -61,6 +199,8 @@ impl Default for Limits {
             max_concurrent_transcribe: 4,
             max_dict_bytes: 2 * 1024 * 1024,
             max_dict_files: 50,
+            max_refine_chars: 5000,
+            max_concurrent_refine: 2,
         }
     }
 }
@@ -71,6 +211,7 @@ pub struct Config {
     /// このパソコンの名前（/health で返す。Host の確認にも使う）
     pub server_name: String,
     pub limits: Limits,
+    pub ai: AiConfig,
 }
 
 struct AppState {
@@ -79,6 +220,7 @@ struct AppState {
     /// 起動ごとの番号（さがす側が「同じパソコンが 2 つの行き方で見つかった」と分かるように）
     server_id: String,
     transcribe_slots: Semaphore,
+    refine_slots: Semaphore,
     dict_lock: Mutex<()>,
 }
 
@@ -183,6 +325,7 @@ async fn guard_host(State(st): State<Shared>, req: Request, next: Next) -> Respo
 }
 
 async fn health(State(st): State<Shared>) -> Json<Value> {
+    let ai_ready = st.cfg.ai.is_ready();
     Json(json!({
         "status": "ok",
         "model": st.engine.model_name(),
@@ -195,6 +338,8 @@ async fn health(State(st): State<Shared>) -> Json<Value> {
         // Python 版のアプリは、版が自分より古いときだけ「認識役が古い」と知らせる
         "version": onseiman_core::VERSION,
         "fingerprint": format!("rust-{}", onseiman_core::VERSION),
+        "ai_available": ai_ready,
+        "ai_model": if ai_ready { st.cfg.ai.model.trim() } else { "" },
     }))
 }
 
@@ -641,6 +786,134 @@ async fn not_found() -> Response {
     fail(StatusCode::NOT_FOUND, "Not Found")
 }
 
+fn sanitize_refine_output(raw: &str) -> String {
+    let stripped = strip_transcript_tags(raw);
+    let mut out = String::with_capacity(stripped.len().min(MAX_REFINE_OUT_CHARS * 4));
+    let mut prev_space = false;
+    let mut count = 0usize;
+    for c in stripped.chars() {
+        let code = c as u32;
+        if code <= 0x1F || (0x7F..=0x9F).contains(&code) || matches!(c, '\u{2028}' | '\u{2029}') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+                count += 1;
+            }
+        } else {
+            out.push(c);
+            prev_space = c == ' ';
+            count += 1;
+        }
+        if count >= MAX_REFINE_OUT_CHARS {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn build_refine_extra(hints_val: Option<&Value>, chat_mode: bool) -> String {
+    let mut parts = Vec::new();
+    if let Some(arr) = hints_val.and_then(Value::as_array) {
+        let mut terms: Vec<String> = Vec::new();
+        for item in arr.iter().take(60) {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(60).collect();
+            let trimmed = cleaned.trim().to_string();
+            if !trimmed.is_empty() && !terms.contains(&trimmed) {
+                terms.push(trimmed);
+            }
+        }
+        if !terms.is_empty() {
+            parts.push(format!(
+                "以下の用語・固有名詞は、文脈に合う場合この表記を優先してください: {}",
+                terms.join("、")
+            ));
+        }
+    }
+    if chat_mode {
+        parts.push("チャットアプリ向けの自然な短文にし、文末の「。」は省いてください。".into());
+    }
+    parts.join("\n")
+}
+
+async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -> Response {
+    if !st.cfg.ai.is_ready() {
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI refinement is not enabled on this server",
+        );
+    }
+    let raw = match body {
+        Ok(b) => b,
+        Err(e) => {
+            return fail(
+                e.status(),
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    "Request too large"
+                } else {
+                    "Invalid request"
+                },
+            )
+        }
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) else {
+        return fail(StatusCode::BAD_REQUEST, "Invalid request");
+    };
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "Empty text");
+    }
+    if text.chars().count() > st.cfg.limits.max_refine_chars {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Text too long");
+    }
+    let chat_mode = obj
+        .get("chat_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let extra = build_refine_extra(obj.get("hints"), chat_mode);
+
+    let Ok(_slot) = st.refine_slots.acquire().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
+    let ai = st.cfg.ai.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, ai.timeout_sec)?
+            .with_keep_alive(&ai.keep_alive);
+        let res = refiner.refine_dictation_with_context(&text, &extra)?;
+        let cleaned = sanitize_refine_output(&res.text);
+        if cleaned.is_empty() {
+            return Err("AI returned empty text".to_string());
+        }
+        log!(
+            "AI 整形完了 ({:.0} ms, {}文字)",
+            res.elapsed_ms,
+            cleaned.chars().count()
+        );
+        Ok(json!({
+            "text": cleaned,
+            "model": res.model,
+            "elapsed_ms": (res.elapsed_ms * 10.0).round() / 10.0,
+        }))
+    })
+    .await;
+
+    match done {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => {
+            log!("AI 整形に失敗しました: {e}");
+            fail(StatusCode::BAD_GATEWAY, "AI refinement failed")
+        }
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "AI refinement failed"),
+    }
+}
+
 /// 受け口を組み立てる。
 pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
     let limits = cfg.limits.clone();
@@ -648,6 +921,7 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         engine,
         server_id: new_id(),
         transcribe_slots: Semaphore::new(limits.max_concurrent_transcribe),
+        refine_slots: Semaphore::new(limits.max_concurrent_refine),
         dict_lock: Mutex::new(()),
         cfg,
     });
@@ -657,6 +931,10 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         .route(
             "/transcribe",
             post(transcribe).layer(DefaultBodyLimit::max(limits.max_audio_bytes + 64 * 1024)),
+        )
+        .route(
+            "/refine",
+            post(refine).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/dict/{name}",
@@ -724,5 +1002,53 @@ mod tests {
         let (a, b) = (new_id(), new_id());
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn loopback_http_url_allows_only_local_loopback() {
+        for ok in [
+            "http://127.0.0.1:11434",
+            "https://127.0.0.1:11434",
+            "http://127.0.1.5:11434/",
+            "http://localhost:11434",
+            "HTTP://LOCALHOST:11434/v1",
+            "http://[::1]:11434",
+        ] {
+            assert!(is_loopback_http_url(ok), "should allow: {ok}");
+        }
+        for ng in [
+            "",
+            "127.0.0.1:11434",
+            "ftp://127.0.0.1:11434",
+            "http://192.168.1.50:11434",
+            "http://100.64.0.10:11434",
+            "https://example.com:11434",
+            "http://127.0.0.1@evil.com:11434",
+            "http://localhost@evil.com:11434",
+            "http://[::1",
+        ] {
+            assert!(!is_loopback_http_url(ng), "should reject: {ng}");
+        }
+    }
+
+    #[test]
+    fn ai_config_loads_file_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        let def = AiConfig::load_file(&missing).unwrap();
+        assert!(!def.enabled);
+        assert_eq!(def.base_url, "http://127.0.0.1:11434");
+
+        let p = dir.path().join("ai_config.json");
+        std::fs::write(
+            &p,
+            "\u{feff}{\"enabled\":true,\"base_url\":\"http://127.0.0.1:11434\",\"model\":\"gemma4:e4b\",\"keep_alive\":-1,\"timeout_sec\":15}",
+        )
+        .unwrap();
+        let loaded = AiConfig::load_file(&p).unwrap();
+        assert!(loaded.is_ready());
+        assert_eq!(loaded.model, "gemma4:e4b");
+        assert_eq!(loaded.keep_alive, "-1");
+        assert_eq!(loaded.timeout_sec, 15.0);
     }
 }

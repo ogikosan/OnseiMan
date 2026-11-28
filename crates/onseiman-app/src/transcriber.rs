@@ -90,6 +90,10 @@ pub struct ServerInfo {
     pub engine: String,
     pub max_segment_sec: Option<f64>,
     pub provider: String,
+    #[serde(default)]
+    pub ai_available: bool,
+    #[serde(default)]
+    pub ai_model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -142,12 +146,42 @@ impl HybridTranscriber {
             .unwrap_or_default()
     }
 
-    pub fn preferred_server_name(&self) -> String {
+    pub fn preferred_server_name(&self, cfg: &ClientConfig) -> String {
         let Ok(st) = self.state.lock() else {
             return String::new();
         };
+        let target = if !st.preferred.is_empty() {
+            st.preferred.trim().trim_end_matches('/').to_string()
+        } else if Self::uses_servers(cfg) && st.last_backend_status.starts_with("LAN") {
+            let pref = cfg.preferred_server.trim().trim_end_matches('/');
+            if !pref.is_empty() {
+                pref.to_string()
+            } else {
+                cfg.server_urls
+                    .first()
+                    .map(|u| u.trim().trim_end_matches('/').to_string())
+                    .unwrap_or_default()
+            }
+        } else {
+            String::new()
+        };
+        if target.is_empty() {
+            return String::new();
+        }
+        if let Some(custom) = cfg.server_names.iter().find_map(|(k, v)| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty() && k.trim().trim_end_matches('/') == target)
+                .then(|| trimmed.to_string())
+        }) {
+            return custom;
+        }
         st.server_info
-            .get(&st.preferred)
+            .get(&target)
+            .or_else(|| {
+                st.server_info.iter().find_map(|(k, info)| {
+                    (k.trim().trim_end_matches('/') == target).then_some(info)
+                })
+            })
             .map(|i| i.name.clone())
             .unwrap_or_default()
     }
@@ -267,6 +301,17 @@ impl HybridTranscriber {
                 .and_then(|v| v.as_str())
                 .unwrap_or("lan")
                 .to_string(),
+            ai_available: data
+                .get("ai_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ai_model: data
+                .get("ai_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(128)
+                .collect(),
         };
         if let Ok(mut st) = self.state.lock() {
             st.server_info.insert(base_url.to_string(), info.clone());
@@ -321,6 +366,7 @@ impl HybridTranscriber {
             st.last_backend_status = format!("LAN ({prov})");
             return chosen;
         }
+        st.preferred.clear();
         if cfg.local_fallback || !Self::uses_servers(cfg) {
             st.last_backend_status = "Local".into();
         } else {
@@ -519,5 +565,51 @@ mod tests {
             "こんにちは 世界"
         );
         assert_eq!(clean_asr_text("  /SIL テスト <|endoftext|> "), "テスト");
+    }
+
+    #[test]
+    fn preferred_server_name_uses_config_name_before_health_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let trans = HybridTranscriber::new(dir.path().to_path_buf());
+        let url = "http://192.168.1.50:8765";
+        let mut cfg = ClientConfig {
+            recognition_place: "server".into(),
+            server_urls: vec![url.into()],
+            ..Default::default()
+        };
+        cfg.server_names.insert(format!("{url}/"), "Mac".into());
+
+        {
+            let mut st = trans.state.lock().unwrap();
+            st.preferred = url.into();
+            st.last_backend_status = "LAN (speech.cpp-gpu)".into();
+        }
+        // /health 前でも cfg.server_names の名前を返すこと
+        assert_eq!(trans.preferred_server_name(&cfg), "Mac");
+
+        // server_info があるときも、ユーザー設定名が優先されること
+        {
+            let mut st = trans.state.lock().unwrap();
+            st.server_info.insert(
+                url.into(),
+                ServerInfo {
+                    version: "2.0.15".into(),
+                    fingerprint: "rust-2.0.15".into(),
+                    name: "AutoMac".into(),
+                    id: "id-1".into(),
+                    engine: "haas".into(),
+                    max_segment_sec: Some(9.0),
+                    provider: "speech.cpp-gpu".into(),
+                    ai_available: false,
+                    ai_model: String::new(),
+                },
+            );
+        }
+        cfg.server_names.insert(url.into(), "MyCustomMac".into());
+        assert_eq!(trans.preferred_server_name(&cfg), "MyCustomMac");
+
+        // ユーザー設定名が空なら /health の名前にフォールバックすること
+        cfg.server_names.clear();
+        assert_eq!(trans.preferred_server_name(&cfg), "AutoMac");
     }
 }
