@@ -119,6 +119,34 @@ pub fn normalize_voice_dynamics(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     out
 }
 
+/// 音声らしい区間が一定以上含まれるか判定する。無音や単発のクリック音を弾く。
+pub fn has_speech_energy(samples: &[f32], sample_rate: u32) -> bool {
+    if samples.is_empty() || sample_rate == 0 {
+        return false;
+    }
+    let win = ((sample_rate as usize) * 20 / 1000).max(1);
+    let mut active_windows = 0usize;
+    for chunk in samples.chunks(win) {
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        for &s in chunk {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += (s as f64) * (s as f64);
+        }
+        let rms = (sum_sq / chunk.len() as f64).sqrt() as f32;
+        if peak >= 0.008 && rms >= 0.003 {
+            active_windows += 1;
+            if active_windows >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// モノラルの -1.0〜1.0 の並びを、16 ビットの WAV にする。
 pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     let spec = hound::WavSpec {
@@ -194,5 +222,23 @@ mod tests {
         let (mono, sr) = decode_wav(&buf.into_inner(), None).unwrap();
         assert_eq!((mono.len(), sr), (100, 8000));
         assert!((mono[0] - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn has_speech_energy_rejects_silence_and_single_click_and_accepts_quiet_voice() {
+        assert!(!has_speech_energy(&[], 16_000));
+        assert!(!has_speech_energy(&vec![0.0; 12_800], 16_000));
+        assert!(!has_speech_energy(&vec![0.001; 12_800], 16_000));
+
+        let mut click = vec![0.0f32; 12_800];
+        for s in &mut click[1000..1010] {
+            *s = 0.25;
+        }
+        assert!(!has_speech_energy(&click, 16_000));
+
+        let quiet_voice: Vec<f32> = (0..4000)
+            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(has_speech_energy(&quiet_voice, 16_000));
     }
 }

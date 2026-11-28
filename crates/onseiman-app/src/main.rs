@@ -66,7 +66,7 @@ fn default_root() -> PathBuf {
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
-use onseiman_core::audio::{encode_wav, normalize_voice_dynamics};
+use onseiman_core::audio::{encode_wav, has_speech_energy, normalize_voice_dynamics};
 use onseiman_core::segmenter::{AdaptiveSegmenter, CutKind};
 use onseiman_core::voice_commands::is_undo_command;
 use onseiman_platform::audio_mute::AudioMuteGuard;
@@ -359,6 +359,7 @@ struct ActiveSession {
     live: Option<LiveTranscription>,
     adaptive_seg: Option<AdaptiveSegmenter>,
     submitted_samples: Vec<f32>,
+    started_at: std::time::Instant,
 }
 
 fn restore_idle_tray(ctx: &AppContext, tray: &TrayIcon) {
@@ -559,6 +560,7 @@ fn start_hotkey_loop(
                         live,
                         adaptive_seg,
                         submitted_samples: Vec::new(),
+                        started_at: std::time::Instant::now(),
                     });
                     play_beep(cfg.beep_enabled, if use_ai { 1040 } else { 880 }, 55);
                     eprintln!("録音開始 (ai={use_ai})");
@@ -587,14 +589,28 @@ fn start_hotkey_loop(
             let mut all_samples = std::mem::take(&mut sess.submitted_samples);
             all_samples.extend_from_slice(&tail_samples);
             let duration_sec = all_samples.len() as f64 / 16_000.0;
-            if duration_sec < min_dur {
+            let active_sec = sess.started_at.elapsed().as_secs_f64();
+            if active_sec < min_dur || duration_sec < min_dur {
                 if let Some(mut live) = sess.live.take() {
                     live.cancel();
                 }
                 play_beep(beep_enabled, 300, 120);
                 ov.set_state(OverlayState::Hidden);
                 restore_idle_tray(ctx, &tray);
-                eprintln!("録音が短すぎるためスキップ ({duration_sec:.2}s)");
+                eprintln!(
+                    "録音が短すぎるためスキップ (経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
+                );
+                return;
+            }
+            let has_live_segments = sess.live.as_ref().is_some_and(|l| l.segment_count() > 0);
+            if !has_live_segments && !has_speech_energy(&all_samples, 16_000) {
+                if let Some(mut live) = sess.live.take() {
+                    live.cancel();
+                }
+                play_beep(beep_enabled, 300, 120);
+                ov.set_state(OverlayState::Hidden);
+                restore_idle_tray(ctx, &tray);
+                eprintln!("無音のため文字起こしをスキップ ({duration_sec:.2}s)");
                 return;
             }
             play_beep(beep_enabled, 660, 50);

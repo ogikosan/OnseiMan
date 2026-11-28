@@ -7,9 +7,10 @@
 #[cfg(windows)]
 mod imp {
     use windows::core::{Interface, GUID};
+    use windows::Win32::Foundation::S_OK;
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        ISimpleAudioVolume, MMDeviceEnumerator,
+        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -58,9 +59,15 @@ mod imp {
                     let Ok(ctrl) = session_enum.GetSession(i) else {
                         continue;
                     };
+                    if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                        continue;
+                    }
                     let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                         continue;
                     };
+                    if ctrl2.IsSystemSoundsSession() == S_OK {
+                        continue;
+                    }
                     let pid = ctrl2.GetProcessId().unwrap_or(0);
                     if pid == 0 || pid == self_pid {
                         continue;
