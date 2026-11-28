@@ -195,7 +195,7 @@ mod imp {
         };
         if fg.is_null() {
             if let Some(snap) = snapshot {
-                let _ = snap.restore(Some(paste_seq));
+                let _ = snap.restore(Some(paste_seq), Some(text));
             }
             return PasteResult {
                 ok: false,
@@ -209,7 +209,7 @@ mod imp {
         }
         if !send_paste_shortcut() {
             if let Some(snap) = snapshot {
-                let _ = snap.restore(Some(paste_seq));
+                let _ = snap.restore(Some(paste_seq), Some(text));
             }
             return PasteResult {
                 ok: false,
@@ -221,7 +221,7 @@ mod imp {
         if restore_clipboard {
             if let Some(snap) = snapshot {
                 thread::sleep(Duration::from_millis(restore_delay_ms.max(150) as u64));
-                let restored = snap.restore(Some(paste_seq));
+                let restored = snap.restore(Some(paste_seq), Some(text));
                 return PasteResult {
                     ok: true,
                     reason: "pasted",

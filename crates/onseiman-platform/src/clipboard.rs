@@ -46,12 +46,12 @@ mod imp {
     }
 
     fn open_retry() -> bool {
-        for _ in 0..12 {
+        for _ in 0..20 {
             // SAFETY: Win32 OpenClipboard with NULL hwnd.
             if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
                 return true;
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(20));
         }
         false
     }
@@ -92,6 +92,63 @@ mod imp {
         set_dword_format_locked("CanUploadToCloudClipboard", 0);
     }
 
+    fn read_unicode_locked() -> Option<String> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return None;
+            }
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if h.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(h) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_u16 = GlobalSize(h) / std::mem::size_of::<u16>();
+            let mut len = 0usize;
+            while len < max_u16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(h);
+            Some(text)
+        }
+    }
+
+    fn has_exclude_marker_locked() -> bool {
+        let fmt = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
+    }
+
+    fn duplicate_global_fallback(src: *mut c_void, sz: usize) -> *mut c_void {
+        if src.is_null() || sz == 0 {
+            return ptr::null_mut();
+        }
+        unsafe {
+            let src_ptr = GlobalLock(src) as *const u8;
+            if src_ptr.is_null() {
+                return ptr::null_mut();
+            }
+            let dst_handle = GlobalAlloc(GMEM_MOVEABLE, sz);
+            if dst_handle.is_null() {
+                GlobalUnlock(src);
+                return ptr::null_mut();
+            }
+            let dst_ptr = GlobalLock(dst_handle) as *mut u8;
+            if dst_ptr.is_null() {
+                GlobalUnlock(src);
+                GlobalFree(dst_handle);
+                return ptr::null_mut();
+            }
+            ptr::copy_nonoverlapping(src_ptr, dst_ptr, sz);
+            GlobalUnlock(dst_handle);
+            GlobalUnlock(src);
+            dst_handle
+        }
+    }
+
     fn write_unicode_locked(text: &str) -> bool {
         unsafe {
             let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -124,27 +181,7 @@ mod imp {
         if !open_retry() {
             return None;
         }
-        let result = unsafe {
-            let h = GetClipboardData(CF_UNICODETEXT);
-            if h.is_null() {
-                None
-            } else {
-                let ptr = GlobalLock(h) as *const u16;
-                if ptr.is_null() {
-                    None
-                } else {
-                    let max_u16 = GlobalSize(h) / std::mem::size_of::<u16>();
-                    let mut len = 0usize;
-                    while len < max_u16 && *ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let text = String::from_utf16_lossy(slice);
-                    GlobalUnlock(h);
-                    Some(text)
-                }
-            }
-        };
+        let result = read_unicode_locked();
         unsafe {
             CloseClipboard();
         }
@@ -182,15 +219,15 @@ mod imp {
                 wrote
             }
         };
-        let seq = if ok {
-            Some(unsafe { GetClipboardSequenceNumber() })
-        } else {
-            None
-        };
         unsafe {
             CloseClipboard();
         }
-        seq
+        // CloseClipboard で Windows が番号確定・インクリメントするため、必ず Close 後に読む
+        if ok {
+            Some(unsafe { GetClipboardSequenceNumber() })
+        } else {
+            None
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -266,6 +303,9 @@ mod imp {
             "DataObject",
             "Ole Private Data",
             "Wine Marshalled DataObject",
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
         ]
         .iter()
         .any(|t| name.eq_ignore_ascii_case(t))
@@ -294,7 +334,7 @@ mod imp {
                         continue;
                     }
                     if formats.len() >= SNAPSHOT_MAX_FORMATS {
-                        break false;
+                        break true;
                     }
                     let Some(kind) = FormatKind::from_format(fmt) else {
                         continue;
@@ -303,19 +343,24 @@ mod imp {
                     if src.is_null() {
                         continue;
                     }
-                    if matches!(kind, FormatKind::Global) {
-                        let sz = GlobalSize(src);
-                        if sz == 0 || used_bytes.saturating_add(sz) > SNAPSHOT_MAX_BYTES {
-                            continue;
-                        }
-                        used_bytes += sz;
-                    }
                     let dup = match kind {
                         FormatKind::EnhMetafile => CopyEnhMetaFileW(src, ptr::null()),
                         FormatKind::Bitmap => OleDuplicateData(src, 2, GMEM_MOVEABLE),
                         FormatKind::Palette => OleDuplicateData(src, 9, GMEM_MOVEABLE),
                         FormatKind::MetafilePict => OleDuplicateData(src, 3, GMEM_MOVEABLE),
-                        FormatKind::Global => OleDuplicateData(src, fmt as u16, GMEM_MOVEABLE),
+                        FormatKind::Global => {
+                            let sz = GlobalSize(src);
+                            if sz == 0 || used_bytes.saturating_add(sz) > SNAPSHOT_MAX_BYTES {
+                                continue;
+                            }
+                            used_bytes += sz;
+                            let d = OleDuplicateData(src, fmt as u16, GMEM_MOVEABLE);
+                            if d.is_null() {
+                                duplicate_global_fallback(src, sz)
+                            } else {
+                                d
+                            }
+                        }
                     };
                     if dup.is_null() {
                         continue;
@@ -350,21 +395,25 @@ mod imp {
 
         /// 元のクリップボードを復元する（元が空なら空にする）。
         /// 待機中に他アプリがクリップボードを書き換えていた場合は上書きしない。
-        pub fn restore(mut self, expected_seq: Option<u32>) -> bool {
-            if let Some(exp) = expected_seq {
-                if unsafe { GetClipboardSequenceNumber() } != exp {
-                    return false;
-                }
-            }
+        pub fn restore(mut self, expected_seq: Option<u32>, expected_text: Option<&str>) -> bool {
             if !open_retry() {
                 return false;
             }
             let ok = unsafe {
-                if let Some(exp) = expected_seq {
-                    if GetClipboardSequenceNumber() != exp {
-                        CloseClipboard();
-                        return false;
-                    }
+                let seq_matches = expected_seq
+                    .map(|exp| GetClipboardSequenceNumber() == exp)
+                    .unwrap_or(true);
+                let still_ours = if seq_matches {
+                    true
+                } else if let Some(exp_text) = expected_text {
+                    has_exclude_marker_locked()
+                        && read_unicode_locked().as_deref() == Some(exp_text)
+                } else {
+                    false
+                };
+                if !still_ours {
+                    CloseClipboard();
+                    return false;
                 }
                 if EmptyClipboard() == 0 {
                     false
@@ -435,7 +484,7 @@ mod imp {
             Some(Self { prev: get_text() })
         }
 
-        pub fn restore(self, _expected_seq: Option<u32>) -> bool {
+        pub fn restore(self, _expected_seq: Option<u32>, _expected_text: Option<&str>) -> bool {
             set_text(self.prev.as_deref().unwrap_or(""))
         }
     }
@@ -457,10 +506,47 @@ mod imp {
         pub fn capture() -> Option<Self> {
             None
         }
-        pub fn restore(self, _expected_seq: Option<u32>) -> bool {
+        pub fn restore(self, _expected_seq: Option<u32>, _expected_text: Option<&str>) -> bool {
             false
         }
     }
 }
 
 pub use imp::{get_text, set_text, set_text_for_paste, ClipboardSnapshot};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    struct RestoreGuard(Option<ClipboardSnapshot>);
+
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            if let Some(snap) = self.0.take() {
+                let _ = snap.restore(None, None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_clipboard_snapshot_roundtrip() {
+        let _guard = RestoreGuard(ClipboardSnapshot::capture());
+
+        let sample_url = "https://example.com/spreadsheets/d/test123/edit?usp=sharing";
+        assert!(set_text(sample_url));
+
+        let snap = ClipboardSnapshot::capture().expect("capture url snapshot");
+        let seq = set_text_for_paste("音声入力テスト文字列").expect("set_text_for_paste");
+        assert_eq!(get_text().as_deref(), Some("音声入力テスト文字列"));
+
+        assert!(snap.restore(Some(seq), Some("音声入力テスト文字列")));
+        assert_eq!(get_text().as_deref(), Some(sample_url));
+
+        let snap2 = ClipboardSnapshot::capture().expect("capture second snapshot");
+        let seq2 = set_text_for_paste("音声入力テスト文字列2").expect("set_text_for_paste 2");
+        assert!(set_text("別のコピー"));
+        assert!(!snap2.restore(Some(seq2), Some("音声入力テスト文字列2")));
+        assert_eq!(get_text().as_deref(), Some("別のコピー"));
+    }
+}

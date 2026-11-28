@@ -694,8 +694,9 @@ fn start_hotkey_loop(
                                 append_log(
                                     &ctx_job.root_dir,
                                     &format!(
-                                        "認識完了 [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) paste={} chars={}",
+                                        "認識完了 [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) paste={} clip_restored={} chars={}",
                                         pr.reason,
+                                        !pr.clipboard_kept,
                                         formatted.text.chars().count()
                                     ),
                                 );
