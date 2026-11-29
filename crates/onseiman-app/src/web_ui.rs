@@ -26,7 +26,7 @@ use onseiman_core::normalize::BUILTIN_TERMS;
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
-use onseiman_platform::recorder::list_input_devices;
+use onseiman_platform::recorder::{close_warm_mic, list_input_devices, warm_mic_with_preroll};
 use onseiman_platform::secret_store;
 use onseiman_platform::startup;
 use serde_json::{json, Map, Value};
@@ -1329,6 +1329,16 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     } else {
         None
     };
+    let mic_changed = cfg.keep_mic_open != prev_cfg.keep_mic_open
+        || cfg.microphone != prev_cfg.microphone
+        || (cfg.preroll_sec - prev_cfg.preroll_sec).abs() > 1e-6;
+    let keep_mic_open = cfg.keep_mic_open;
+    let mic_opt = cfg
+        .microphone
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let preroll_sec = cfg.preroll_sec;
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
     }
@@ -1336,6 +1346,15 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         let trans = Arc::clone(&ctx.transcriber);
         tokio::task::spawn_blocking(move || {
             let _ = trans.check_server_health(&cfg_check);
+        });
+    }
+    if mic_changed {
+        tokio::task::spawn_blocking(move || {
+            if keep_mic_open {
+                let _ = warm_mic_with_preroll(mic_opt.as_deref(), preroll_sec);
+            } else {
+                close_warm_mic();
+            }
         });
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))

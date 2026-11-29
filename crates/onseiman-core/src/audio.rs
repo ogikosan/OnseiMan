@@ -139,7 +139,7 @@ pub fn has_speech_energy(samples: &[f32], sample_rate: u32) -> bool {
         let rms = (sum_sq / chunk.len() as f64).sqrt() as f32;
         if peak >= 0.008 && rms >= 0.003 {
             active_windows += 1;
-            if active_windows >= 3 {
+            if active_windows >= 5 {
                 return true;
             }
         }
@@ -235,6 +235,12 @@ mod tests {
             *s = 0.25;
         }
         assert!(!has_speech_energy(&click, 16_000));
+
+        // 55ms (= 880 samples, 3 windows) のビープ音回り込み相当は弾く
+        let beep_burst: Vec<f32> = (0..880)
+            .map(|i| 0.08 * (2.0 * std::f32::consts::PI * 880.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(!has_speech_energy(&beep_burst, 16_000));
 
         let quiet_voice: Vec<f32> = (0..4000)
             .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())

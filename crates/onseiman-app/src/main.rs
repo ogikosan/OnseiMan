@@ -79,7 +79,7 @@ use onseiman_platform::paste::{
     capture_paste_target, paste_text, send_undo_shortcut, target_process_name,
 };
 use onseiman_platform::recorder::{
-    list_input_devices, start_recording_ex, warm_mic, RecordingHandle,
+    list_input_devices, start_recording_with_preroll, warm_mic_with_preroll, RecordingHandle,
 };
 use onseiman_platform::tray::{TrayEvent, TrayIcon};
 use onseiman_platform::uia_watcher::EditCorrectionWatcher;
@@ -304,10 +304,13 @@ async fn main() {
             restore_idle_tray(&ctx_health, &tray_health);
             if cfg.keep_mic_open {
                 let mic = cfg.microphone.as_ref().and_then(|v| v.as_str());
-                match warm_mic(mic) {
+                match warm_mic_with_preroll(mic, cfg.preroll_sec) {
                     Ok(()) => append_log(
                         &ctx_health.root_dir,
-                        "マイクを待機状態で開きました（押す直前 0.4 秒の声も録れます）",
+                        &format!(
+                            "マイクを待機状態で開きました（押す直前 {:.1} 秒の声も録れます）",
+                            cfg.preroll_sec.clamp(0.0, 2.0)
+                        ),
                     ),
                     Err(e) => append_log(&ctx_health.root_dir, &format!("マイク待機失敗: {e}")),
                 }
@@ -436,11 +439,6 @@ fn start_hotkey_loop(
             overlay_gen.fetch_add(1, Ordering::SeqCst);
             let cfg = ctx.config.lock().unwrap().clone();
             let target = capture_paste_target();
-            let mute_guard = if cfg.mute_other_audio {
-                Some(AudioMuteGuard::mute_others())
-            } else {
-                None
-            };
             let mic_name = cfg.microphone.as_ref().and_then(|v| v.as_str());
             let show_ov = cfg.show_overlay;
             let overlay_place = cfg.overlay_place.clone();
@@ -488,8 +486,18 @@ fn start_hotkey_loop(
                 }
             });
 
-            match start_recording_ex(mic_name, cfg.keep_mic_open, Some(on_level)) {
+            match start_recording_with_preroll(
+                mic_name,
+                cfg.keep_mic_open,
+                cfg.preroll_sec,
+                Some(on_level),
+            ) {
                 Ok(handle) => {
+                    let mute_guard = if cfg.mute_other_audio {
+                        Some(AudioMuteGuard::mute_others())
+                    } else {
+                        None
+                    };
                     if cfg.llm_provider == "chatgpt" && (use_ai || cfg.llm_auto_refine) {
                         let root_ref = ctx.root_dir.clone();
                         thread::spawn(move || chatgpt_auth::refresh_if_needed(&root_ref));
@@ -566,7 +574,6 @@ fn start_hotkey_loop(
                     eprintln!("録音開始 (ai={use_ai})");
                 }
                 Err(e) => {
-                    drop(mute_guard);
                     play_beep(cfg.beep_enabled, 300, 150);
                     eprintln!("録音開始エラー: {e}");
                 }
