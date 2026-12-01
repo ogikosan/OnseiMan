@@ -1,9 +1,77 @@
 //! テキストの貼り付け（クリップボード＋Ctrl+V / Cmd+V）。
+//!
+//! Windows ではクリップボードの遅延レンダリング（`SetClipboardData(CF_UNICODETEXT, NULL)`）と
+//! メッセージ専用ウィンドウ（`HWND_MESSAGE`）を使い、貼り付け先アプリが実際にテキストを読み取った
+//! 瞬間（`WM_RENDERFORMAT`）を検知してから静穏期間後に元のクリップボードを復元する。
 
 use std::thread;
 use std::time::Duration;
 
 use crate::clipboard;
+
+/// 遅延レンダリング貼り付けの待機判定ステートマシン（OS 非依存）。
+pub mod tx {
+    use std::time::{Duration, Instant};
+
+    /// 貼り付け先が最後に読み取ってから復元するまでの静穏期間。
+    pub const QUIET_PERIOD: Duration = Duration::from_millis(200);
+    /// 読み取り通知が来ない場合の最大待機時間。
+    pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
+    /// Ctrl+V 送信自体が失敗した場合の短縮タイムアウト。
+    pub const FAILED_INJECTION_TIMEOUT: Duration = Duration::from_millis(500);
+
+    #[derive(Debug, Clone)]
+    pub struct TxState {
+        pub created_at: Instant,
+        pub injected_at: Option<Instant>,
+        pub injection_failed: bool,
+        pub last_read_at: Option<Instant>,
+        pub ownership_lost: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WaitDecision {
+        Wait,
+        FinishRead,
+        FinishTimeout,
+        FinishOwnershipLost,
+    }
+
+    impl TxState {
+        pub fn new(now: Instant) -> Self {
+            Self {
+                created_at: now,
+                injected_at: None,
+                injection_failed: false,
+                last_read_at: None,
+                ownership_lost: false,
+            }
+        }
+
+        pub fn evaluate(&self, now: Instant) -> WaitDecision {
+            if self.ownership_lost {
+                return WaitDecision::FinishOwnershipLost;
+            }
+            if self.injection_failed {
+                let base = self.injected_at.unwrap_or(self.created_at);
+                if now.saturating_duration_since(base) >= FAILED_INJECTION_TIMEOUT {
+                    return WaitDecision::FinishTimeout;
+                }
+                return WaitDecision::Wait;
+            }
+            if let (Some(inj), Some(read)) = (self.injected_at, self.last_read_at) {
+                if read >= inj && now.saturating_duration_since(read) >= QUIET_PERIOD {
+                    return WaitDecision::FinishRead;
+                }
+            }
+            let base = self.injected_at.unwrap_or(self.created_at);
+            if now.saturating_duration_since(base) >= RESTORE_TIMEOUT {
+                return WaitDecision::FinishTimeout;
+            }
+            WaitDecision::Wait
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteResult {
@@ -17,17 +85,315 @@ pub struct PasteResult {
 mod imp {
     use super::*;
     use std::mem::{size_of, zeroed};
+    use std::ptr;
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
         VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsWindow, SetForegroundWindow,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+        GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage,
+        GWLP_USERDATA, HWND_MESSAGE, MSG, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
+        WM_RENDERFORMAT, WM_TIMER, WM_USER, WNDCLASSEXW,
     };
 
     const MENU_MASK_VK: u16 = 0xE8;
     const VK_V: u16 = 0x56;
     const VK_Z: u16 = 0x5A;
+    const CF_UNICODETEXT: u32 = 13;
+    const TIMER_ID: usize = 1;
+    const TIMER_INTERVAL_MS: u32 = 25;
+    const WM_FLUSH_TX: u32 = WM_USER + 1;
+
+    struct PendingTx {
+        hwnd: isize,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    static PENDING_TX: OnceLock<Mutex<Option<PendingTx>>> = OnceLock::new();
+    static CLASS_REGISTERED: OnceLock<Result<(), ()>> = OnceLock::new();
+
+    fn pending_slot() -> &'static Mutex<Option<PendingTx>> {
+        PENDING_TX.get_or_init(|| Mutex::new(None))
+    }
+
+    fn flush_pending_tx() {
+        let prev = pending_slot()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut p) = prev {
+            if p.hwnd != 0 {
+                unsafe {
+                    PostMessageW(p.hwnd as HWND, WM_FLUSH_TX, 0, 0);
+                }
+            }
+            if let Some(j) = p.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn class_name_wide() -> Vec<u16> {
+        "OnseiManPasteTxWindow\0".encode_utf16().collect()
+    }
+
+    fn ensure_window_class() -> Result<(), ()> {
+        *CLASS_REGISTERED.get_or_init(|| unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let name = class_name_wide();
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(paste_tx_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: ptr::null_mut(),
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: name.as_ptr(),
+                hIconSm: ptr::null_mut(),
+            };
+            if RegisterClassExW(&wc) == 0 {
+                Err(())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    struct WorkerCtx {
+        text: String,
+        restore_clipboard: bool,
+        snapshot: Option<clipboard::ClipboardSnapshot>,
+        state: Arc<Mutex<tx::TxState>>,
+        finished: bool,
+    }
+
+    unsafe fn finish_and_quit(hwnd: HWND, ctx: &mut WorkerCtx) {
+        if ctx.finished {
+            return;
+        }
+        ctx.finished = true;
+        KillTimer(hwnd, TIMER_ID);
+
+        let ownership_lost = ctx.state.lock().map(|s| s.ownership_lost).unwrap_or(false);
+        let still_owner = !ownership_lost && GetClipboardOwner() == hwnd;
+
+        if still_owner {
+            if ctx.restore_clipboard {
+                if let Some(snap) = ctx.snapshot.take() {
+                    let _ = snap.restore(None, None);
+                }
+            } else {
+                let _ = clipboard::set_text(&ctx.text);
+            }
+        }
+
+        DestroyWindow(hwnd);
+        PostQuitMessage(0);
+    }
+
+    unsafe extern "system" fn paste_tx_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WorkerCtx;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let ctx = &mut *ptr;
+        match msg {
+            WM_RENDERFORMAT => {
+                if (wparam as u32) == CF_UNICODETEXT {
+                    let _ = clipboard::render_unicode_in_callback(&ctx.text);
+                    if let Ok(mut st) = ctx.state.lock() {
+                        st.last_read_at = Some(Instant::now());
+                    }
+                }
+                0
+            }
+            WM_RENDERALLFORMATS => {
+                if !ctx.finished && !ctx.restore_clipboard {
+                    let _ = clipboard::render_all_formats_for(hwnd, &ctx.text);
+                }
+                0
+            }
+            WM_DESTROYCLIPBOARD => {
+                if !ctx.finished {
+                    if let Ok(mut st) = ctx.state.lock() {
+                        st.ownership_lost = true;
+                    }
+                    finish_and_quit(hwnd, ctx);
+                }
+                0
+            }
+            WM_FLUSH_TX => {
+                finish_and_quit(hwnd, ctx);
+                0
+            }
+            WM_TIMER => {
+                let decision = ctx
+                    .state
+                    .lock()
+                    .map(|st| st.evaluate(Instant::now()))
+                    .unwrap_or(tx::WaitDecision::FinishTimeout);
+                if decision != tx::WaitDecision::Wait {
+                    finish_and_quit(hwnd, ctx);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn try_reliable_paste(
+        text: &str,
+        restore_clipboard: bool,
+        paste_delay_ms: u32,
+        target_hwnd: isize,
+    ) -> Result<PasteResult, ()> {
+        let mut fg = unsafe { GetForegroundWindow() };
+        if target_hwnd != 0 && fg.is_null() && unsafe { IsWindow(target_hwnd as _) } != 0 {
+            unsafe {
+                SetForegroundWindow(target_hwnd as _);
+            }
+            fg = unsafe { GetForegroundWindow() };
+        }
+        if fg.is_null() {
+            return Ok(PasteResult {
+                ok: false,
+                reason: "no_window",
+                clipboard_kept: false,
+                hwnd: 0,
+            });
+        }
+
+        ensure_window_class()?;
+        flush_pending_tx();
+
+        let state = Arc::new(Mutex::new(tx::TxState::new(Instant::now())));
+        let state_worker = Arc::clone(&state);
+        let text_owned = text.to_string();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, ()>>();
+
+        let join = thread::Builder::new()
+            .name("onseiman-paste-tx".into())
+            .spawn(move || unsafe {
+                let hinst = GetModuleHandleW(ptr::null());
+                let name = class_name_wide();
+                let hwnd = CreateWindowExW(
+                    0,
+                    name.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = ready_tx.send(Err(()));
+                    return;
+                }
+
+                let snapshot = if restore_clipboard {
+                    clipboard::ClipboardSnapshot::capture()
+                } else {
+                    None
+                };
+
+                if clipboard::publish_delayed_for_paste(hwnd).is_none() {
+                    DestroyWindow(hwnd);
+                    let _ = ready_tx.send(Err(()));
+                    return;
+                }
+
+                let ctx = Box::new(WorkerCtx {
+                    text: text_owned,
+                    restore_clipboard,
+                    snapshot,
+                    state: state_worker,
+                    finished: false,
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+                SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+                let _ = ready_tx.send(Ok(hwnd as isize));
+
+                let mut msg: MSG = zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let mut boxed = Box::from_raw(ctx_ptr);
+                if !boxed.finished {
+                    boxed.finished = true;
+                    if let Some(snap) = boxed.snapshot.take() {
+                        if restore_clipboard && GetClipboardOwner() == hwnd {
+                            let _ = snap.restore(None, None);
+                        }
+                    }
+                }
+            })
+            .map_err(|_| ())?;
+
+        let hwnd_isize = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(h)) => h,
+            _ => {
+                let _ = join.join();
+                return Err(());
+            }
+        };
+
+        if let Ok(mut slot) = pending_slot().lock() {
+            *slot = Some(PendingTx {
+                hwnd: hwnd_isize,
+                join: Some(join),
+            });
+        }
+
+        if paste_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(paste_delay_ms as u64));
+        }
+        if let Ok(mut st) = state.lock() {
+            st.injected_at = Some(Instant::now());
+        }
+        if !send_paste_shortcut() {
+            if let Ok(mut st) = state.lock() {
+                st.injection_failed = true;
+            }
+            return Ok(PasteResult {
+                ok: false,
+                reason: "sendinput_failed",
+                clipboard_kept: false,
+                hwnd: fg as isize,
+            });
+        }
+
+        Ok(PasteResult {
+            ok: true,
+            reason: "pasted",
+            clipboard_kept: !restore_clipboard,
+            hwnd: fg as isize,
+        })
+    }
 
     fn key_input(vk: u16, up: bool) -> INPUT {
         INPUT {
@@ -172,6 +538,10 @@ mod imp {
                 hwnd: 0,
             };
         }
+        if let Ok(res) = try_reliable_paste(text, restore_clipboard, paste_delay_ms, target_hwnd) {
+            return res;
+        }
+        // 遅延レンダリングウィンドウ作成に失敗した場合のみ従来の即時貼り付けへフォールバック
         let mut fg = unsafe { GetForegroundWindow() };
         if target_hwnd != 0 && fg.is_null() && unsafe { IsWindow(target_hwnd as _) } != 0 {
             unsafe {
@@ -368,3 +738,73 @@ mod imp {
 pub use imp::{
     capture_paste_target, paste_text, send_paste_shortcut, send_undo_shortcut, target_process_name,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::tx::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn keeps_waiting_without_receipt_within_timeout() {
+        let t0 = Instant::now();
+        let mut st = TxState::new(t0);
+        st.injected_at = Some(t0 + Duration::from_millis(50));
+        assert_eq!(st.evaluate(t0 + Duration::from_secs(3)), WaitDecision::Wait);
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(50) + RESTORE_TIMEOUT),
+            WaitDecision::FinishTimeout
+        );
+    }
+
+    #[test]
+    fn finishes_after_quiet_period_once_read() {
+        let t0 = Instant::now();
+        let mut st = TxState::new(t0);
+        st.injected_at = Some(t0 + Duration::from_millis(20));
+        st.last_read_at = Some(t0 + Duration::from_millis(60));
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(200)),
+            WaitDecision::Wait
+        );
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(60) + QUIET_PERIOD),
+            WaitDecision::FinishRead
+        );
+    }
+
+    #[test]
+    fn pre_injection_receipt_does_not_count() {
+        let t0 = Instant::now();
+        let mut st = TxState::new(t0);
+        st.last_read_at = Some(t0 + Duration::from_millis(10));
+        st.injected_at = Some(t0 + Duration::from_millis(50));
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(500)),
+            WaitDecision::Wait
+        );
+    }
+
+    #[test]
+    fn ownership_loss_finishes_immediately() {
+        let t0 = Instant::now();
+        let mut st = TxState::new(t0);
+        st.ownership_lost = true;
+        assert_eq!(st.evaluate(t0), WaitDecision::FinishOwnershipLost);
+    }
+
+    #[test]
+    fn failed_injection_uses_short_timeout() {
+        let t0 = Instant::now();
+        let mut st = TxState::new(t0);
+        st.injected_at = Some(t0 + Duration::from_millis(20));
+        st.injection_failed = true;
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(200)),
+            WaitDecision::Wait
+        );
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(20) + FAILED_INJECTION_TIMEOUT),
+            WaitDecision::FinishTimeout
+        );
+    }
+}

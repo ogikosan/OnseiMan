@@ -9,7 +9,7 @@ mod imp {
     use std::ptr;
     use std::thread;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, SetLastError, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
         GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
@@ -45,15 +45,19 @@ mod imp {
         hmf: *mut c_void,
     }
 
-    fn open_retry() -> bool {
+    fn open_retry_hwnd(hwnd: HWND) -> bool {
         for _ in 0..20 {
-            // SAFETY: Win32 OpenClipboard with NULL hwnd.
-            if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            // SAFETY: Win32 OpenClipboard with optional owner hwnd.
+            if unsafe { OpenClipboard(hwnd) } != 0 {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    fn open_retry() -> bool {
+        open_retry_hwnd(ptr::null_mut())
     }
 
     fn register_format(name: &str) -> u32 {
@@ -119,6 +123,12 @@ mod imp {
 
     fn has_exclude_marker_locked() -> bool {
         let fmt = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
+    }
+
+    /// パスワードマネージャ等が付与する秘匿マーカー（Clipboard Viewer Ignore）が載っているか。
+    fn has_concealed_secret_locked() -> bool {
+        let fmt = register_format("Clipboard Viewer Ignore");
         fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
     }
 
@@ -230,6 +240,54 @@ mod imp {
         }
     }
 
+    /// 遅延レンダリング用: `hwnd` を所有者にして `CF_UNICODETEXT` を NULL ハンドルで登録する。
+    /// 貼り付け先が実際に読んだときだけ `WM_RENDERFORMAT` が届き、読み取り完了を正確に検知できる。
+    pub(crate) fn publish_delayed_for_paste(hwnd: HWND) -> Option<u32> {
+        if !open_retry_hwnd(hwnd) {
+            return None;
+        }
+        let ok = unsafe {
+            if EmptyClipboard() == 0 {
+                false
+            } else {
+                SetLastError(0);
+                let _ = SetClipboardData(CF_UNICODETEXT, ptr::null_mut());
+                let err = GetLastError();
+                if err == 0 {
+                    mark_exclude_from_history_locked();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        unsafe {
+            CloseClipboard();
+        }
+        if ok {
+            Some(unsafe { GetClipboardSequenceNumber() })
+        } else {
+            None
+        }
+    }
+
+    /// `WM_RENDERFORMAT` コールバック内で呼ぶ（Windows がすでにクリップボードを開いている前提）。
+    pub(crate) fn render_unicode_in_callback(text: &str) -> bool {
+        write_unicode_locked(text)
+    }
+
+    /// `WM_RENDERALLFORMATS` 用: 所有ウィンドウ破棄前にクリップボードへ実体を書き出す。
+    pub(crate) fn render_all_formats_for(hwnd: HWND, text: &str) -> bool {
+        if !open_retry_hwnd(hwnd) {
+            return false;
+        }
+        let ok = write_unicode_locked(text);
+        unsafe {
+            CloseClipboard();
+        }
+        ok
+    }
+
     #[derive(Clone, Copy)]
     enum FormatKind {
         Global,
@@ -306,6 +364,7 @@ mod imp {
             "ExcludeClipboardContentFromMonitorProcessing",
             "CanIncludeInClipboardHistory",
             "CanUploadToCloudClipboard",
+            "Clipboard Viewer Ignore",
         ]
         .iter()
         .any(|t| name.eq_ignore_ascii_case(t))
@@ -319,6 +378,12 @@ mod imp {
     impl ClipboardSnapshot {
         pub fn capture() -> Option<Self> {
             if !open_retry() {
+                return None;
+            }
+            if has_concealed_secret_locked() {
+                unsafe {
+                    CloseClipboard();
+                }
                 return None;
             }
             let mut formats = Vec::new();
@@ -513,6 +578,11 @@ mod imp {
 }
 
 pub use imp::{get_text, set_text, set_text_for_paste, ClipboardSnapshot};
+
+#[cfg(windows)]
+pub(crate) use imp::{
+    publish_delayed_for_paste, render_all_formats_for, render_unicode_in_callback,
+};
 
 #[cfg(all(test, windows))]
 mod tests {

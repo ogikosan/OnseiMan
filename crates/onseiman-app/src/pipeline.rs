@@ -2,7 +2,7 @@
 
 use onseiman_core::config::ClientConfig;
 use onseiman_core::dictionary::{strip_trailing_period, CustomDictionary};
-use onseiman_core::llm_refine::LlmRefiner;
+use onseiman_core::llm_refine::{sanitize_llm_output, LlmRefiner};
 use onseiman_core::voice_commands::apply_voice_commands;
 use onseiman_platform::secret_store;
 
@@ -112,6 +112,7 @@ pub fn refine_via_server(
     text: &str,
     hints: &[String],
     chat_mode: bool,
+    mode: &str,
     timeout_sec: f64,
 ) -> Result<ServerRefineResult, String> {
     let base = server_url.trim().trim_end_matches('/');
@@ -129,6 +130,7 @@ pub fn refine_via_server(
         "text": text,
         "hints": hints,
         "chat_mode": chat_mode,
+        "mode": mode,
     });
     match agent.post(&url).send_json(payload) {
         Ok(resp) => {
@@ -178,11 +180,12 @@ pub fn refine_via_server_list(
     text: &str,
     hints: &[String],
     chat_mode: bool,
+    mode: &str,
     timeout_sec: f64,
 ) -> Result<ServerRefineResult, String> {
     let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
     for url in urls {
-        match refine_via_server(url, text, hints, chat_mode, timeout_sec) {
+        match refine_via_server(url, text, hints, chat_mode, mode, timeout_sec) {
             Ok(res) if !res.text.trim().is_empty() => return Ok(res),
             Ok(_) => {
                 last_err = "認識サーバーの AI から返事がありませんでした".into();
@@ -195,32 +198,59 @@ pub fn refine_via_server_list(
     Err(last_err)
 }
 
-/// AI 仕上げ後のテキストから改行・制御文字（CR/LF/ESC/C0/C1/U+2028/U+2029）を除去し上限長へ収める。
-/// （ターミナル等への自動貼り付けで Enter やエスケープシーケンスが誤送信されるのを防ぐ）
-fn sanitize_llm_output(s: &str) -> String {
-    const MAX_LLM_CHARS: usize = 5000;
-    let stripped = onseiman_core::llm_refine::strip_transcript_tags(s);
-    let mut out = String::with_capacity(stripped.len().min(MAX_LLM_CHARS * 4));
-    let mut prev_space = false;
-    let mut count = 0usize;
-    for c in stripped.chars() {
-        let code = c as u32;
-        if code <= 0x1F || (0x7F..=0x9F).contains(&code) || matches!(c, '\u{2028}' | '\u{2029}') {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-                count += 1;
-            }
-        } else {
-            out.push(c);
-            prev_space = c == ' ';
-            count += 1;
+/// 認識サーバーの `POST /suggest-vocabulary` で履歴分析を依頼する。
+pub fn suggest_vocabulary_via_server_list(
+    urls: &[String],
+    input: &str,
+    timeout_sec: f64,
+) -> Result<String, String> {
+    let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs_f64(
+            timeout_sec.clamp(10.0, 120.0),
+        ))
+        .redirects(0)
+        .build();
+    for server_url in urls {
+        let base = server_url.trim().trim_end_matches('/');
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            continue;
         }
-        if count >= MAX_LLM_CHARS {
-            break;
+        let url = format!("{base}/suggest-vocabulary");
+        match agent
+            .post(&url)
+            .send_json(serde_json::json!({ "input": input }))
+        {
+            Ok(resp) => {
+                let data: serde_json::Value = resp
+                    .into_json()
+                    .map_err(|e| format!("認識サーバーの返事を読めませんでした: {e}"))?;
+                let content = data["content"].as_str().unwrap_or("").to_string();
+                if !content.trim().is_empty() {
+                    return Ok(content);
+                }
+                last_err = "認識サーバーの AI から返事がありませんでした".into();
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                last_err =
+                    "認識サーバーが古い版のため語彙提案に対応していません（v2.1.0 以降へ更新してください）"
+                        .into();
+            }
+            Err(ureq::Error::Status(503, _)) => {
+                last_err = "認識サーバー側で AI 整形が有効になっていません".into();
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                last_err = format!("認識サーバーの語彙分析でエラーが起きました（{code}）");
+            }
+            Err(ureq::Error::Transport(e)) => {
+                last_err = format!(
+                    "認識サーバーの AI につながりませんでした: {}",
+                    e.message().unwrap_or("接続エラー")
+                );
+            }
         }
     }
-    out.trim().to_string()
+    Err(last_err)
 }
 
 /// 1 発話のテキストを設定と辞書に従って整形する（ChatGPT サインイン利用時は `root_dir` を渡す）。
@@ -285,6 +315,11 @@ pub fn format_utterance_full(
     let mut used_llm = false;
     let mut llm_error = None;
     let want_llm = (force_llm || cfg.llm_auto_refine) && !effective_provider.is_empty();
+    let refine_mode = if cfg.llm_refine_mode == "correct" {
+        "correct"
+    } else {
+        "restructure"
+    };
     if want_llm && !text.trim().is_empty() {
         if effective_provider == "server" {
             if !cfg.uses_servers() {
@@ -295,10 +330,10 @@ pub fn format_utterance_full(
                 let hints = collect_llm_hint_terms(dict);
                 let chat_mode = is_chat_app(target_app);
                 let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
-                match refine_via_server_list(&urls, &text, &hints, chat_mode, timeout) {
+                match refine_via_server_list(&urls, &text, &hints, chat_mode, refine_mode, timeout)
+                {
                     Ok(res) => {
-                        let cleaned = sanitize_llm_output(&res.text);
-                        if !cleaned.is_empty() {
+                        if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
                             text = cleaned;
                             used_llm = true;
                         }
@@ -311,15 +346,15 @@ pub fn format_utterance_full(
         } else if effective_provider == "chatgpt" {
             let context_hint = build_llm_context_hint(dict, target_app);
             if let Some(root) = root_dir {
-                match crate::chatgpt_auth::refine_dictation_with_context(
+                match crate::chatgpt_auth::refine_dictation_with_mode(
                     root,
                     &cfg.llm_model,
                     &text,
+                    refine_mode,
                     &context_hint,
                 ) {
                     Ok(res) if !res.text.trim().is_empty() => {
-                        let cleaned = sanitize_llm_output(&res.text);
-                        if !cleaned.is_empty() {
+                        if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
                             text = cleaned;
                             used_llm = true;
                         }
@@ -345,19 +380,20 @@ pub fn format_utterance_full(
                 "",
                 cfg.llm_timeout_sec.clamp(5.0, 120.0),
             ) {
-                Ok(refiner) => match refiner.refine_dictation_with_context(&text, &context_hint) {
-                    Ok(res) if !res.text.trim().is_empty() => {
-                        let cleaned = sanitize_llm_output(&res.text);
-                        if !cleaned.is_empty() {
-                            text = cleaned;
-                            used_llm = true;
+                Ok(refiner) => {
+                    match refiner.refine_dictation_with_mode(&text, refine_mode, &context_hint) {
+                        Ok(res) if !res.text.trim().is_empty() => {
+                            if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
+                                text = cleaned;
+                                used_llm = true;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            llm_error = Some(e);
                         }
                     }
-                    Ok(_) => {}
-                    Err(e) => {
-                        llm_error = Some(e);
-                    }
-                },
+                }
                 Err(e) => {
                     llm_error = Some(e);
                 }
@@ -396,12 +432,20 @@ mod tests {
     #[test]
     fn sanitize_strips_transcript_tags_and_control_chars() {
         assert_eq!(
-            sanitize_llm_output("<transcript>\n明後日3時。\x1b[31m\n</transcript>"),
-            "明後日3時。 [31m"
+            sanitize_llm_output(
+                "<transcript>\n明後日3時。\x1b[31m\n</transcript>",
+                "明後日3時"
+            )
+            .as_deref(),
+            Some("明後日3時。")
         );
         assert_eq!(
-            sanitize_llm_output("  <transcript>こんにちは\r\n世界</transcript>  "),
-            "こんにちは 世界"
+            sanitize_llm_output(
+                "  <transcript>こんにちは\r\n世界</transcript>  ",
+                "こんにちは世界"
+            )
+            .as_deref(),
+            Some("こんにちは 世界")
         );
     }
 
@@ -464,14 +508,16 @@ mod tests {
         let _ = h1.join();
 
         let (url_404, stop2, h2) = start_mock("404 Not Found", r#"{"detail":"Not Found"}"#);
-        let err_404 = refine_via_server(&url_404, "テスト", &[], false, 5.0).unwrap_err();
+        let err_404 =
+            refine_via_server(&url_404, "テスト", &[], false, "restructure", 5.0).unwrap_err();
         assert!(err_404.contains("古い版"), "{err_404}");
         stop2.store(true, Ordering::Relaxed);
         let _ = h2.join();
 
         let (url_503, stop3, h3) =
             start_mock("503 Service Unavailable", r#"{"detail":"disabled"}"#);
-        let err_503 = refine_via_server(&url_503, "テスト", &[], false, 5.0).unwrap_err();
+        let err_503 =
+            refine_via_server(&url_503, "テスト", &[], false, "restructure", 5.0).unwrap_err();
         assert!(err_503.contains("有効になっていません"), "{err_503}");
         stop3.store(true, Ordering::Relaxed);
         let _ = h3.join();

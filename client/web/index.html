@@ -130,6 +130,28 @@
         <button type="button" class="btn sm" id="btn-cand-refresh">更新</button>
       </div>
       <div class="muted" style="font-size:12.5px">音声入力の直後に手で直した語句を自動で拾っています。「辞書に登録」を押すと次回から自動で置換されます。</div>
+      <div class="sub-fields" style="padding:10px 12px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:10px">
+        <div class="btn-row" style="align-items:center;flex-wrap:wrap">
+          <strong style="font-size:13.5px">AI で履歴から辞書語彙を提案</strong>
+          <div class="spacer"></div>
+          <select id="vocab-suggest-limit" class="inp" style="width:auto;min-width:110px">
+            <option value="20">直近 20 件</option>
+            <option value="50" selected>直近 50 件</option>
+            <option value="100">直近 100 件</option>
+          </select>
+          <button type="button" class="btn primary sm" id="btn-vocab-suggest">履歴を分析</button>
+        </div>
+        <div class="muted" id="vocab-suggest-status" style="font-size:12px">認識結果と整文・修正の差分から、辞書に入れると効く固有名詞や専門用語と読みを AI が抽出します。</div>
+        <div id="vocab-suggest-box" hidden>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+            <div id="vocab-suggest-list" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto"></div>
+            <div class="btn-row" style="justify-content:flex-end">
+              <button type="button" class="btn sm" id="btn-vocab-clear">閉じる</button>
+              <button type="button" class="btn primary sm" id="btn-vocab-apply">選んだ語彙を辞書に追加</button>
+            </div>
+          </div>
+        </div>
+      </div>
       <details class="adv" id="dismissed-box" hidden>
         <summary>消した候補（<span id="dismissed-count">0</span> 件）　間違えて消したものは「戻す」で戻せます</summary>
         <div id="dismissed-list" class="dismissed-list"></div>
@@ -289,10 +311,16 @@
                 <label><input type="radio" name="hotkey_mode" value="hold"> 押している間だけ録音</label>
               </div>
             </div>
+            <label class="switch" id="double-tap-row" hidden><input type="checkbox" id="set-double-tap"><span class="track"></span><span>2 回素早く押したら離しても録音し続ける（ハンズフリー）</span></label>
             <div class="form-row">
               <label class="lbl">マイク</label>
               <select id="set-mic" class="inp"></select>
               <button type="button" class="btn sm" id="btn-mic-test" title="5 秒だけ録って、声の大きさと聞き取った文を見せます" style="flex:none">試す（5 秒）</button>
+            </div>
+            <div class="form-row">
+              <label class="lbl" for="set-mic-gain">マイク音量補正</label>
+              <input type="range" id="set-mic-gain" min="-20" max="20" step="1" value="0" style="flex:1">
+              <span id="set-mic-gain-val" class="muted" style="width:62px;text-align:right;font-variant-numeric:tabular-nums">0 dB</span>
             </div>
             <div class="mic-test" id="mic-test" hidden>
               <div class="mic-test-head"><span id="mt-state"></span><span class="mt-meter"><i id="mt-level"></i></span></div>
@@ -432,6 +460,17 @@
               </div>
               <label class="switch"><input type="checkbox" id="set-keep-mic"><span class="track"></span><span>マイクを開いたままにする（言い出しが欠けません。Windows の「マイク使用中」が出続けます）</span></label>
               <label class="switch"><input type="checkbox" id="set-live-seg"><span class="track"></span><span>話しながら区切って認識する（ふだんはオフのままで大丈夫です。オフでも、長く話した分は消えません）</span></label>
+              <div class="form-row">
+                <label class="lbl" for="set-keywords-alpha">優先語の効き目</label>
+                <select id="set-keywords-alpha" class="inp" style="width:200px">
+                  <option value="0">自動（おすすめ）</option>
+                  <option value="0.5">弱め（0.5）</option>
+                  <option value="1">ふつう（1.0）</option>
+                  <option value="1.5">少し強め（1.5）</option>
+                  <option value="2">強め（2.0）</option>
+                  <option value="3">かなり強め（3.0）</option>
+                </select>
+              </div>
             </div>
 
             <div class="setting-card" data-sec="finish">
@@ -461,6 +500,16 @@
                 <span class="muted" style="font-size:12px">回同じ直しをしたら（0＝毎回聞く）</span>
               </div>
               <label class="switch"><input type="checkbox" id="set-restore-cb"><span class="track"></span><span>入力のあと、コピーしていた内容を元に戻す</span></label>
+              <div class="form-row">
+                <label class="lbl" for="set-retention">履歴と録音の保存</label>
+                <select id="set-retention" class="inp" style="width:210px">
+                  <option value="forever">ずっと残す（既定）</option>
+                  <option value="90d">90 日で自動削除</option>
+                  <option value="14d">14 日で自動削除</option>
+                  <option value="3d">3 日で自動削除</option>
+                  <option value="never">保存しない（即時破棄）</option>
+                </select>
+              </div>
             </div>
 
             <div class="setting-card" data-sec="ai">
@@ -512,6 +561,13 @@
                   <span class="muted" id="llm-test-status">設定した AI に通信できるか確認します</span>
                 </div>
                 <div class="ai-sec-hd">使い方の設定</div>
+                <div class="form-row">
+                  <label class="lbl">整え方</label>
+                  <div class="radio-row">
+                    <label><input type="radio" name="llm_refine_mode" value="restructure"> 読みやすく整理（既定）</label>
+                    <label><input type="radio" name="llm_refine_mode" value="correct"> 誤変換だけ部分修正（語順や口調を保つ）</label>
+                  </div>
+                </div>
                 <label class="switch"><input type="checkbox" id="set-llm-auto"><span class="track"></span><span>話し終えたら、いつも AI で整える</span></label>
                 <p class="muted field-note">オンにすると、ふだんの録音キーで話し終えるたびに自動で句読点や誤変換を整えます。</p>
                 <div id="llm-manual-key-wrap" class="sub-fields">

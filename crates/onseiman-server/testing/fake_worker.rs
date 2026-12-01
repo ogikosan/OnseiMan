@@ -46,6 +46,14 @@ fn main() {
                     }
                 }
                 let has_keywords = line.contains("\"keywords\":");
+                let has_alpha = line.contains("\"keywords_alpha\":");
+                if mode == "refuse-keywords-alpha" && has_alpha {
+                    say(format!(
+                        r#"{{"type":"error","id":"{id}","error":{{"option":"keywords_alpha","message":"unsupported"}}}}"#
+                    ));
+                    pcm_bytes = 0;
+                    continue;
+                }
                 if mode == "refuse-keywords" && has_keywords {
                     say(format!(
                         r#"{{"type":"error","id":"{id}","error":{{"option":"keywords","message":"bad keyword"}}}}"#
@@ -60,11 +68,17 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(16000);
                 let secs = pcm_bytes as f64 / 2.0 / rate as f64;
+                let alpha_suffix = if let Some(a) = field(&line, "keywords_alpha") {
+                    format!(" alpha={a}")
+                } else {
+                    String::new()
+                };
                 say(format!(r#"{{"type":"progress","id":"{id}","done":1}}"#));
                 say(format!(
-                    r#"{{"type":"end","id":"{id}","text":"こんにちは cpu {:.0}秒{}"}}"#,
+                    r#"{{"type":"end","id":"{id}","text":"こんにちは cpu {:.0}秒{}{}"}}"#,
                     secs,
-                    if has_keywords { " 優先語あり" } else { "" }
+                    if has_keywords { " 優先語あり" } else { "" },
+                    alpha_suffix
                 ));
                 pcm_bytes = 0;
             }

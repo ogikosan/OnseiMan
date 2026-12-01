@@ -23,10 +23,16 @@ use onseiman_core::history::HistoryStore;
 use onseiman_core::learner::{CandidateStore, LearningCandidate};
 use onseiman_core::llm_refine::{LlmRefiner, TEST_TEXT};
 use onseiman_core::normalize::BUILTIN_TERMS;
+use onseiman_core::vocab_suggest::{
+    build_analysis_input, parse_suggestions, VocabSuggestion, MAX_ANALYSIS_INPUT_CHARS,
+    VOCAB_SUGGEST_SYSTEM_PROMPT,
+};
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
-use onseiman_platform::recorder::{close_warm_mic, list_input_devices, warm_mic_with_preroll};
+use onseiman_platform::recorder::{
+    close_warm_mic, list_input_devices, set_mic_gain_db, warm_mic_with_preroll,
+};
 use onseiman_platform::secret_store;
 use onseiman_platform::startup;
 use serde_json::{json, Map, Value};
@@ -207,6 +213,11 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/candidates/reject", post(post_candidates_reject))
         .route("/api/candidates/restore", post(post_candidates_restore))
         .route("/api/learn_manual", post(post_learn_manual))
+        .route("/api/suggest_vocabulary", post(post_suggest_vocabulary))
+        .route(
+            "/api/suggest_vocabulary/apply",
+            post(post_suggest_vocabulary_apply),
+        )
         .route("/api/capture_hotkey", post(post_capture_hotkey))
         .route("/api/capture_extra_hotkey", post(post_capture_extra_hotkey))
         .route("/api/clear_extra_hotkey", post(post_clear_extra_hotkey))
@@ -485,12 +496,16 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "ai_hotkey": cfg.ai_hotkey,
             "hotkey_extra": cfg.hotkey_extra,
             "hotkey_mode": if cfg.hotkey_mode.eq_ignore_ascii_case("hold") { "hold" } else { "toggle" },
+            "double_tap_handsfree": cfg.double_tap_handsfree,
             "auto_stop_on_silence": cfg.auto_stop_on_silence,
             "silence_stop_sec": cfg.silence_stop_sec,
             "cancel_key": cfg.cancel_key,
             "max_duration_sec": cfg.max_duration_sec as i64,
             "microphone": current_mic,
             "microphones": mics,
+            "mic_gain_db": cfg.mic_gain_db,
+            "keywords_alpha": cfg.keywords_alpha,
+            "retention_policy": cfg.retention_policy,
             "startup_enabled": startup::is_enabled("OnseiMan"),
             "remove_fillers": cfg.remove_fillers,
             "normalize_text": cfg.normalize_text,
@@ -520,6 +535,7 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "dict_share_name": cfg.dict_share_name,
             "llm_provider": llm_provider,
             "llm_auto_refine": cfg.llm_auto_refine,
+            "llm_refine_mode": if cfg.llm_refine_mode == "correct" { "correct" } else { "restructure" },
             "llm_model": cfg.llm_model,
             "llm_key_set": llm_key_set,
             "llm_providers": providers_json(),
@@ -1103,6 +1119,28 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     } else {
         "toggle".into()
     };
+    if let Some(dt) = body.get("double_tap_handsfree").and_then(|v| v.as_bool()) {
+        cfg.double_tap_handsfree = dt;
+    }
+    if let Some(gain) = body.get("mic_gain_db").and_then(|v| v.as_f64()) {
+        if gain.is_finite() {
+            cfg.mic_gain_db = gain.clamp(-20.0, 20.0);
+        }
+    }
+    if let Some(alpha) = body.get("keywords_alpha").and_then(|v| v.as_f64()) {
+        if alpha.is_finite() {
+            cfg.keywords_alpha = if alpha <= 0.0 {
+                0.0
+            } else {
+                alpha.clamp(0.05, 5.0)
+            };
+        }
+    }
+    if let Some(ret) = body.get("retention_policy").and_then(|v| v.as_str()) {
+        if matches!(ret, "never" | "3d" | "14d" | "90d" | "forever") {
+            cfg.retention_policy = ret.to_string();
+        }
+    }
     cfg.auto_stop_on_silence = body
         .get("auto_stop_on_silence")
         .and_then(|v| v.as_bool())
@@ -1267,6 +1305,13 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .get("llm_auto_refine")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Some(mode) = body.get("llm_refine_mode").and_then(|v| v.as_str()) {
+        cfg.llm_refine_mode = if mode == "correct" {
+            "correct".into()
+        } else {
+            "restructure".into()
+        };
+    }
     cfg.llm_model = body
         .get("llm_model")
         .and_then(|v| v.as_str())
@@ -1339,8 +1384,23 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .and_then(|v| v.as_str())
         .map(String::from);
     let preroll_sec = cfg.preroll_sec;
+    let new_mic_gain_db = cfg.mic_gain_db;
+    let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
+    let retention_policy = cfg.retention_policy.clone();
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
+    }
+    set_mic_gain_db(new_mic_gain_db);
+    if retention_changed {
+        if let Some(days) = HistoryStore::retention_days(&retention_policy) {
+            if let Ok(mut h) = ctx.history.lock() {
+                if days == 0 {
+                    h.clear_all(&ctx.audio_dir);
+                } else {
+                    let _ = h.prune_older_than(days, &ctx.audio_dir);
+                }
+            }
+        }
     }
     if let Some(cfg_check) = cfg_for_health {
         let trans = Arc::clone(&ctx.transcriber);
@@ -1463,8 +1523,13 @@ async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             );
         }
         let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
+        let mode = if cfg.llm_refine_mode == "correct" {
+            "correct"
+        } else {
+            "restructure"
+        };
         return match tokio::task::spawn_blocking(move || {
-            crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &[], false, timeout)
+            crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &[], false, mode, timeout)
         })
         .await
         {
@@ -1748,6 +1813,185 @@ async fn post_learn_manual(
     let after = body.get("after").and_then(|v| v.as_str()).unwrap_or("");
     let added = ctx.candidates.lock().unwrap().record_edit(before, after);
     json_no_store(StatusCode::OK, json!({ "ok": true, "added": added }))
+}
+
+async fn post_suggest_vocabulary(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let limit = body
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(10, 200) as usize;
+    let cfg = ClientConfig::load(&ctx.config_path);
+    let dict = ctx.dict.lock().unwrap().clone();
+    let entries = ctx
+        .history
+        .lock()
+        .unwrap()
+        .recent_entries_for_analysis(limit);
+
+    let Some(input) = build_analysis_input(&entries, &dict, MAX_ANALYSIS_INPUT_CHARS) else {
+        return json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "suggestions": [],
+                "message": "分析できる履歴（認識結果と整文・修正に差分がある履歴）がまだありません"
+            }),
+        );
+    };
+
+    let effective_provider = if cfg.llm_provider == "ollama" {
+        if cfg.uses_servers() {
+            "server".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        cfg.llm_provider.trim().to_string()
+    };
+    if effective_provider.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "先に「設定」→「AI で整える」で使う AI を選んでください" }),
+        );
+    }
+
+    let root = ctx.root_dir.clone();
+    let servers = ctx.transcriber.ordered_servers(&cfg);
+    let timeout = cfg.llm_timeout_sec.clamp(20.0, 120.0).max(45.0);
+    let raw_reply = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        if effective_provider == "server" {
+            if !cfg.uses_servers() || servers.is_empty() {
+                return Err(
+                    "先に「声を文字にする場所」で「別のパソコン」を設定してください".into(),
+                );
+            }
+            crate::pipeline::suggest_vocabulary_via_server_list(&servers, &input, timeout)
+        } else if effective_provider == "chatgpt" {
+            chatgpt_auth::complete_prompt(
+                &root,
+                &cfg.llm_model,
+                VOCAB_SUGGEST_SYSTEM_PROMPT,
+                &input,
+            )
+            .map(|r| r.text)
+        } else {
+            let stored = cfg
+                .llm_api_keys
+                .get(&effective_provider)
+                .cloned()
+                .unwrap_or_default();
+            let api_key = secret_store::unprotect(&stored);
+            let refiner =
+                LlmRefiner::new(&effective_provider, &cfg.llm_model, &api_key, "", timeout)?;
+            refiner
+                .complete_prompt(VOCAB_SUGGEST_SYSTEM_PROMPT, &input)
+                .map(|r| r.text)
+        }
+    })
+    .await;
+
+    let content = match raw_reply {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            return json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
+        }
+        Err(e) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": e.to_string() }),
+            )
+        }
+    };
+
+    match parse_suggestions(&content, &dict) {
+        Ok(suggestions) => json_no_store(
+            StatusCode::OK,
+            json!({ "ok": true, "suggestions": suggestions }),
+        ),
+        Err(e) => json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn post_suggest_vocabulary_apply(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(items_val) = body.get("items") else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "登録する項目がありません" }),
+        );
+    };
+    let items: Vec<VocabSuggestion> = match serde_json::from_value(items_val.clone()) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "語彙データの形式が正しくありません" }),
+            )
+        }
+    };
+
+    let mut data = read_json_obj(&ctx.dict_path);
+    let mut applied = 0usize;
+    for item in items {
+        let written = item.written.trim().to_string();
+        if written.is_empty() {
+            continue;
+        }
+        if let Some(old) = item
+            .replaces
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != written)
+        {
+            if let Some(arr) = data.get_mut("hotwords").and_then(Value::as_array_mut) {
+                arr.retain(|v| v.as_str() != Some(old));
+            }
+            if let Some(reps) = data.get_mut("replacements").and_then(Value::as_object_mut) {
+                for v in reps.values_mut() {
+                    if v.as_str() == Some(old) {
+                        *v = Value::String(written.clone());
+                    }
+                }
+            }
+        }
+        let hws = data
+            .entry("hotwords".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = hws.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(written.as_str())) {
+                arr.push(Value::String(written.clone()));
+            }
+        }
+        let reps = data
+            .entry("replacements".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(m) = reps.as_object_mut() {
+            for src in item.readings.iter().chain(item.heard.iter()) {
+                let s = src.trim();
+                if !s.is_empty() && s != written {
+                    m.insert(s.to_string(), Value::String(written.clone()));
+                }
+            }
+        }
+        applied += 1;
+    }
+
+    if applied > 0 {
+        if let Err(e) = write_json_obj(&ctx.dict_path, &data) {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": e }),
+            );
+        }
+        ctx.reload_dict();
+    }
+    json_no_store(StatusCode::OK, json!({ "ok": true, "applied": applied }))
 }
 
 async fn post_candidates_approve(

@@ -13,6 +13,7 @@ pub mod learner;
 pub mod llm_refine;
 pub mod normalize;
 pub mod segmenter;
+pub mod vocab_suggest;
 pub mod voice_commands;
 
 /// OnseiMan の版（Cargo.toml の workspace.package.version）

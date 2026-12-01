@@ -95,6 +95,12 @@ fn d_indicator() -> String {
 fn d_overlay_place() -> String {
     "bottom".to_string()
 }
+fn d_llm_refine_mode() -> String {
+    "restructure".to_string()
+}
+fn d_retention_policy() -> String {
+    "forever".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClientConfig {
@@ -218,6 +224,16 @@ pub struct ClientConfig {
     pub beep_enabled: bool,
     #[serde(default)]
     pub ui_theme: String,
+    #[serde(default = "d_true")]
+    pub double_tap_handsfree: bool,
+    #[serde(default)]
+    pub mic_gain_db: f64,
+    #[serde(default)]
+    pub keywords_alpha: f64,
+    #[serde(default = "d_llm_refine_mode")]
+    pub llm_refine_mode: String,
+    #[serde(default = "d_retention_policy")]
+    pub retention_policy: String,
 }
 
 impl Default for ClientConfig {

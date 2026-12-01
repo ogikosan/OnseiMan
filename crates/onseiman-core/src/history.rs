@@ -143,6 +143,142 @@ impl HistoryStore {
         self.entries.iter().rev().cloned().collect()
     }
 
+    /// 保持ポリシー文字列（`"never"` / `"3d"` / `"14d"` / `"90d"` / `"forever"`）を日数へ変換する。
+    /// `Some(0)` は保存しない（即時全削除）、`None` は無期限。
+    pub fn retention_days(policy: &str) -> Option<i64> {
+        match policy.trim().to_ascii_lowercase().as_str() {
+            "never" => Some(0),
+            "3d" => Some(3),
+            "14d" => Some(14),
+            "90d" => Some(90),
+            _ => None,
+        }
+    }
+
+    /// 履歴と録音 WAV ファイルをすべて削除する。
+    pub fn clear_all(&mut self, audio_dir: &Path) {
+        self.entries.clear();
+        let _ = fs::remove_file(&self.history_jsonl);
+        let _ = fs::remove_file(&self.history_txt);
+        if let Ok(rd) = fs::read_dir(audio_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    /// 指定日数より古い履歴と録音 WAV を削除する（`days <= 0` は全削除）。削除した履歴件数を返す。
+    pub fn prune_older_than(&mut self, days: i64, audio_dir: &Path) -> usize {
+        if days <= 0 {
+            let prev = self.entries.len();
+            self.clear_all(audio_dir);
+            return prev;
+        }
+        let cutoff = Local::now().date_naive() - Duration::days(days);
+        let raw = fs::read_to_string(&self.history_jsonl).unwrap_or_default();
+        let mut kept: Vec<HistoryEntry> = Vec::new();
+        let mut removed = 0usize;
+        let mut kept_audio: HashSet<String> = HashSet::new();
+
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) else {
+                continue;
+            };
+            let is_old = entry
+                .timestamp
+                .get(..10)
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .is_some_and(|d| d < cutoff);
+            if is_old {
+                removed += 1;
+                if !entry.audio.is_empty() {
+                    let _ = fs::remove_file(audio_dir.join(&entry.audio));
+                }
+            } else {
+                if !entry.audio.is_empty() {
+                    kept_audio.insert(entry.audio.clone());
+                }
+                kept.push(entry);
+            }
+        }
+
+        // 履歴に紐づかない古い WAV ファイルも整理する
+        if let Ok(rd) = fs::read_dir(audio_dir) {
+            let cutoff_sys = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs((days as u64) * 86_400));
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let is_wav = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+                if !is_wav {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if kept_audio.contains(&name) {
+                    continue;
+                }
+                let old_mtime = cutoff_sys.is_some_and(|cut| {
+                    ent.metadata()
+                        .and_then(|m| m.modified())
+                        .map(|t| t < cut)
+                        .unwrap_or(false)
+                });
+                if old_mtime {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
+        if removed > 0 {
+            let tmp = self.history_jsonl.with_extension("jsonl.tmp");
+            if let Ok(mut f) = fs::File::create(&tmp) {
+                for e in &kept {
+                    if let Ok(line) = serde_json::to_string(e) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+                drop(f);
+                let _ = fs::rename(&tmp, &self.history_jsonl);
+            }
+            let start = kept.len().saturating_sub(self.max_memory_entries);
+            self.entries = kept.split_off(start);
+        }
+        removed
+    }
+
+    /// 語彙提案用に、ファイル全体から最新の `limit` 件（新しい順）を読み出す。
+    pub fn recent_entries_for_analysis(&self, limit: usize) -> Vec<HistoryEntry> {
+        let cap = limit.clamp(1, 200);
+        let raw = fs::read_to_string(&self.history_jsonl).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in raw.lines().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
+                if !entry.raw_text.trim().is_empty() && !entry.text.trim().is_empty() {
+                    out.push(entry);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn last_text(&self) -> Option<&str> {
         self.entries
             .iter()
@@ -238,5 +374,43 @@ mod tests {
         let st2 = HistoryStore::open(tmp.path(), 50);
         assert_eq!(st2.get_history().len(), 2);
         assert_eq!(st2.last_text(), Some("こんにちは"));
+    }
+
+    #[test]
+    fn prune_older_than_and_clear_all_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("old.wav"), b"old").unwrap();
+        fs::write(audio.join("new.wav"), b"new").unwrap();
+
+        let old_entry = HistoryEntry {
+            timestamp: "2020-01-01 00:00:00".into(),
+            backend: "LAN".into(),
+            elapsed_ms: 50.0,
+            duration_sec: 1.0,
+            raw_text: "古い".into(),
+            text: "古い。".into(),
+            audio: "old.wav".into(),
+            failed: String::new(),
+        };
+        let mut st = HistoryStore::open(tmp.path(), 50);
+        fs::write(
+            &st.history_jsonl,
+            format!("{}\n", serde_json::to_string(&old_entry).unwrap()),
+        )
+        .unwrap();
+        st = HistoryStore::open(tmp.path(), 50);
+        st.record_transcription("LAN", 60.0, 2.0, "新しい", "新しい。", "new.wav", "");
+
+        let removed = st.prune_older_than(14, &audio);
+        assert_eq!(removed, 1);
+        assert!(!audio.join("old.wav").exists());
+        assert!(audio.join("new.wav").exists());
+        assert_eq!(st.get_history().len(), 1);
+
+        st.clear_all(&audio);
+        assert!(st.get_history().is_empty());
+        assert!(!audio.join("new.wav").exists());
     }
 }

@@ -708,6 +708,81 @@
   $("#hist-search").addEventListener("input", renderHistory);
   $("#btn-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
   $("#btn-cand-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
+
+  // ---- AI 語彙提案（履歴分析） ----
+  let vocabSuggestions = [];
+  function renderVocabSuggestions() {
+    const box = $("#vocab-suggest-box");
+    const list = $("#vocab-suggest-list");
+    list.innerHTML = "";
+    if (!vocabSuggestions.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    vocabSuggestions.forEach((it, idx) => {
+      const row = document.createElement("label");
+      row.className = "found-item";
+      row.style.alignItems = "flex-start";
+      const readings = (it.readings || []).join(" / ");
+      const heard = (it.heard || []).join(" / ");
+      const metaParts = [];
+      if (readings) metaParts.push(`読み: ${readings}`);
+      if (heard) metaParts.push(`誤認識例: ${heard}`);
+      if (it.replaces) metaParts.push(`置換元: ${it.replaces}`);
+      if (it.reason) metaParts.push(it.reason);
+      row.innerHTML = `<input type="checkbox" data-vidx="${idx}" checked style="margin-top:3px">
+        <span class="srv-info"><strong>${esc(it.written)}</strong>
+        <small>${esc(metaParts.join(" ・ "))}</small></span>`;
+      list.appendChild(row);
+    });
+  }
+  $("#btn-vocab-suggest").addEventListener("click", async () => {
+    const btn = $("#btn-vocab-suggest");
+    const st = $("#vocab-suggest-status");
+    const limit = parseInt($("#vocab-suggest-limit").value || "50", 10);
+    btn.disabled = true;
+    st.textContent = "履歴を AI で分析しています…（数秒〜数十秒かかります）";
+    try {
+      const r = await api("/api/suggest_vocabulary", { limit });
+      vocabSuggestions = r.suggestions || [];
+      renderVocabSuggestions();
+      if (vocabSuggestions.length) {
+        st.textContent = `${vocabSuggestions.length} 件の語彙候補が見つかりました。追加したいものにチェックを入れてください。`;
+      } else {
+        st.textContent = r.message || "新しく追加すべき語彙候補は見つかりませんでした。";
+      }
+    } catch (e) {
+      st.textContent = e.message;
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#btn-vocab-clear").addEventListener("click", () => {
+    vocabSuggestions = [];
+    renderVocabSuggestions();
+  });
+  $("#btn-vocab-apply").addEventListener("click", async () => {
+    const picked = $$('#vocab-suggest-list input[type="checkbox"]:checked')
+      .map((cb) => vocabSuggestions[Number(cb.dataset.vidx)])
+      .filter(Boolean);
+    if (!picked.length) return toast("追加する語彙を選んでください", "err");
+    const btn = $("#btn-vocab-apply");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/suggest_vocabulary/apply", { items: picked });
+      toast(`${r.applied || picked.length} 件の語彙を辞書に追加しました`);
+      vocabSuggestions = [];
+      renderVocabSuggestions();
+      $("#vocab-suggest-status").textContent = "辞書へ反映しました。次回の録音から有効になります。";
+      loadDict().catch(() => {});
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $("#btn-copy").addEventListener("click", copyCurrent);
   $("#btn-play-sel").addEventListener("click", () => { const h = state.history[selectedIdx]; if (h) togglePlay(h.audio); });
   $("#btn-retry-sel").addEventListener("click", () => retryEntry(state.history[selectedIdx]));
@@ -1153,6 +1228,8 @@
     $("#set-ai-hotkey").textContent = currentAiHotkey ? friendlyKey(currentAiHotkey) : "なし";
     $("#btn-clr-ai").hidden = !currentAiHotkey;
     $$('input[name="hotkey_mode"]').forEach((r) => { r.checked = r.value === s.hotkey_mode; });
+    $("#set-double-tap").checked = s.double_tap_handsfree !== false;
+    $("#double-tap-row").hidden = s.hotkey_mode !== "hold";
     $("#set-auto-stop").checked = !!s.auto_stop_on_silence;
     $("#set-silence-sec").value = s.silence_stop_sec;
     $("#set-cancel-key").value = s.cancel_key;
@@ -1165,6 +1242,14 @@
       if (m === s.microphone) opt.selected = true;
       micSel.appendChild(opt);
     }
+    const gainDb = Math.round(Number(s.mic_gain_db || 0));
+    $("#set-mic-gain").value = String(Math.max(-20, Math.min(20, gainDb)));
+    $("#set-mic-gain-val").textContent = `${gainDb > 0 ? "+" : ""}${gainDb} dB`;
+    const alphaSel = $("#set-keywords-alpha");
+    const alphaVal = Number(s.keywords_alpha || 0);
+    const alphaStr = alphaVal <= 0 ? "0" : String(alphaVal);
+    alphaSel.value = [...alphaSel.options].some((o) => o.value === alphaStr) ? alphaStr : "0";
+    $("#set-retention").value = s.retention_policy || "forever";
     $("#set-startup").checked = !!s.startup_enabled;
     $("#set-strip-period").checked = !!s.strip_trailing_period;
     $("#set-fillers").checked = !!s.remove_fillers;
@@ -1206,6 +1291,9 @@
       : (s.llm_provider || "");
     $("#set-llm-model").value = s.llm_model || "";
     $("#set-llm-auto").checked = !!s.llm_auto_refine;
+    $$('input[name="llm_refine_mode"]').forEach((r) => {
+      r.checked = r.value === (s.llm_refine_mode || "restructure");
+    });
     $("#set-llm-key").value = "";
     renderLlmFields();
   }
@@ -1520,6 +1608,10 @@
     const modeEl = $('input[name="hotkey_mode"]:checked');
     await api("/api/settings", {
         hotkey_mode: modeEl ? modeEl.value : "toggle",
+        double_tap_handsfree: $("#set-double-tap").checked,
+        mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
+        keywords_alpha: parseFloat($("#set-keywords-alpha").value || "0"),
+        retention_policy: $("#set-retention").value || "forever",
         auto_stop_on_silence: $("#set-auto-stop").checked,
         silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
         cancel_key: $("#set-cancel-key").value.trim(),
@@ -1553,6 +1645,7 @@
         dict_share_name: $("#set-dict-name").value.trim() || "shared",
         llm_provider: $("#set-llm-provider").value,
         llm_auto_refine: $("#set-llm-auto").checked,
+        llm_refine_mode: ($('input[name="llm_refine_mode"]:checked') || {}).value || "restructure",
         llm_model: $("#set-llm-model").value.trim(),
         llm_api_key: $("#set-llm-key").value.trim(),
         ...extra,
@@ -1575,8 +1668,15 @@
     el.classList.toggle("err-text", err);
     if (!err) setTimeout(() => { if (el.textContent === text) el.textContent = "変えるとすぐに保存されます"; }, 2500);
   }
+  $("#set-mic-gain").addEventListener("input", () => {
+    const v = Math.round(Number($("#set-mic-gain").value || 0));
+    $("#set-mic-gain-val").textContent = `${v > 0 ? "+" : ""}${v} dB`;
+  });
   $("#view-settings").addEventListener("change", (e) => {
     if (settingsLoading) return;
+    if (e.target.name === "hotkey_mode") {
+      $("#double-tap-row").hidden = e.target.value !== "hold";
+    }
     // 「文末の「。」をつけない」がオンなら、チャットアプリだけの設定は意味がないので出さない
     if (e.target.id === "set-strip-period") $("#app-rules-row").hidden = e.target.checked;
     // サーバーの一覧・名前・アドレスの欄は、それぞれ自分で保存している

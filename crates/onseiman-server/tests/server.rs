@@ -197,6 +197,22 @@ fn hotwords_and_readings_reach_the_worker() {
         (status, body["text"].as_str()),
         (200, Some("こんにちは CPU 1秒"))
     );
+    // keywords_alpha が worker に届き、非対応 worker では既定値へフォールバックして優先語は維持する
+    let s = start();
+    let (status, body) = s.post_audio(
+        &wav(1.0),
+        &[("hotwords", "くっきり版"), ("keywords_alpha", "1.5")],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり alpha=1.5");
+
+    let s = start_with(&["refuse-keywords-alpha"], Limits::default());
+    let (status, body) = s.post_audio(
+        &wav(1.0),
+        &[("hotwords", "くっきり版"), ("keywords_alpha", "1.5")],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり");
 }
 
 #[test]
@@ -566,6 +582,42 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
         r#"{"text":"hi"}"#
     );
     assert_eq!(s.raw(bad_host_req.as_bytes()), 403);
+
+    // mode="correct" のときは部分修正用プロンプトが使われる
+    let (status, body) = TestServer::finish(
+        ureq::post(&s.url("/refine"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "text": "あさってさんじからでおねがいします",
+                "mode": "correct"
+            })),
+    );
+    assert_eq!(status, 200, "{body}");
+    {
+        let calls = captured_chat.lock().unwrap();
+        let last_sys = calls.last().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(last_sys.contains("部分校正専用エンジン"), "{last_sys}");
+    }
+
+    // /suggest-vocabulary はサーバー固定の語彙分析プロンプトで動く
+    let (status, body) = TestServer::finish(
+        ureq::post(&s.url("/suggest-vocabulary"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "input": "音声認識: ラスト\n修正後: Rust"
+            })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body["content"].is_string());
+    {
+        let calls = captured_chat.lock().unwrap();
+        let last_sys = calls.last().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(last_sys.contains("カスタム語彙"), "{last_sys}");
+    }
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

@@ -67,6 +67,7 @@ fn default_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 use onseiman_core::audio::{encode_wav, has_speech_energy, normalize_voice_dynamics};
+use onseiman_core::history::HistoryStore;
 use onseiman_core::segmenter::{AdaptiveSegmenter, CutKind};
 use onseiman_core::voice_commands::is_undo_command;
 use onseiman_platform::audio_mute::AudioMuteGuard;
@@ -79,7 +80,8 @@ use onseiman_platform::paste::{
     capture_paste_target, paste_text, send_undo_shortcut, target_process_name,
 };
 use onseiman_platform::recorder::{
-    list_input_devices, start_recording_with_preroll, warm_mic_with_preroll, RecordingHandle,
+    list_input_devices, set_mic_gain_db, start_recording_with_preroll, warm_mic_with_preroll,
+    RecordingHandle,
 };
 use onseiman_platform::tray::{TrayEvent, TrayIcon};
 use onseiman_platform::uia_watcher::EditCorrectionWatcher;
@@ -146,6 +148,20 @@ fn parse_args() -> Args {
 async fn main() {
     let args = parse_args();
     let ctx = Arc::new(AppContext::new(args.root.clone()));
+
+    {
+        let init_cfg = ctx.config.lock().unwrap().clone();
+        set_mic_gain_db(init_cfg.mic_gain_db);
+        if let Some(days) = HistoryStore::retention_days(&init_cfg.retention_policy) {
+            if let Ok(mut h) = ctx.history.lock() {
+                if days == 0 {
+                    h.clear_all(&ctx.audio_dir);
+                } else {
+                    let _ = h.prune_older_than(days, &ctx.audio_dir);
+                }
+            }
+        }
+    }
 
     if args.check_only {
         let cfg = ctx.config.lock().unwrap().clone();
@@ -358,6 +374,7 @@ struct ActiveSession {
     target: isize,
     target_app: Option<String>,
     use_ai: bool,
+    handsfree: bool,
     silence_triggered: Arc<AtomicBool>,
     live: Option<LiveTranscription>,
     adaptive_seg: Option<AdaptiveSegmenter>,
@@ -428,13 +445,15 @@ fn start_hotkey_loop(
         use std::sync::atomic::AtomicU64;
 
         let mut active: Option<ActiveSession> = None;
+        let mut last_short_tap: Option<(Instant, bool)> = None;
         let uia_watcher = Arc::new(EditCorrectionWatcher::new());
         let overlay_gen = Arc::new(AtomicU64::new(0));
 
         let start_rec = |ctx: &Arc<AppContext>,
                          ov: &Arc<RecordingOverlay>,
                          slot: &mut Option<ActiveSession>,
-                         use_ai: bool| {
+                         use_ai: bool,
+                         handsfree: bool| {
             uia_watcher.cancel();
             overlay_gen.fetch_add(1, Ordering::SeqCst);
             let cfg = ctx.config.lock().unwrap().clone();
@@ -564,6 +583,7 @@ fn start_hotkey_loop(
                         target,
                         target_app,
                         use_ai,
+                        handsfree,
                         silence_triggered,
                         live,
                         adaptive_seg,
@@ -571,7 +591,7 @@ fn start_hotkey_loop(
                         started_at: std::time::Instant::now(),
                     });
                     play_beep(cfg.beep_enabled, if use_ai { 1040 } else { 880 }, 55);
-                    eprintln!("録音開始 (ai={use_ai})");
+                    eprintln!("録音開始 (ai={use_ai}, handsfree={handsfree})");
                 }
                 Err(e) => {
                     play_beep(cfg.beep_enabled, 300, 150);
@@ -644,17 +664,20 @@ fn start_hotkey_loop(
                 let dict = ctx_job.dict.lock().unwrap().clone();
                 let hotwords = dict.active_hotwords();
                 let readings = dict.readings();
+                let retain_history = !cfg.retention_policy.eq_ignore_ascii_case("never");
 
                 let rec_res: Result<(String, String, f64), String> = match live_opt {
                     Some(live) if live.segment_count() > 0 => {
-                        let save_dir = ctx_job.audio_dir.clone();
-                        let save_name = audio_name.clone();
-                        thread::spawn(move || {
-                            let norm = normalize_voice_dynamics(&all_samples, 16_000);
-                            let wav = encode_wav(&norm, 16_000);
-                            let _ = std::fs::create_dir_all(&save_dir);
-                            let _ = std::fs::write(save_dir.join(&save_name), &wav);
-                        });
+                        if retain_history {
+                            let save_dir = ctx_job.audio_dir.clone();
+                            let save_name = audio_name.clone();
+                            thread::spawn(move || {
+                                let norm = normalize_voice_dynamics(&all_samples, 16_000);
+                                let wav = encode_wav(&norm, 16_000);
+                                let _ = std::fs::create_dir_all(&save_dir);
+                                let _ = std::fs::write(save_dir.join(&save_name), &wav);
+                            });
+                        }
                         if let Some(ref mut seg) = adaptive_seg {
                             for c in seg.push_tagged(&tail_samples) {
                                 live.submit_with_cut(c.samples, c.cut);
@@ -674,13 +697,16 @@ fn start_hotkey_loop(
                         }
                         let norm_samples = normalize_voice_dynamics(&all_samples, 16_000);
                         let wav = Arc::new(encode_wav(&norm_samples, 16_000));
-                        let save_dir = ctx_job.audio_dir.clone();
-                        let save_name = audio_name.clone();
-                        let save_wav = Arc::clone(&wav);
-                        thread::spawn(move || {
-                            let _ = std::fs::create_dir_all(&save_dir);
-                            let _ = std::fs::write(save_dir.join(&save_name), save_wav.as_slice());
-                        });
+                        if retain_history {
+                            let save_dir = ctx_job.audio_dir.clone();
+                            let save_name = audio_name.clone();
+                            let save_wav = Arc::clone(&wav);
+                            thread::spawn(move || {
+                                let _ = std::fs::create_dir_all(&save_dir);
+                                let _ =
+                                    std::fs::write(save_dir.join(&save_name), save_wav.as_slice());
+                            });
+                        }
                         ctx_job
                             .transcriber
                             .transcribe_wav(&cfg, &wav, &hotwords, &readings)
@@ -724,16 +750,26 @@ fn start_hotkey_loop(
                                         formatted.text.chars().count()
                                     ),
                                 );
-                                if let Ok(mut h) = ctx_job.history.lock() {
-                                    h.record_transcription(
-                                        &backend,
-                                        elapsed_ms,
-                                        duration_sec,
-                                        &raw_text,
-                                        &formatted.text,
-                                        &audio_name,
-                                        "",
-                                    );
+                                if retain_history {
+                                    if let Ok(mut h) = ctx_job.history.lock() {
+                                        h.record_transcription(
+                                            &backend,
+                                            elapsed_ms,
+                                            duration_sec,
+                                            &raw_text,
+                                            &formatted.text,
+                                            &audio_name,
+                                            "",
+                                        );
+                                        if let Some(days) =
+                                            HistoryStore::retention_days(&cfg.retention_policy)
+                                        {
+                                            if days > 0 {
+                                                let _ =
+                                                    h.prune_older_than(days, &ctx_job.audio_dir);
+                                            }
+                                        }
+                                    }
                                 }
                                 // UIA 手直し自動学習監視
                                 if cfg.learn_from_edits {
@@ -817,8 +853,10 @@ fn start_hotkey_loop(
                     Err(e) => {
                         play_beep(cfg.beep_enabled, 260, 180);
                         append_log(&ctx_job.root_dir, &format!("認識エラー: {e}"));
-                        if let Ok(mut h) = ctx_job.history.lock() {
-                            h.record_failure(&e, duration_sec, &audio_name, "");
+                        if retain_history {
+                            if let Ok(mut h) = ctx_job.history.lock() {
+                                h.record_failure(&e, duration_sec, &audio_name, "");
+                            }
                         }
                     }
                 }
@@ -833,49 +871,110 @@ fn start_hotkey_loop(
             let poll_ms = if active.is_some() { 100 } else { 250 };
             match rx.recv_timeout(Duration::from_millis(poll_ms)) {
                 Ok(ev) => {
-                    let is_hold = ctx
+                    let (is_hold, double_tap) = ctx
                         .config
                         .lock()
-                        .map(|c| c.hotkey_mode.eq_ignore_ascii_case("hold"))
-                        .unwrap_or(false);
+                        .map(|c| {
+                            (
+                                c.hotkey_mode.eq_ignore_ascii_case("hold"),
+                                c.double_tap_handsfree,
+                            )
+                        })
+                        .unwrap_or((false, true));
                     match ev {
                         HotkeyEvent::PrimaryPress => {
                             if is_hold {
-                                if active.is_none() {
-                                    start_rec(&ctx, &overlay, &mut active, false);
+                                if let Some(ref sess) = active {
+                                    if sess.handsfree {
+                                        last_short_tap = None;
+                                        finish_rec(&ctx, &overlay, &mut active);
+                                    }
+                                } else {
+                                    let enter_hf = double_tap
+                                        && last_short_tap.is_some_and(|(t, prev_ai)| {
+                                            !prev_ai && t.elapsed() <= Duration::from_millis(450)
+                                        });
+                                    if enter_hf {
+                                        last_short_tap = None;
+                                    }
+                                    start_rec(&ctx, &overlay, &mut active, false, enter_hf);
                                 }
                             } else if active.is_none() {
-                                start_rec(&ctx, &overlay, &mut active, false);
+                                start_rec(&ctx, &overlay, &mut active, false, false);
                             } else {
                                 finish_rec(&ctx, &overlay, &mut active);
                             }
                         }
                         HotkeyEvent::PrimaryRelease => {
-                            let triggered = active
+                            let (triggered, handsfree, short_tap) = active
                                 .as_ref()
-                                .map(|s| s.silence_triggered.load(Ordering::Relaxed))
-                                .unwrap_or(false);
-                            if (is_hold || triggered) && active.is_some() {
-                                finish_rec(&ctx, &overlay, &mut active);
+                                .map(|s| {
+                                    (
+                                        s.silence_triggered.load(Ordering::Relaxed),
+                                        s.handsfree,
+                                        !s.handsfree
+                                            && s.started_at.elapsed() < Duration::from_millis(350),
+                                    )
+                                })
+                                .unwrap_or((false, false, false));
+                            if active.is_some() {
+                                if is_hold && handsfree && !triggered {
+                                    // ダブルタップのハンズフリー録音中はキーを離しても継続
+                                } else if is_hold || triggered {
+                                    if is_hold && double_tap && !triggered && short_tap {
+                                        last_short_tap = Some((Instant::now(), false));
+                                    } else {
+                                        last_short_tap = None;
+                                    }
+                                    finish_rec(&ctx, &overlay, &mut active);
+                                }
                             }
                         }
                         HotkeyEvent::AiPress => {
                             if is_hold {
-                                if active.is_none() {
-                                    start_rec(&ctx, &overlay, &mut active, true);
+                                if let Some(ref sess) = active {
+                                    if sess.handsfree {
+                                        last_short_tap = None;
+                                        finish_rec(&ctx, &overlay, &mut active);
+                                    }
+                                } else {
+                                    let enter_hf = double_tap
+                                        && last_short_tap.is_some_and(|(t, prev_ai)| {
+                                            prev_ai && t.elapsed() <= Duration::from_millis(450)
+                                        });
+                                    if enter_hf {
+                                        last_short_tap = None;
+                                    }
+                                    start_rec(&ctx, &overlay, &mut active, true, enter_hf);
                                 }
                             } else if active.is_none() {
-                                start_rec(&ctx, &overlay, &mut active, true);
+                                start_rec(&ctx, &overlay, &mut active, true, false);
                             } else {
                                 finish_rec(&ctx, &overlay, &mut active);
                             }
                         }
                         HotkeyEvent::AiRelease => {
-                            if is_hold && active.is_some() {
+                            let (handsfree, short_tap) = active
+                                .as_ref()
+                                .map(|s| {
+                                    (
+                                        s.handsfree,
+                                        !s.handsfree
+                                            && s.started_at.elapsed() < Duration::from_millis(350),
+                                    )
+                                })
+                                .unwrap_or((false, false));
+                            if is_hold && active.is_some() && !handsfree {
+                                if double_tap && short_tap {
+                                    last_short_tap = Some((Instant::now(), true));
+                                } else {
+                                    last_short_tap = None;
+                                }
                                 finish_rec(&ctx, &overlay, &mut active);
                             }
                         }
                         HotkeyEvent::Cancel => {
+                            last_short_tap = None;
                             if let Some(mut sess) = active.take() {
                                 if let Some(mut live) = sess.live.take() {
                                     live.cancel();

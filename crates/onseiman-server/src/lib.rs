@@ -23,15 +23,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use onseiman_core::audio::{decode_wav, AudioError};
 use onseiman_core::dict_format::{clean_data, valid_name};
-use onseiman_core::llm_refine::{strip_transcript_tags, LlmRefiner};
+use onseiman_core::llm_refine::{sanitize_llm_output, LlmRefiner};
 use onseiman_core::segmenter::{
     join_segments, split_on_pauses_tagged, AudioSegment, CutKind, SegmentOptions,
 };
+use onseiman_core::vocab_suggest::VOCAB_SUGGEST_SYSTEM_PROMPT;
 use onseiman_speech::{SpeechEngine, MAX_SEGMENT_SEC};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
-const MAX_REFINE_OUT_CHARS: usize = 5000;
+const MAX_SUGGEST_INPUT_CHARS: usize = 45_000;
 
 /// サーバー内部のローカル LLM 接続先として許可する ループバック HTTP(S) URL か判定する。
 ///
@@ -491,6 +492,7 @@ fn recognize(
     raw: Bytes,
     hotwords: &str,
     readings: &HashMap<String, Vec<String>>,
+    keywords_alpha: Option<f32>,
 ) -> Result<Value, Failure> {
     let limits = &st.cfg.limits;
     // WAV と M4A だけを受け付ける（ほかの形式の読み取り処理に、外からのデータを渡さない）
@@ -541,7 +543,7 @@ fn recognize(
     for part in &parts {
         let (text, ms) = st
             .engine
-            .transcribe(&part.samples, sr, hotwords, readings)
+            .transcribe_with_alpha(&part.samples, sr, hotwords, readings, keywords_alpha)
             .map_err(|e| {
                 log!("聞き取れませんでした: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Recognition failed")
@@ -562,6 +564,7 @@ fn recognize(
 
 async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
     let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
+    let mut keywords_alpha: Option<f32> = None;
     loop {
         let field = match form.next_field().await {
             Ok(Some(f)) => f,
@@ -587,6 +590,13 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
             "audio" => audio = Some(data),
             "hotwords" => hotwords = String::from_utf8_lossy(&data).into_owned(),
             "keywords" => keywords = String::from_utf8_lossy(&data).into_owned(),
+            "keywords_alpha" => {
+                if let Ok(v) = String::from_utf8_lossy(&data).trim().parse::<f32>() {
+                    if v.is_finite() && (0.05..=5.0).contains(&v) {
+                        keywords_alpha = Some(v);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -605,8 +615,10 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let state = st.clone();
-    let done =
-        tokio::task::spawn_blocking(move || recognize(&state, audio, &hotwords, &readings)).await;
+    let done = tokio::task::spawn_blocking(move || {
+        recognize(&state, audio, &hotwords, &readings, keywords_alpha)
+    })
+    .await;
     match done {
         Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err((status, detail))) => fail(status, detail),
@@ -786,31 +798,6 @@ async fn not_found() -> Response {
     fail(StatusCode::NOT_FOUND, "Not Found")
 }
 
-fn sanitize_refine_output(raw: &str) -> String {
-    let stripped = strip_transcript_tags(raw);
-    let mut out = String::with_capacity(stripped.len().min(MAX_REFINE_OUT_CHARS * 4));
-    let mut prev_space = false;
-    let mut count = 0usize;
-    for c in stripped.chars() {
-        let code = c as u32;
-        if code <= 0x1F || (0x7F..=0x9F).contains(&code) || matches!(c, '\u{2028}' | '\u{2029}') {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-                count += 1;
-            }
-        } else {
-            out.push(c);
-            prev_space = c == ' ';
-            count += 1;
-        }
-        if count >= MAX_REFINE_OUT_CHARS {
-            break;
-        }
-    }
-    out.trim().to_string()
-}
-
 fn build_refine_extra(hints_val: Option<&Value>, chat_mode: bool) -> String {
     let mut parts = Vec::new();
     if let Some(arr) = hints_val.and_then(Value::as_array) {
@@ -877,6 +864,10 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
         .get("chat_mode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mode = match obj.get("mode").and_then(Value::as_str) {
+        Some("correct") => "correct".to_string(),
+        _ => "restructure".to_string(),
+    };
     let extra = build_refine_extra(obj.get("hints"), chat_mode);
 
     let Ok(_slot) = st.refine_slots.acquire().await else {
@@ -886,13 +877,16 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
     let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, ai.timeout_sec)?
             .with_keep_alive(&ai.keep_alive);
-        let res = refiner.refine_dictation_with_context(&text, &extra)?;
-        let cleaned = sanitize_refine_output(&res.text);
-        if cleaned.is_empty() {
-            return Err("AI returned empty text".to_string());
-        }
+        let res = refiner.refine_dictation_with_mode(&text, &mode, &extra)?;
+        let cleaned = match sanitize_llm_output(&res.text, &text) {
+            Some(c) => c,
+            None => {
+                log!("AI 整形出力が安全ガードで棄却されたため原文を維持します");
+                text.clone()
+            }
+        };
         log!(
-            "AI 整形完了 ({:.0} ms, {}文字)",
+            "AI 整形完了 ({:.0} ms, mode={mode}, {}文字)",
             res.elapsed_ms,
             cleaned.chars().count()
         );
@@ -911,6 +905,76 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
             fail(StatusCode::BAD_GATEWAY, "AI refinement failed")
         }
         Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "AI refinement failed"),
+    }
+}
+
+/// 履歴分析から辞書語彙候補を提案する（システムプロンプトはサーバー側固定）。
+async fn suggest_vocabulary(
+    State(st): State<Shared>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if !st.cfg.ai.is_ready() {
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI refinement is not enabled on this server",
+        );
+    }
+    let raw = match body {
+        Ok(b) => b,
+        Err(e) => {
+            return fail(
+                e.status(),
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    "Request too large"
+                } else {
+                    "Invalid request"
+                },
+            )
+        }
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) else {
+        return fail(StatusCode::BAD_REQUEST, "Invalid request");
+    };
+    let input = obj
+        .get("input")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if input.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "Empty input");
+    }
+    if input.chars().count() > MAX_SUGGEST_INPUT_CHARS {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Input too long");
+    }
+    let Ok(_slot) = st.refine_slots.acquire().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
+    let ai = st.cfg.ai.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let timeout = ai.timeout_sec.max(45.0);
+        let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, timeout)?
+            .with_keep_alive(&ai.keep_alive);
+        let res = refiner.complete_prompt(VOCAB_SUGGEST_SYSTEM_PROMPT, &input)?;
+        log!("語彙提案分析完了 ({:.0} ms)", res.elapsed_ms);
+        Ok(json!({
+            "content": res.text,
+            "model": res.model,
+            "elapsed_ms": (res.elapsed_ms * 10.0).round() / 10.0,
+        }))
+    })
+    .await;
+
+    match done {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => {
+            log!("語彙提案分析に失敗しました: {e}");
+            fail(StatusCode::BAD_GATEWAY, "Vocabulary suggestion failed")
+        }
+        Err(_) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Vocabulary suggestion failed",
+        ),
     }
 }
 
@@ -935,6 +999,10 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         .route(
             "/refine",
             post(refine).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/suggest-vocabulary",
+            post(suggest_vocabulary).layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/dict/{name}",

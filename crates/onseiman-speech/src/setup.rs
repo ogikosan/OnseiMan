@@ -86,6 +86,30 @@ pub fn ready(root: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// モデルのファイルサイズと SHA-256 を検証する（起動時の破損・改ざん検知）。
+pub fn verify_model(root: &Path) -> Result<(), String> {
+    let path = model_path(root);
+    let meta = fs::metadata(&path).map_err(|_| {
+        "Haas-ja のモデルファイルが見つかりません。セットアップをやり直してください".to_string()
+    })?;
+    if !meta.is_file() || meta.len() != MODEL_BYTES {
+        return Err(format!(
+            "Haas-ja のモデルファイルのサイズが一致しません（{} バイト / 期待値 {} バイト）。破損の可能性があるため再取得してください",
+            meta.len(),
+            MODEL_BYTES
+        ));
+    }
+    let actual = sha256_of(&path)
+        .map_err(|e| format!("Haas-ja のモデルファイルを読み込めませんでした: {e}"))?;
+    if actual != MODEL_SHA256 {
+        return Err(
+            "Haas-ja のモデルファイルの SHA-256 が一致しません。ファイルが破損しているか書き換わっています。削除して再取得してください"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn sha256_of(path: &Path) -> std::io::Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
@@ -298,5 +322,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(!ready(tmp.path()));
         assert!(find_exe(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn verify_model_rejects_missing_or_wrong_size_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(verify_model(tmp.path()).is_err());
+
+        let m = model_path(tmp.path());
+        fs::create_dir_all(m.parent().unwrap()).unwrap();
+        fs::write(&m, b"corrupted").unwrap();
+        let err = verify_model(tmp.path()).unwrap_err();
+        assert!(err.contains("サイズ"));
     }
 }

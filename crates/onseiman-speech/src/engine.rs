@@ -6,6 +6,7 @@
 //! - 辞書の優先語は keywords（1 行に 1 語）で渡す。英字の略語は大文字に直す（cpu → CPU）。
 //! - worker が落ちたら、1 回だけ起動し直してやり直す。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
@@ -94,6 +95,29 @@ impl Drop for Worker {
     }
 }
 
+/// 1 秒未満の短い発話の末尾に無音を足して 1.25 秒にする。
+/// 短すぎる入力で CTC/Transducer の語尾が欠けたりハルシネーションが出るのを防ぐ。
+pub fn pad_short_audio(samples: &[f32], sample_rate: u32) -> Cow<'_, [f32]> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Cow::Borrowed(samples);
+    }
+    let min_samples = sample_rate as usize;
+    if samples.len() >= min_samples {
+        return Cow::Borrowed(samples);
+    }
+    let target_len = (min_samples * 5) / 4; // 1.25s
+    let mut padded = Vec::with_capacity(target_len);
+    padded.extend_from_slice(samples);
+    padded.resize(target_len, 0.0);
+    Cow::Owned(padded)
+}
+
+enum RequestOutcome {
+    Text(String),
+    RetryWithoutKeywords,
+    RetryWithoutKeywordsAlpha,
+}
+
 enum RequestError {
     /// worker が落ちた・返事がない（起動し直してやり直す）
     WorkerDied(String),
@@ -104,6 +128,7 @@ enum RequestError {
 struct Inner {
     worker: Option<Worker>,
     seq: u64,
+    model_verified: bool,
 }
 
 pub struct SpeechEngine {
@@ -130,6 +155,7 @@ impl SpeechEngine {
             inner: Mutex::new(Inner {
                 worker: None,
                 seq: 0,
+                model_verified: false,
             }),
         }
     }
@@ -261,7 +287,16 @@ impl SpeechEngine {
     pub fn load(&self) -> Result<(), EngineError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !alive(&mut inner.worker) {
+            self.ensure_model_verified(&mut inner)?;
             inner.worker = Some(self.start()?);
+        }
+        Ok(())
+    }
+
+    fn ensure_model_verified(&self, inner: &mut Inner) -> Result<(), EngineError> {
+        if self.command.is_none() && !inner.model_verified {
+            setup::verify_model(&self.root).map_err(EngineError)?;
+            inner.model_verified = true;
         }
         Ok(())
     }
@@ -276,32 +311,55 @@ impl SpeechEngine {
         hotwords: &str,
         readings: &HashMap<String, Vec<String>>,
     ) -> Result<(String, f64), EngineError> {
-        let mut pcm = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
+        self.transcribe_with_alpha(samples, sample_rate, hotwords, readings, None)
+    }
+
+    /// `keywords_alpha` を指定して聞き取る（None なら speech.cpp の既定値を使う）。
+    pub fn transcribe_with_alpha(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        hotwords: &str,
+        readings: &HashMap<String, Vec<String>>,
+        keywords_alpha: Option<f32>,
+    ) -> Result<(String, f64), EngineError> {
+        let padded = pad_short_audio(samples, sample_rate);
+        let mut pcm = Vec::with_capacity(padded.len() * 2);
+        for s in padded.as_ref() {
             let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             pcm.extend_from_slice(&v.to_le_bytes());
         }
         let mut words = keyword_lines(hotwords, readings);
+        let mut alpha = keywords_alpha.filter(|a| a.is_finite() && (0.05..=5.0).contains(a));
         let t0 = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for attempt in 0..3 {
+        let mut worker_restarts = 0u32;
+        for _ in 0..4 {
             if !alive(&mut inner.worker) {
+                self.ensure_model_verified(&mut inner)?;
                 inner.worker = Some(self.start()?);
             }
             inner.seq += 1;
             let rid = format!("r{}", inner.seq);
             let worker = inner.worker.as_mut().expect("worker");
-            match request(worker, &rid, &pcm, sample_rate, &words) {
-                Ok(Some(text)) => {
+            match request(worker, &rid, &pcm, sample_rate, &words, alpha) {
+                Ok(RequestOutcome::Text(text)) => {
                     return Ok((fix_acronyms(&text), t0.elapsed().as_secs_f64() * 1000.0))
                 }
-                Ok(None) => words.clear(), // 使えない優先語が混ざっていた。優先語なしでもう一度
+                Ok(RequestOutcome::RetryWithoutKeywords) => {
+                    words.clear();
+                    alpha = None;
+                }
+                Ok(RequestOutcome::RetryWithoutKeywordsAlpha) => {
+                    alpha = None;
+                }
                 Err(RequestError::Refused(msg)) => return Err(EngineError(msg)),
                 Err(RequestError::WorkerDied(msg)) => {
                     // worker が落ちた・返事がない: 止めて、1 回だけ起動し直してやり直す
                     eprintln!("speech.cpp をやり直します: {msg}");
                     inner.worker = None;
-                    if attempt > 0 {
+                    worker_restarts += 1;
+                    if worker_restarts > 1 {
                         break;
                     }
                 }
@@ -318,14 +376,15 @@ fn alive(worker: &mut Option<Worker>) -> bool {
     }
 }
 
-/// 1 回分を送って、文を返す。優先語が原因で断られたら None。
+/// 1 回分を送って、文を返す。優先語や keywords_alpha が原因で断られたらフォールバック種別を返す。
 fn request(
     worker: &mut Worker,
     rid: &str,
     pcm: &[u8],
     sample_rate: u32,
     words: &[String],
-) -> Result<Option<String>, RequestError> {
+    keywords_alpha: Option<f32>,
+) -> Result<RequestOutcome, RequestError> {
     let died = |e: std::io::Error| RequestError::WorkerDied(e.to_string());
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut off = 0;
@@ -348,6 +407,9 @@ fn request(
         req["keywords"] = Value::String(words.join("\n"));
         // 辞書語を丸ごと含む変更だけを採用し、無関係な語の誤変換を防ぐ
         req["keywords_guard"] = Value::Bool(true);
+        if let Some(a) = keywords_alpha {
+            req["keywords_alpha"] = json!(a);
+        }
     }
     worker.send(&req).map_err(died)?;
     worker.stdin.flush().map_err(died)?;
@@ -372,7 +434,7 @@ fn request(
             continue; // ほかの返事・進み具合
         }
         if kind == "end" {
-            return Ok(Some(
+            return Ok(RequestOutcome::Text(
                 msg.get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -385,11 +447,14 @@ fn request(
             .and_then(Value::as_str)
             .unwrap_or(kind)
             .to_string();
-        if !words.is_empty()
-            && msg.pointer("/error/option").and_then(Value::as_str) == Some("keywords")
-        {
+        let opt = msg.pointer("/error/option").and_then(Value::as_str);
+        if keywords_alpha.is_some() && opt == Some("keywords_alpha") {
+            eprintln!("keywords_alpha を既定値に戻して再試行します: {err_msg}");
+            return Ok(RequestOutcome::RetryWithoutKeywordsAlpha);
+        }
+        if !words.is_empty() && opt == Some("keywords") {
             eprintln!("優先語を使えませんでした: {err_msg}");
-            return Ok(None);
+            return Ok(RequestOutcome::RetryWithoutKeywords);
         }
         return Err(RequestError::Refused(format!("speech.cpp: {err_msg}")));
     }
@@ -419,5 +484,23 @@ mod tests {
             ]
         );
         assert!(keyword_lines("", &r).is_empty());
+    }
+
+    #[test]
+    fn pad_short_audio_pads_sub_second_and_leaves_longer_or_empty_unchanged() {
+        let empty: Vec<f32> = vec![];
+        assert!(pad_short_audio(&empty, 16000).is_empty());
+
+        let half = vec![0.25f32; 8000];
+        let padded = pad_short_audio(&half, 16000);
+        assert_eq!(padded.len(), 20000); // 1.25s
+        assert_eq!(padded[7999], 0.25);
+        assert_eq!(padded[8000], 0.0);
+        assert_eq!(padded[19999], 0.0);
+
+        let long = vec![0.5f32; 24000];
+        let unchanged = pad_short_audio(&long, 16000);
+        assert_eq!(unchanged.len(), 24000);
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
     }
 }

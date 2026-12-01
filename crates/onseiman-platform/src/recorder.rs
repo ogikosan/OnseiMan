@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,26 @@ const MAX_PREROLL_SEC: f64 = 2.0;
 const HIGHPASS_CUTOFF_HZ: f64 = 80.0;
 const STREAM_STALE_MS: u64 = 1500;
 const MANAGER_POLL_MS: u64 = 1000;
+const MIN_MIC_GAIN_DB: f64 = -20.0;
+const MAX_MIC_GAIN_DB: f64 = 20.0;
+
+/// マイク入力のデジタルゲイン倍率（f32 のビット列、既定 1.0 = 0.0 dB）。
+static MIC_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// dB 値（-20.0〜+20.0）を線形ゲイン倍率に変換する。0.0 dB（または非有限値）は厳密に 1.0。
+pub fn db_to_linear_gain(db: f64) -> f32 {
+    if !db.is_finite() || db.abs() < 1e-6 {
+        return 1.0;
+    }
+    let clamped = db.clamp(MIN_MIC_GAIN_DB, MAX_MIC_GAIN_DB);
+    10f64.powf(clamped / 20.0) as f32
+}
+
+/// マイク入力ゲイン（dB）を更新する（次回コールバックから即反映）。
+pub fn set_mic_gain_db(db: f64) {
+    let linear = db_to_linear_gain(db);
+    MIC_GAIN_BITS.store(linear.to_bits(), Ordering::Relaxed);
+}
 
 #[inline]
 fn clamp_preroll_sec(sec: f64) -> f64 {
@@ -186,6 +206,12 @@ fn push_mono(sh: &SharedAudio, hpf: &mut HighPassFilter, mono: &mut [f32]) {
         return;
     }
     hpf.process_in_place(mono);
+    let gain = f32::from_bits(MIC_GAIN_BITS.load(Ordering::Relaxed));
+    if (gain - 1.0).abs() > 1e-4 {
+        for s in mono.iter_mut() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
     sh.touch_cb();
     if sh.recording.load(Ordering::Acquire) {
         let cb_opt = sh.on_level.lock().ok().and_then(|g| g.clone());
@@ -1260,6 +1286,16 @@ mod tests {
         );
         let voice_peak = voice[1200..].iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         assert!(voice_peak >= 0.98, "voice_peak={voice_peak}");
+    }
+
+    #[test]
+    fn mic_gain_db_converts_and_clamps() {
+        assert_eq!(db_to_linear_gain(0.0), 1.0);
+        assert_eq!(db_to_linear_gain(f64::NAN), 1.0);
+        assert!((db_to_linear_gain(6.0) - 1.995_262).abs() < 1e-3);
+        assert!((db_to_linear_gain(-6.0) - 0.501_187).abs() < 1e-3);
+        assert!((db_to_linear_gain(100.0) - 10.0).abs() < 1e-3);
+        assert!((db_to_linear_gain(-100.0) - 0.1).abs() < 1e-3);
     }
 
     #[cfg(windows)]

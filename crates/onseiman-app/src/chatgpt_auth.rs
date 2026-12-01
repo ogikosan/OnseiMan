@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use onseiman_core::llm_refine::{
-    strip_transcript_tags, wrap_transcript, LlmResult, REFINE_SYSTEM_PROMPT,
+    strip_transcript_tags, wrap_transcript, LlmResult, REFINE_CORRECT_SYSTEM_PROMPT,
+    REFINE_SYSTEM_PROMPT,
 };
 use onseiman_platform::secret_store;
 use serde::{Deserialize, Serialize};
@@ -318,7 +319,7 @@ pub fn list_models(root: &Path) -> Result<Vec<String>, String> {
 
 /// Responses API（`store: false`, `stream: true`）で話した文を整える。
 pub fn refine_dictation(root: &Path, model: &str, spoken_text: &str) -> Result<LlmResult, String> {
-    refine_dictation_with_context(root, model, spoken_text, "")
+    refine_dictation_with_mode(root, model, spoken_text, "restructure", "")
 }
 
 /// 辞書ヒントや貼り付け先文脈付きで Responses API を呼び出す（低遅延のため `reasoning.effort = "minimal"` を優先）。
@@ -328,6 +329,50 @@ pub fn refine_dictation_with_context(
     spoken_text: &str,
     extra_instructions: &str,
 ) -> Result<LlmResult, String> {
+    refine_dictation_with_mode(root, model, spoken_text, "restructure", extra_instructions)
+}
+
+/// 整形モード（`"correct"` = 部分修正 / `"restructure"` = 読みやすく整理）を指定して Responses API を呼び出す。
+pub fn refine_dictation_with_mode(
+    root: &Path,
+    model: &str,
+    spoken_text: &str,
+    mode: &str,
+    extra_instructions: &str,
+) -> Result<LlmResult, String> {
+    let base_prompt = if mode == "correct" {
+        REFINE_CORRECT_SYSTEM_PROMPT
+    } else {
+        REFINE_SYSTEM_PROMPT
+    };
+    let instructions = if extra_instructions.trim().is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("{base_prompt}\n{extra_instructions}")
+    };
+    let wrapped_input = wrap_transcript(spoken_text);
+    let mut res = call_responses_sse(root, model, &instructions, &wrapped_input, 35)?;
+    res.text = strip_transcript_tags(&res.text);
+    Ok(res)
+}
+
+/// 任意の固定システムプロンプト＋ユーザー入力で Responses API を呼び出す（語彙提案等）。
+pub fn complete_prompt(
+    root: &Path,
+    model: &str,
+    system_prompt: &str,
+    user_content: &str,
+) -> Result<LlmResult, String> {
+    call_responses_sse(root, model, system_prompt, user_content, 60)
+}
+
+fn call_responses_sse(
+    root: &Path,
+    model: &str,
+    instructions: &str,
+    user_input: &str,
+    timeout_sec: u64,
+) -> Result<LlmResult, String> {
     let t0 = Instant::now();
     let token = access_token(root)?;
     let resolved_model = if model.trim().is_empty() {
@@ -335,17 +380,11 @@ pub fn refine_dictation_with_context(
     } else {
         model.trim()
     };
-    let instructions = if extra_instructions.trim().is_empty() {
-        REFINE_SYSTEM_PROMPT.to_string()
-    } else {
-        format!("{REFINE_SYSTEM_PROMPT}\n{extra_instructions}")
-    };
-    let wrapped_input = wrap_transcript(spoken_text);
     let send = |with_minimal_reasoning: bool| -> Result<ureq::Response, Box<ureq::Error>> {
         let mut body = serde_json::json!({
             "model": resolved_model,
             "instructions": instructions,
-            "input": [{"role": "user", "content": wrapped_input}],
+            "input": [{"role": "user", "content": user_input}],
             "store": false,
             "stream": true,
         });
@@ -354,7 +393,7 @@ pub fn refine_dictation_with_context(
         }
         shared_agent()
             .post(&format!("{API}/responses"))
-            .timeout(Duration::from_secs(35))
+            .timeout(Duration::from_secs(timeout_sec))
             .set("Authorization", &format!("Bearer {token}"))
             .send_json(body)
             .map_err(Box::new)
@@ -383,7 +422,7 @@ pub fn refine_dictation_with_context(
     };
     let text = read_sse_stream(resp.into_reader())?;
     Ok(LlmResult {
-        text: strip_transcript_tags(&text),
+        text,
         model: resolved_model.to_string(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })

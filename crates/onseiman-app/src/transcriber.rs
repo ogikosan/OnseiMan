@@ -385,6 +385,8 @@ impl HybridTranscriber {
         let t0 = Instant::now();
         let servers = self.ordered_servers(cfg);
         let mut last_err = String::new();
+        let keywords_alpha =
+            (cfg.keywords_alpha > 0.0).then_some(cfg.keywords_alpha.clamp(0.05, 5.0) as f32);
 
         for base_url in servers {
             match self.post_transcribe(
@@ -392,6 +394,7 @@ impl HybridTranscriber {
                 wav_bytes,
                 hotwords,
                 readings,
+                keywords_alpha,
                 cfg.server_read_timeout_sec,
             ) {
                 Ok((text, provider)) => {
@@ -446,6 +449,7 @@ impl HybridTranscriber {
         wav_bytes: &[u8],
         hotwords: &[String],
         readings: &HashMap<String, Vec<String>>,
+        keywords_alpha: Option<f32>,
         timeout_sec: f64,
     ) -> Result<(String, String), String> {
         let boundary = "----OnseiManRustBoundary7f3a9c";
@@ -479,6 +483,16 @@ impl HybridTranscriber {
                 body.extend_from_slice(rjson.as_bytes());
                 body.extend_from_slice(b"\r\n");
             }
+        }
+
+        if let Some(alpha) = keywords_alpha {
+            let a_str = format!("{alpha:.2}");
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                b"Content-Disposition: form-data; name=\"keywords_alpha\"\r\n\r\n",
+            );
+            body.extend_from_slice(a_str.as_bytes());
+            body.extend_from_slice(b"\r\n");
         }
 
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -543,10 +557,12 @@ impl HybridTranscriber {
             },
         );
         let hw_csv = hotwords.join(",");
+        let keywords_alpha =
+            (cfg.keywords_alpha > 0.0).then_some(cfg.keywords_alpha.clamp(0.05, 5.0) as f32);
         let mut texts = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let (t, _ms) = eng
-                .transcribe(&piece.samples, sr, &hw_csv, readings)
+                .transcribe_with_alpha(&piece.samples, sr, &hw_csv, readings, keywords_alpha)
                 .map_err(|e| format!("ローカル認識エラー: {e}"))?;
             texts.push((t, piece.cut));
         }
