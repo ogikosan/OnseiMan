@@ -273,6 +273,33 @@ pub fn revert_last_ai_paste(ctx: &AppContext) -> Result<String, String> {
     Ok(rec.pre_llm_text)
 }
 
+/// 直前の貼り付けを 1 アクションで取り消す（学習ロールバック＋貼り付け先への Ctrl+Z）。
+pub fn undo_last_paste(ctx: &AppContext) -> Result<(), String> {
+    let target_hwnd = {
+        let mut guard = ctx
+            .last_paste
+            .lock()
+            .map_err(|_| "状態ロックに失敗しました".to_string())?;
+        if let Some(r) = guard.as_mut() {
+            if !r.learned_pairs.is_empty() {
+                if let Ok(mut cands) = ctx.candidates.lock() {
+                    cands.rollback_edit(&r.learned_pairs);
+                }
+                r.learned_pairs.clear();
+            }
+            r.used_llm = false;
+            r.target_hwnd
+        } else {
+            0
+        }
+    };
+    if send_undo_shortcut(target_hwnd) {
+        Ok(())
+    } else {
+        Err("取り消しを送れませんでした".into())
+    }
+}
+
 pub fn router(ctx: Arc<AppContext>) -> Router {
     Router::new()
         .route("/api/state", get(get_state))
@@ -299,6 +326,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
             post(post_suggest_vocabulary_apply),
         )
         .route("/api/revert_last_ai", post(post_revert_last_ai))
+        .route("/api/external_dict/reload", post(post_external_dict_reload))
         .route("/api/capture_hotkey", post(post_capture_hotkey))
         .route("/api/capture_extra_hotkey", post(post_capture_extra_hotkey))
         .route("/api/clear_extra_hotkey", post(post_clear_extra_hotkey))
@@ -1291,8 +1319,10 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     } else {
         "bottom".into()
     };
+    let mut unpinned_overlay = false;
     if body.get("overlay_pinned").and_then(|v| v.as_bool()) == Some(false) {
         cfg.overlay_position = None;
+        unpinned_overlay = true;
     }
     cfg.live_segmentation = body
         .get("live_segmentation")
@@ -1516,6 +1546,9 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     let ext_dict_changed = cfg.external_dict_paths != prev_cfg.external_dict_paths;
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
+    }
+    if unpinned_overlay {
+        onseiman_platform::overlay::set_global_pinned_position(None);
     }
     set_mic_gain_db(new_mic_gain_db);
     if ext_dict_changed {
@@ -2142,6 +2175,16 @@ async fn post_revert_last_ai(State(ctx): State<Arc<AppContext>>) -> Response {
     }
 }
 
+async fn post_external_dict_reload(State(ctx): State<Arc<AppContext>>) -> Response {
+    ctx.reload_dict();
+    let statuses = ctx
+        .external_dict_statuses
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    json_no_store(StatusCode::OK, json!({ "ok": true, "statuses": statuses }))
+}
+
 async fn post_candidates_approve(
     State(ctx): State<Arc<AppContext>>,
     Json(body): Json<Value>,
@@ -2605,6 +2648,7 @@ async fn post_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>)
     if let Ok(mut g) = ctx.config.lock() {
         g.ui_theme = theme.to_string();
     }
+    onseiman_platform::overlay::set_global_theme(theme);
     json_no_store(StatusCode::OK, json!({ "ok": true, "theme": theme }))
 }
 

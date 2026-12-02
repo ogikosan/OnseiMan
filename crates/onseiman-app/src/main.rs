@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ use onseiman_platform::binding::parse_binding;
 use onseiman_platform::hotkey::{
     heartbeat as hook_heartbeat, GlobalHotkey, HotkeyConfig, HotkeyEvent,
 };
-use onseiman_platform::overlay::{OverlayState, RecordingOverlay};
+use onseiman_platform::overlay::{OverlayAction, OverlayState, RecordingOverlay};
 use onseiman_platform::paste::{
     capture_paste_target, paste_text, send_undo_shortcut, target_process_name,
 };
@@ -92,10 +92,10 @@ use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
 use onseiman_app::live_session::{LiveTranscription, SegmentRecognition};
-use onseiman_app::pipeline::format_utterance_with_context;
+use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::web_ui::{
     open_browser, open_or_focus_browser, retranscribe_latest, revert_last_ai_paste, router,
-    sync_hotkey_from_config, AppContext, LastPasteRecord,
+    sync_hotkey_from_config, undo_last_paste, AppContext, LastPasteRecord,
 };
 
 struct Args {
@@ -309,6 +309,94 @@ async fn main() {
 
     // 非アクティブ・最前面カプセルオーバーレイ
     let overlay = Arc::new(RecordingOverlay::start());
+    let overlay_gen = Arc::new(AtomicU64::new(0));
+    {
+        let init_cfg = ctx.config.lock().unwrap().clone();
+        overlay.set_theme(&init_cfg.ui_theme);
+        overlay.set_pinned_position(init_cfg.overlay_position);
+        let ctx_ov = ctx.clone();
+        let ov_act = Arc::clone(&overlay);
+        let gen_act = Arc::clone(&overlay_gen);
+        overlay.set_on_action(move |act| match act {
+            OverlayAction::PositionChanged(pos) => {
+                let mut cfg = onseiman_core::config::ClientConfig::load(&ctx_ov.config_path);
+                cfg.overlay_position = pos;
+                let _ = cfg.save(&ctx_ov.config_path);
+                if let Ok(mut g) = ctx_ov.config.lock() {
+                    g.overlay_position = pos;
+                }
+            }
+            OverlayAction::RevertOrUndo => {
+                let (beep_enabled, show_ov) = ctx_ov
+                    .config
+                    .lock()
+                    .map(|c| (c.beep_enabled, c.show_overlay))
+                    .unwrap_or((true, true));
+                let can_revert = ctx_ov
+                    .last_paste
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.can_revert_ai()))
+                    .unwrap_or(false);
+                if can_revert {
+                    match revert_last_ai_paste(&ctx_ov) {
+                        Ok(_) => {
+                            play_beep(beep_enabled, 740, 55);
+                            append_log(
+                                &ctx_ov.root_dir,
+                                "オーバーレイ操作: 直前の AI 整形を原文へ差し戻しました",
+                            );
+                            if show_ov {
+                                let my_gen = gen_act.fetch_add(1, Ordering::SeqCst) + 1;
+                                ov_act.set_state(OverlayState::Done {
+                                    text: "AI整形前に戻しました".into(),
+                                    can_revert_ai: false,
+                                });
+                                let ov_hide = Arc::clone(&ov_act);
+                                let gen_check = Arc::clone(&gen_act);
+                                thread::spawn(move || {
+                                    thread::sleep(Duration::from_millis(1600));
+                                    if gen_check.load(Ordering::SeqCst) == my_gen {
+                                        ov_hide.set_state(OverlayState::Hidden);
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            play_beep(beep_enabled, 300, 100);
+                            append_log(&ctx_ov.root_dir, &format!("AI 差し戻し失敗: {e}"));
+                        }
+                    }
+                } else {
+                    match undo_last_paste(&ctx_ov) {
+                        Ok(()) => {
+                            play_beep(beep_enabled, 520, 65);
+                            append_log(&ctx_ov.root_dir, "オーバーレイ操作: 取り消し (Ctrl+Z)");
+                            if show_ov {
+                                let my_gen = gen_act.fetch_add(1, Ordering::SeqCst) + 1;
+                                ov_act.set_state(OverlayState::Done {
+                                    text: "取り消しました".into(),
+                                    can_revert_ai: false,
+                                });
+                                let ov_hide = Arc::clone(&ov_act);
+                                let gen_check = Arc::clone(&gen_act);
+                                thread::spawn(move || {
+                                    thread::sleep(Duration::from_millis(1400));
+                                    if gen_check.load(Ordering::SeqCst) == my_gen {
+                                        ov_hide.set_state(OverlayState::Hidden);
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            play_beep(beep_enabled, 300, 100);
+                            append_log(&ctx_ov.root_dir, &format!("取り消し失敗: {e}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // バックグラウンドでサーバーの生死確認＋トレイ色を状態に合わせる＋マイク待機（keep_mic_open）
     // マイク待機より先にサーバー確認を済ませ、管理画面を開いた直後から ai_available 等を参照できるようにする
@@ -376,7 +464,12 @@ async fn main() {
     }
 
     // グローバルホットキー＋録音・認識・貼り付けループ
-    let _hotkey_guard = start_hotkey_loop(ctx.clone(), Arc::clone(&overlay), Arc::clone(&tray));
+    let _hotkey_guard = start_hotkey_loop(
+        ctx.clone(),
+        Arc::clone(&overlay),
+        Arc::clone(&tray),
+        Arc::clone(&overlay_gen),
+    );
 
     // フック詰まり見張り（2.5 秒以上応答が止まったら修飾キーを解放して記録）
     let root_wd = ctx.root_dir.clone();
@@ -446,6 +539,7 @@ fn start_hotkey_loop(
     ctx: Arc<AppContext>,
     overlay: Arc<RecordingOverlay>,
     tray: Arc<TrayIcon>,
+    overlay_gen: Arc<AtomicU64>,
 ) -> Option<GlobalHotkey> {
     let cfg = ctx.config.lock().unwrap().clone();
     let primary = parse_binding(&cfg.hotkey).ok()?;
@@ -485,12 +579,9 @@ fn start_hotkey_loop(
     };
 
     thread::spawn(move || {
-        use std::sync::atomic::AtomicU64;
-
         let mut active: Option<ActiveSession> = None;
         let mut last_short_tap: Option<(Instant, bool)> = None;
         let uia_watcher = Arc::new(EditCorrectionWatcher::new());
-        let overlay_gen = Arc::new(AtomicU64::new(0));
 
         let start_rec = |ctx: &Arc<AppContext>,
                          ov: &Arc<RecordingOverlay>,
@@ -501,6 +592,17 @@ fn start_hotkey_loop(
             overlay_gen.fetch_add(1, Ordering::SeqCst);
             let cfg = ctx.config.lock().unwrap().clone();
             let target = capture_paste_target();
+            let target_app = target_process_name(target);
+            let target_ctx = capture_target_context(target, cfg.use_left_context);
+            let private_session = cfg.privacy_guard && target_ctx.is_private;
+            let left_context = if !private_session
+                && cfg.use_left_context
+                && !target_ctx.left_context.is_empty()
+            {
+                Some(target_ctx.left_context)
+            } else {
+                None
+            };
             let mic_name = cfg.microphone.as_ref().and_then(|v| v.as_str());
             let show_ov = cfg.show_overlay;
             let overlay_place = cfg.overlay_place.clone();
@@ -525,6 +627,8 @@ fn start_hotkey_loop(
                             let lt = live_text_cb.lock().map(|g| g.clone()).unwrap_or_default();
                             ov_cb.set_state(OverlayState::Recording {
                                 ai: use_ai,
+                                handsfree,
+                                private: private_session,
                                 level: rms,
                                 live_text: lt,
                             });
@@ -568,12 +672,18 @@ fn start_hotkey_loop(
                         ov.position_for(&overlay_place);
                         ov.set_state(OverlayState::Recording {
                             ai: use_ai,
+                            handsfree,
+                            private: private_session,
                             level: 0.0,
                             live_text: String::new(),
                         });
                     }
-                    if use_ai {
+                    if private_session {
+                        tray.set_state((0xd9, 0x77, 0x06), "OnseiMan | 保護録音中（履歴なし）…");
+                    } else if use_ai {
                         tray.set_state((0x7c, 0x3a, 0xed), "OnseiMan | AI 録音中…");
+                    } else if handsfree {
+                        tray.set_state((0xea, 0x58, 0x0c), "OnseiMan | 固定録音中…");
                     } else {
                         tray.set_state((0xdc, 0x26, 0x26), "OnseiMan | 録音中…");
                     }
@@ -605,23 +715,14 @@ fn start_hotkey_loop(
                                 if show_ov {
                                     ov_prog.set_state(OverlayState::Recording {
                                         ai: use_ai,
+                                        handsfree,
+                                        private: private_session,
                                         level: 0.0,
                                         live_text: so_far.to_string(),
                                     });
                                 }
                             });
                         Some(LiveTranscription::start(rec_fn, Some(on_prog)))
-                    } else {
-                        None
-                    };
-                    let target_app = target_process_name(target);
-                    let target_ctx = capture_target_context(target, cfg.use_left_context);
-                    let private_session = cfg.privacy_guard && target_ctx.is_private;
-                    let left_context = if !private_session
-                        && cfg.use_left_context
-                        && !target_ctx.left_context.is_empty()
-                    {
-                        Some(target_ctx.left_context)
                     } else {
                         None
                     };
@@ -811,6 +912,7 @@ fn start_hotkey_loop(
                                     if show_ov {
                                         ov_job.set_state(OverlayState::Done {
                                             text: "AI整形前に戻しました".into(),
+                                            can_revert_ai: false,
                                         });
                                         showed_done = true;
                                         let my_gen = ov_gen_job.load(Ordering::SeqCst);
@@ -833,7 +935,14 @@ fn start_hotkey_loop(
                                 }
                             }
                         } else {
-                            let formatted = format_utterance_with_context(
+                            let on_llm_start = || {
+                                if show_ov {
+                                    ov_job.set_state(OverlayState::Refining);
+                                }
+                                tray_job
+                                    .set_state((0x93, 0x33, 0xea), "OnseiMan | AI で整えています…");
+                            };
+                            let formatted = format_utterance_with_hooks(
                                 &raw_text,
                                 &cfg,
                                 &dict,
@@ -841,6 +950,7 @@ fn start_hotkey_loop(
                                 Some(&ctx_job.root_dir),
                                 target_app.as_deref(),
                                 left_context.as_deref(),
+                                Some(&on_llm_start),
                             );
                             if !formatted.text.is_empty() {
                                 let pr = paste_text(
@@ -963,14 +1073,22 @@ fn start_hotkey_loop(
                                     );
                                 }
                                 if show_ov {
-                                    let snippet: String = formatted.text.chars().take(18).collect();
-                                    ov_job.set_state(OverlayState::Done { text: snippet });
+                                    let can_revert = !private_session
+                                        && formatted.used_llm
+                                        && !formatted.pre_llm_text.is_empty()
+                                        && formatted.text != formatted.pre_llm_text;
+                                    let snippet: String = formatted.text.chars().take(16).collect();
+                                    ov_job.set_state(OverlayState::Done {
+                                        text: snippet,
+                                        can_revert_ai: can_revert,
+                                    });
                                     showed_done = true;
                                     let my_gen = ov_gen_job.load(Ordering::SeqCst);
                                     let ov_hide = Arc::clone(&ov_job);
                                     let gen_check = Arc::clone(&ov_gen_job);
+                                    let hide_ms = if can_revert { 3800 } else { 2600 };
                                     thread::spawn(move || {
-                                        thread::sleep(Duration::from_millis(2600));
+                                        thread::sleep(Duration::from_millis(hide_ms));
                                         if gen_check.load(Ordering::SeqCst) == my_gen {
                                             ov_hide.set_state(OverlayState::Hidden);
                                         }

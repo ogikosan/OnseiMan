@@ -1228,6 +1228,56 @@
 
 
 
+  let lastExtDictsVal = "";
+  function renderExternalDictStatuses(list) {
+    const box = $("#ext-dict-status");
+    const note = $("#ext-dict-note");
+    if (!box) return;
+    box.innerHTML = "";
+    const items = Array.isArray(list) ? list : [];
+    if (!items.length) {
+      if (note) note.textContent = "外部 TSV は設定されていません";
+      return;
+    }
+    let totalEntries = 0;
+    let okCount = 0;
+    for (const x of items) {
+      if (x.ok) {
+        okCount += 1;
+        totalEntries += Number(x.entries) || 0;
+      }
+      const row = document.createElement("div");
+      row.className = "ext-dict-item";
+      const badge = document.createElement("span");
+      badge.className = `ext-badge ${x.ok ? "ok-text" : "err-text"}`;
+      badge.textContent = x.ok ? `✓ ${Number(x.entries) || 0}件` : "✕ 読込失敗";
+      const pathEl = document.createElement("span");
+      pathEl.className = "ext-path";
+      pathEl.textContent = x.path || "";
+      if (!x.ok && x.error) pathEl.title = x.error;
+      row.append(badge, pathEl);
+      box.appendChild(row);
+    }
+    if (note) {
+      note.textContent = `${okCount}/${items.length} ファイル読込済み（計 ${totalEntries} 件）`;
+    }
+  }
+  const btnExtReload = $("#btn-ext-dict-reload");
+  if (btnExtReload) {
+    btnExtReload.addEventListener("click", async () => {
+      btnExtReload.disabled = true;
+      try {
+        const r = await api("/api/external_dict/reload", {});
+        renderExternalDictStatuses(r.statuses || []);
+        toast("外部 TSV 辞書を再読込しました");
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        btnExtReload.disabled = false;
+      }
+    });
+  }
+
   // ---- Settings ----
   async function loadSettings() {
     settingsLoading = true;
@@ -1265,14 +1315,10 @@
     alphaSel.value = [...alphaSel.options].some((o) => o.value === alphaStr) ? alphaStr : "0";
     $("#set-retention").value = s.retention_policy || "forever";
     $("#set-privacy-guard").checked = s.privacy_guard !== false;
-    $("#set-ext-dicts").value = (s.external_dict_paths || []).join("\n");
-    const extSt = $("#ext-dict-status");
-    if (extSt) {
-      const list = s.external_dict_statuses || [];
-      extSt.textContent = list.length
-        ? list.map((x) => (x.ok ? `✓ ${x.path}（${x.entries}件）` : `✕ ${x.path}（読込失敗）`)).join(" / ")
-        : "";
-    }
+    const extVal = (s.external_dict_paths || []).join("\n");
+    $("#set-ext-dicts").value = extVal;
+    lastExtDictsVal = extVal;
+    renderExternalDictStatuses(s.external_dict_statuses || []);
     $("#set-startup").checked = !!s.startup_enabled;
     $("#set-strip-period").checked = !!s.strip_trailing_period;
     $("#set-fillers").checked = !!s.remove_fillers;
@@ -1684,6 +1730,13 @@
       $("#set-llm-key").value = "";
       llmKeySet[$("#set-llm-provider").value] = true;
       renderLlmFields();
+    }
+    const curExt = $("#set-ext-dicts").value;
+    if (curExt !== lastExtDictsVal) {
+      lastExtDictsVal = curExt;
+      api("/api/external_dict/reload", {})
+        .then((r) => renderExternalDictStatuses(r.statuses || []))
+        .catch(() => {});
     }
     if (!quiet) toast("設定を保存しました（すぐに反映されます）");
     loadState();

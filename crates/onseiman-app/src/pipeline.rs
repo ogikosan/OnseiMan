@@ -328,6 +328,30 @@ pub fn format_utterance_with_context(
     target_app: Option<&str>,
     left_context: Option<&str>,
 ) -> FormatOutput {
+    format_utterance_with_hooks(
+        raw,
+        cfg,
+        dict,
+        force_llm,
+        root_dir,
+        target_app,
+        left_context,
+        None,
+    )
+}
+
+/// 1 発話のテキストを整形し、AI 整形を開始する直前に `on_llm_start` を呼び出す。
+#[allow(clippy::too_many_arguments)]
+pub fn format_utterance_with_hooks(
+    raw: &str,
+    cfg: &ClientConfig,
+    dict: &CustomDictionary,
+    force_llm: bool,
+    root_dir: Option<&std::path::Path>,
+    target_app: Option<&str>,
+    left_context: Option<&str>,
+    on_llm_start: Option<&dyn Fn()>,
+) -> FormatOutput {
     let mut text = raw.trim().to_string();
     if text.is_empty() {
         return FormatOutput {
@@ -395,6 +419,9 @@ pub fn format_utterance_with_context(
     };
 
     if want_llm && !text.trim().is_empty() {
+        if let Some(cb) = on_llm_start {
+            cb();
+        }
         if effective_provider == "server" {
             if !cfg.uses_servers() {
                 llm_error =

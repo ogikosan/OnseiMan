@@ -431,7 +431,11 @@
               <div class="sub-fields">
                 <label class="field-label" for="set-ext-dicts">UTF-8 の TSV ファイル（<code>読み[Tab]表記</code>）のパスを 1 行に 1 つ記入。更新すると約 3 秒で自動反映されます（元ファイルは書き換えません）</label>
                 <textarea id="set-ext-dicts" class="inp" rows="3" placeholder="C:\Users\you\docs\terms.tsv"></textarea>
-                <div id="ext-dict-status" class="muted" style="font-size:12px"></div>
+                <div class="find-row">
+                  <button type="button" class="btn sm" id="btn-ext-dict-reload">今すぐ再読込</button>
+                  <span class="muted" id="ext-dict-note">設定された TSV の読込状態を表示します</span>
+                </div>
+                <div id="ext-dict-status" class="ext-dict-list"></div>
               </div>
             </details>
           </div>
@@ -578,10 +582,15 @@
                     <label><input type="radio" name="llm_refine_mode" value="correct"> 誤変換だけ部分修正（語順や口調を保つ）</label>
                   </div>
                 </div>
-                <label class="switch"><input type="checkbox" id="set-llm-protect"><span class="track"></span><span>辞書語・英数字・絵文字・途中欠落を保護する（壊れたら原文へ戻す）</span></label>
-                <label class="switch"><input type="checkbox" id="set-left-context"><span class="track"></span><span>カーソル直前の文章（左文脈）を AI 整形に活かす（パスワード欄・シークレット画面は自動除外）</span></label>
                 <label class="switch"><input type="checkbox" id="set-llm-auto"><span class="track"></span><span>話し終えたら、いつも AI で整える</span></label>
                 <p class="muted field-note">オンにすると、ふだんの録音キーで話し終えるたびに自動で句読点や誤変換を整えます。</p>
+                <details class="adv">
+                  <summary>詳しい動作（保護ガード・左文脈）</summary>
+                  <div class="sub-fields">
+                    <label class="switch"><input type="checkbox" id="set-llm-protect"><span class="track"></span><span>辞書語・英数字・絵文字・途中欠落を保護する（壊れたら原文へ戻す）</span></label>
+                    <label class="switch"><input type="checkbox" id="set-left-context"><span class="track"></span><span>カーソル直前の文章（左文脈）を AI 整形に活かす（パスワード欄・シークレット画面は自動除外）</span></label>
+                  </div>
+                </details>
                 <div id="llm-manual-key-wrap" class="sub-fields">
                   <div class="form-row key-row">
                     <label class="lbl">1 回だけ AI で整えるキー（任意）</label>
@@ -629,15 +638,15 @@
           <div class="hp-states">
             <figure>
               <img src="/img/pill_rec.png" data-dark="/img/pill_rec_dark.png" alt="録音中のカプセル">
-              <figcaption>聞いています<span>左の印を押しても止まります。✕ でやめる</span></figcaption>
+              <figcaption>聞いています<span>固定録音・保護録音・AI 録音を色で区別。ドラッグで位置固定</span></figcaption>
             </figure>
             <figure>
               <img src="/img/pill_busy.png" data-dark="/img/pill_busy_dark.png" alt="文字にしているカプセル">
-              <figcaption>文字にしています</figcaption>
+              <figcaption>文字起こし・AI 整形中<span>処理段階に合わせて表示が変わります</span></figcaption>
             </figure>
             <figure>
               <img src="/img/pill_done.png" data-dark="/img/pill_done_dark.png" alt="入力したカプセル">
-              <figcaption>入力しました<span>間違えたら「取り消す」</span></figcaption>
+              <figcaption>入力しました<span>間違えたら右端の「原文へ」「取消」をクリック</span></figcaption>
             </figure>
           </div>
 
@@ -648,6 +657,7 @@
             <div><b>「はてなマーク」</b><span>？</span></div>
             <div><b>「びっくりマーク」</b><span>！</span></div>
             <div><b>「今のなし」</b><span>直前の入力を消す（設定でオンにしたとき）</span></div>
+            <div><b>「そのままに戻して」</b><span>直前の AI 整形を原文へ戻す（完了カプセルの「原文へ」でも可）</span></div>
             <div><b>登録した合言葉</b><span>定型文を入れる</span></div>
           </div>
 
