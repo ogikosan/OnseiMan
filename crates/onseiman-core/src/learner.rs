@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Mozkey の「短い読み自動適用制限」に倣い、3 文字以下の短い誤認識は誤爆防止のため
+/// 自動辞書登録（auto_learn_after_count）せず学習候補に留める。
+pub const MIN_AUTO_PROMOTE_CHARS: usize = 4;
+
+pub fn can_auto_promote(src: &str) -> bool {
+    src.trim().chars().count() >= MIN_AUTO_PROMOTE_CHARS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LearningCandidate {
     pub src: String,
@@ -69,8 +77,13 @@ impl CandidateStore {
 
     /// 変更前・変更後の文の差分から `(誤認識, 正解)` ペアを抽出して記録する。
     pub fn record_edit(&mut self, before: &str, after: &str) -> usize {
+        self.record_edit_with_pairs(before, after).len()
+    }
+
+    /// 記録した `(src, dst)` ペア一覧も返す（直後 Undo での学習ロールバック用）。
+    pub fn record_edit_with_pairs(&mut self, before: &str, after: &str) -> Vec<(String, String)> {
         let pairs = extract_corrections(before, after);
-        let mut added = 0;
+        let mut recorded = Vec::new();
         for (src, dst) in pairs {
             if self
                 .data
@@ -91,22 +104,49 @@ impl CandidateStore {
                 existing.example_after = after.chars().take(120).collect();
             } else {
                 self.data.candidates.push(LearningCandidate {
-                    src,
-                    dst,
+                    src: src.clone(),
+                    dst: dst.clone(),
                     count: 1,
                     example_before: before.chars().take(120).collect(),
                     example_after: after.chars().take(120).collect(),
                 });
             }
-            added += 1;
+            recorded.push((src, dst));
         }
-        if added > 0 {
+        if !recorded.is_empty() {
             self.data
                 .candidates
                 .sort_by_key(|a| std::cmp::Reverse(a.count));
             self.save();
         }
-        added
+        recorded
+    }
+
+    /// 確定直後の取り消し（Ctrl+Z / 原文差し戻し）時に、直前の学習カウントを 1 戻す。
+    pub fn rollback_edit(&mut self, pairs: &[(String, String)]) -> usize {
+        if pairs.is_empty() {
+            return 0;
+        }
+        let mut rolled = 0usize;
+        for (src, dst) in pairs {
+            if let Some(pos) = self
+                .data
+                .candidates
+                .iter()
+                .position(|c| c.src == *src && c.dst == *dst)
+            {
+                if self.data.candidates[pos].count <= 1 {
+                    self.data.candidates.remove(pos);
+                } else {
+                    self.data.candidates[pos].count -= 1;
+                }
+                rolled += 1;
+            }
+        }
+        if rolled > 0 {
+            self.save();
+        }
+        rolled
     }
 
     pub fn approve(&mut self, src: &str, dst: &str) {
@@ -205,5 +245,17 @@ mod tests {
         let item = store.dismissed()[0].clone();
         store.restore(item);
         assert_eq!(store.candidates().len(), 1);
+
+        // 短語は自動昇格ガードに掛かる
+        assert!(!can_auto_promote("あ"));
+        assert!(!can_auto_promote("ランク"));
+        assert!(can_auto_promote("おんせいまん"));
+
+        // 直後 Undo による学習ロールバック
+        let pairs = store.record_edit_with_pairs("もずきーを使う", "Mozkeyを使う");
+        assert_eq!(pairs.len(), 1);
+        assert!(store.candidates().iter().any(|c| c.src == "もずきー"));
+        assert_eq!(store.rollback_edit(&pairs), 1);
+        assert!(!store.candidates().iter().any(|c| c.src == "もずきー"));
     }
 }

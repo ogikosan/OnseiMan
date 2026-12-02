@@ -7,6 +7,146 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// 貼り付け先ウィンドウ・入力欄のプライバシー状態とカーソル直前テキスト（左文脈）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetContext {
+    pub is_private: bool,
+    pub is_password: bool,
+    pub left_context: String,
+}
+
+/// ウィンドウタイトルがシークレット/プライベートブラウザやパスワードマネージャか判定する。
+pub fn is_private_window_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "inprivate",
+        "incognito",
+        "private browsing",
+        "tor browser",
+        "1password",
+        "bitwarden",
+        "keepass",
+        "lastpass",
+        "dashlane",
+        "シークレット",
+        "プライベート ブラウジング",
+        "プライベートブラウジング",
+        "プライベート ウィンドウ",
+        "プライベートウィンドウ",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// 録音開始時の対象ウィンドウからプライバシー状態（パスワード欄・シークレット画面）と
+/// 許可時のみの左文脈（最大 120 文字）を取得する。
+#[cfg(windows)]
+pub fn capture_target_context(target_hwnd: isize, read_left_context: bool) -> TargetContext {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+
+    let mut ctx = TargetContext::default();
+    let hwnd = if target_hwnd != 0 {
+        target_hwnd as HWND
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
+    if !hwnd.is_null() {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if is_private_window_title(&title) {
+                ctx.is_private = true;
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        let uia_res: windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+        if let Ok(uia) = uia_res {
+            if let Ok(elem) = uia.GetFocusedElement() {
+                let is_pw = elem
+                    .CurrentIsPassword()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if is_pw {
+                    ctx.is_password = true;
+                    ctx.is_private = true;
+                } else if read_left_context && !ctx.is_private {
+                    let mut raw_left = String::new();
+                    if let Ok(tp) =
+                        elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                    {
+                        if let Ok(sel_arr) = tp.GetSelection() {
+                            if sel_arr.Length().unwrap_or(0) > 0 {
+                                if let Ok(sel) = sel_arr.GetElement(0) {
+                                    if let Ok(before) = sel.Clone() {
+                                        let _ = before.MoveEndpointByRange(
+                                            TextPatternRangeEndpoint_End,
+                                            &sel,
+                                            TextPatternRangeEndpoint_Start,
+                                        );
+                                        let _ = before.MoveEndpointByUnit(
+                                            TextPatternRangeEndpoint_Start,
+                                            TextUnit_Character,
+                                            -120,
+                                        );
+                                        if let Ok(t) = before.GetText(120) {
+                                            raw_left = clean_uia_text(&t.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if raw_left.is_empty() {
+                        if let Ok(vp) = elem
+                            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        {
+                            if let Ok(val) = vp.CurrentValue() {
+                                raw_left = clean_uia_text(&val.to_string());
+                            }
+                        }
+                    }
+                    let tail_line = raw_left
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    let chars: Vec<char> = tail_line.chars().collect();
+                    ctx.left_context = if chars.len() > 120 {
+                        chars[chars.len() - 120..].iter().collect()
+                    } else {
+                        tail_line.to_string()
+                    };
+                }
+            }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+    ctx
+}
+
+#[cfg(not(windows))]
+pub fn capture_target_context(_target_hwnd: isize, _read_left_context: bool) -> TargetContext {
+    TargetContext::default()
+}
+
 pub struct EditCorrectionWatcher {
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -228,5 +368,27 @@ where
                 on_edited(pasted_norm, edited);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_private_window_titles() {
+        assert!(is_private_window_title(
+            "新しいタブ - Google Chrome (シークレット)"
+        ));
+        assert!(is_private_window_title(
+            "Settings - Microsoft Edge [InPrivate]"
+        ));
+        assert!(is_private_window_title(
+            "Mozilla Firefox プライベート ブラウジング"
+        ));
+        assert!(is_private_window_title("1Password — Vault"));
+        assert!(is_private_window_title("Bitwarden"));
+        assert!(!is_private_window_title("OnseiMan - Google Chrome"));
+        assert!(!is_private_window_title("メモ帳"));
     }
 }

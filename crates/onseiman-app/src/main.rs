@@ -68,8 +68,9 @@ fn default_root() -> PathBuf {
 }
 use onseiman_core::audio::{encode_wav, has_speech_energy, normalize_voice_dynamics};
 use onseiman_core::history::HistoryStore;
+use onseiman_core::learner::can_auto_promote;
 use onseiman_core::segmenter::{AdaptiveSegmenter, CutKind};
-use onseiman_core::voice_commands::is_undo_command;
+use onseiman_core::voice_commands::{is_revert_ai_command, is_undo_command};
 use onseiman_platform::audio_mute::AudioMuteGuard;
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::hotkey::{
@@ -84,17 +85,17 @@ use onseiman_platform::recorder::{
     RecordingHandle,
 };
 use onseiman_platform::tray::{TrayEvent, TrayIcon};
-use onseiman_platform::uia_watcher::EditCorrectionWatcher;
+use onseiman_platform::uia_watcher::{capture_target_context, EditCorrectionWatcher};
 use onseiman_platform::watchdog::HookWatchdog;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
 use onseiman_app::live_session::{LiveTranscription, SegmentRecognition};
-use onseiman_app::pipeline::format_utterance_full;
+use onseiman_app::pipeline::format_utterance_with_context;
 use onseiman_app::web_ui::{
-    open_browser, open_or_focus_browser, retranscribe_latest, router, sync_hotkey_from_config,
-    AppContext,
+    open_browser, open_or_focus_browser, retranscribe_latest, revert_last_ai_paste, router,
+    sync_hotkey_from_config, AppContext, LastPasteRecord,
 };
 
 struct Args {
@@ -334,6 +335,46 @@ async fn main() {
         });
     }
 
+    // 外部 TSV 辞書の変更を 3 秒間隔で監視して自動リロード（元ファイル非破壊）
+    {
+        let ctx_ext = ctx.clone();
+        thread::spawn(move || {
+            use std::time::SystemTime;
+            let mut last_sig: Vec<(String, Option<SystemTime>, u64)> = Vec::new();
+            loop {
+                thread::sleep(Duration::from_secs(3));
+                let paths = ctx_ext
+                    .config
+                    .lock()
+                    .map(|c| c.external_dict_paths.clone())
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    if !last_sig.is_empty() {
+                        last_sig.clear();
+                    }
+                    continue;
+                }
+                let sig: Vec<(String, Option<SystemTime>, u64)> = paths
+                    .iter()
+                    .map(|p| {
+                        let meta = std::fs::metadata(p).ok();
+                        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                        let len = meta.map(|m| m.len()).unwrap_or(0);
+                        (p.clone(), mtime, len)
+                    })
+                    .collect();
+                if !last_sig.is_empty() && sig != last_sig {
+                    ctx_ext.reload_dict();
+                    append_log(
+                        &ctx_ext.root_dir,
+                        "外部 TSV 辞書の更新を検知し再読込しました",
+                    );
+                }
+                last_sig = sig;
+            }
+        });
+    }
+
     // グローバルホットキー＋録音・認識・貼り付けループ
     let _hotkey_guard = start_hotkey_loop(ctx.clone(), Arc::clone(&overlay), Arc::clone(&tray));
 
@@ -373,6 +414,8 @@ struct ActiveSession {
     _mute_guard: Option<AudioMuteGuard>,
     target: isize,
     target_app: Option<String>,
+    left_context: Option<String>,
+    private_session: bool,
     use_ai: bool,
     handsfree: bool,
     silence_triggered: Arc<AtomicBool>,
@@ -572,6 +615,22 @@ fn start_hotkey_loop(
                         None
                     };
                     let target_app = target_process_name(target);
+                    let target_ctx = capture_target_context(target, cfg.use_left_context);
+                    let private_session = cfg.privacy_guard && target_ctx.is_private;
+                    let left_context = if !private_session
+                        && cfg.use_left_context
+                        && !target_ctx.left_context.is_empty()
+                    {
+                        Some(target_ctx.left_context)
+                    } else {
+                        None
+                    };
+                    if private_session {
+                        append_log(
+                            &ctx.root_dir,
+                            "プライバシー保護発動（パスワード欄またはシークレット画面のため履歴・学習を停止）",
+                        );
+                    }
                     let adaptive_seg = if live.is_some() {
                         Some(AdaptiveSegmenter::new(16_000, 9.0))
                     } else {
@@ -582,6 +641,8 @@ fn start_hotkey_loop(
                         _mute_guard: mute_guard,
                         target,
                         target_app,
+                        left_context,
+                        private_session,
                         use_ai,
                         handsfree,
                         silence_triggered,
@@ -653,6 +714,8 @@ fn start_hotkey_loop(
             let ov_gen_job = Arc::clone(&overlay_gen);
             let target = sess.target;
             let target_app = sess.target_app.take();
+            let left_context = sess.left_context.take();
+            let private_session = sess.private_session;
             let use_ai = sess.use_ai;
             let live_opt = sess.live.take();
             let mut adaptive_seg = sess.adaptive_seg.take();
@@ -664,7 +727,8 @@ fn start_hotkey_loop(
                 let dict = ctx_job.dict.lock().unwrap().clone();
                 let hotwords = dict.active_hotwords();
                 let readings = dict.readings();
-                let retain_history = !cfg.retention_policy.eq_ignore_ascii_case("never");
+                let retain_history =
+                    !private_session && !cfg.retention_policy.eq_ignore_ascii_case("never");
 
                 let rec_res: Result<(String, String, f64), String> = match live_opt {
                     Some(live) if live.segment_count() > 0 => {
@@ -718,20 +782,65 @@ fn start_hotkey_loop(
                 match rec_res {
                     Ok((raw_text, backend, elapsed_ms)) => {
                         if cfg.undo_voice_command && is_undo_command(&raw_text) {
+                            watcher_job.cancel();
+                            if let Ok(mut lp) = ctx_job.last_paste.lock() {
+                                if let Some(ref mut rec) = *lp {
+                                    if !rec.learned_pairs.is_empty() {
+                                        if let Ok(mut cands) = ctx_job.candidates.lock() {
+                                            cands.rollback_edit(&rec.learned_pairs);
+                                        }
+                                        rec.learned_pairs.clear();
+                                    }
+                                }
+                            }
                             let ok = send_undo_shortcut(target);
                             play_beep(cfg.beep_enabled, if ok { 520 } else { 300 }, 65);
                             append_log(
                                 &ctx_job.root_dir,
                                 &format!("音声コマンド: 取り消し (Ctrl+Z ok={ok})"),
                             );
+                        } else if is_revert_ai_command(&raw_text) {
+                            watcher_job.cancel();
+                            match revert_last_ai_paste(&ctx_job) {
+                                Ok(_) => {
+                                    play_beep(cfg.beep_enabled, 740, 55);
+                                    append_log(
+                                        &ctx_job.root_dir,
+                                        "音声コマンド: 直前の AI 整形を原文へ差し戻しました",
+                                    );
+                                    if show_ov {
+                                        ov_job.set_state(OverlayState::Done {
+                                            text: "AI整形前に戻しました".into(),
+                                        });
+                                        showed_done = true;
+                                        let my_gen = ov_gen_job.load(Ordering::SeqCst);
+                                        let ov_hide = Arc::clone(&ov_job);
+                                        let gen_check = Arc::clone(&ov_gen_job);
+                                        thread::spawn(move || {
+                                            thread::sleep(Duration::from_millis(2000));
+                                            if gen_check.load(Ordering::SeqCst) == my_gen {
+                                                ov_hide.set_state(OverlayState::Hidden);
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    play_beep(cfg.beep_enabled, 300, 100);
+                                    append_log(
+                                        &ctx_job.root_dir,
+                                        &format!("AI 差し戻しスキップ: {e}"),
+                                    );
+                                }
+                            }
                         } else {
-                            let formatted = format_utterance_full(
+                            let formatted = format_utterance_with_context(
                                 &raw_text,
                                 &cfg,
                                 &dict,
                                 use_ai,
                                 Some(&ctx_job.root_dir),
                                 target_app.as_deref(),
+                                left_context.as_deref(),
                             );
                             if !formatted.text.is_empty() {
                                 let pr = paste_text(
@@ -744,12 +853,25 @@ fn start_hotkey_loop(
                                 append_log(
                                     &ctx_job.root_dir,
                                     &format!(
-                                        "認識完了 [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) paste={} clip_restored={} chars={}",
+                                        "認識完了 [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) paste={} clip_restored={} chars={} ai={} private={private_session}",
                                         pr.reason,
                                         !pr.clipboard_kept,
-                                        formatted.text.chars().count()
+                                        formatted.text.chars().count(),
+                                        formatted.used_llm
                                     ),
                                 );
+                                if !private_session {
+                                    if let Ok(mut lp) = ctx_job.last_paste.lock() {
+                                        *lp = Some(LastPasteRecord {
+                                            pre_llm_text: formatted.pre_llm_text.clone(),
+                                            final_text: formatted.text.clone(),
+                                            used_llm: formatted.used_llm,
+                                            target_hwnd: target,
+                                            pasted_at: Instant::now(),
+                                            learned_pairs: Vec::new(),
+                                        });
+                                    }
+                                }
                                 if retain_history {
                                     if let Ok(mut h) = ctx_job.history.lock() {
                                         h.record_transcription(
@@ -771,22 +893,31 @@ fn start_hotkey_loop(
                                         }
                                     }
                                 }
-                                // UIA 手直し自動学習監視
-                                if cfg.learn_from_edits {
+                                // UIA 手直し自動学習監視（プライバシー保護中・パスワード欄は絶対に監視しない）
+                                if !private_session && cfg.learn_from_edits {
                                     let ctx_learn = Arc::clone(&ctx_job);
                                     let auto_cnt = cfg.auto_learn_after_count;
+                                    let pasted_key = formatted.text.clone();
                                     watcher_job.watch_after_paste(
                                         formatted.text.clone(),
                                         target,
                                         move |before, after| {
-                                            let added = if let Ok(mut cands) =
+                                            let pairs = if let Ok(mut cands) =
                                                 ctx_learn.candidates.lock()
                                             {
-                                                cands.record_edit(&before, &after)
+                                                cands.record_edit_with_pairs(&before, &after)
                                             } else {
-                                                0
+                                                Vec::new()
                                             };
+                                            let added = pairs.len();
                                             if added > 0 {
+                                                if let Ok(mut lp) = ctx_learn.last_paste.lock() {
+                                                    if let Some(ref mut rec) = *lp {
+                                                        if rec.final_text == pasted_key {
+                                                            rec.learned_pairs.extend(pairs);
+                                                        }
+                                                    }
+                                                }
                                                 append_log(
                                                     &ctx_learn.root_dir,
                                                     &format!(
@@ -803,6 +934,9 @@ fn start_hotkey_loop(
                                                                     .iter()
                                                                     .filter(|it| {
                                                                         it.count >= auto_cnt
+                                                                            && can_auto_promote(
+                                                                                &it.src,
+                                                                            )
                                                                     })
                                                                     .map(|it| {
                                                                         (

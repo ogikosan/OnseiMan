@@ -532,6 +532,13 @@
       }
       renderHeader(state);
       renderStats(state.stats || {});
+      const revBtn = $("#btn-revert-ai");
+      if (revBtn) {
+        revBtn.hidden = !state.can_revert_ai;
+        if (state.last_ai_preview) {
+          revBtn.title = `直前の AI 整形を原文「${state.last_ai_preview}」に戻します（音声で「そのままに戻して」でも可）`;
+        }
+      }
       const sig = JSON.stringify([state.history, state.candidates, state.dismissed]);
       if (force || sig !== lastListSig) {
         lastListSig = sig;
@@ -707,6 +714,13 @@
 
   $("#hist-search").addEventListener("input", renderHistory);
   $("#btn-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
+  $("#btn-revert-ai").addEventListener("click", async () => {
+    try {
+      await api("/api/revert_last_ai", {});
+      toast("直前の AI 整形を原文に差し戻しました");
+      loadState();
+    } catch (e) { toast(e.message, "err"); }
+  });
   $("#btn-cand-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
 
   // ---- AI 語彙提案（履歴分析） ----
@@ -1250,6 +1264,15 @@
     const alphaStr = alphaVal <= 0 ? "0" : String(alphaVal);
     alphaSel.value = [...alphaSel.options].some((o) => o.value === alphaStr) ? alphaStr : "0";
     $("#set-retention").value = s.retention_policy || "forever";
+    $("#set-privacy-guard").checked = s.privacy_guard !== false;
+    $("#set-ext-dicts").value = (s.external_dict_paths || []).join("\n");
+    const extSt = $("#ext-dict-status");
+    if (extSt) {
+      const list = s.external_dict_statuses || [];
+      extSt.textContent = list.length
+        ? list.map((x) => (x.ok ? `✓ ${x.path}（${x.entries}件）` : `✕ ${x.path}（読込失敗）`)).join(" / ")
+        : "";
+    }
     $("#set-startup").checked = !!s.startup_enabled;
     $("#set-strip-period").checked = !!s.strip_trailing_period;
     $("#set-fillers").checked = !!s.remove_fillers;
@@ -1291,6 +1314,8 @@
       : (s.llm_provider || "");
     $("#set-llm-model").value = s.llm_model || "";
     $("#set-llm-auto").checked = !!s.llm_auto_refine;
+    $("#set-llm-protect").checked = s.llm_protect_terms !== false;
+    $("#set-left-context").checked = s.use_left_context !== false;
     $$('input[name="llm_refine_mode"]').forEach((r) => {
       r.checked = r.value === (s.llm_refine_mode || "restructure");
     });
@@ -1612,6 +1637,8 @@
         mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
         keywords_alpha: parseFloat($("#set-keywords-alpha").value || "0"),
         retention_policy: $("#set-retention").value || "forever",
+        privacy_guard: $("#set-privacy-guard").checked,
+        external_dict_paths: $("#set-ext-dicts").value,
         auto_stop_on_silence: $("#set-auto-stop").checked,
         silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
         cancel_key: $("#set-cancel-key").value.trim(),
@@ -1645,6 +1672,8 @@
         dict_share_name: $("#set-dict-name").value.trim() || "shared",
         llm_provider: $("#set-llm-provider").value,
         llm_auto_refine: $("#set-llm-auto").checked,
+        llm_protect_terms: $("#set-llm-protect").checked,
+        use_left_context: $("#set-left-context").checked,
         llm_refine_mode: ($('input[name="llm_refine_mode"]:checked') || {}).value || "restructure",
         llm_model: $("#set-llm-model").value.trim(),
         llm_api_key: $("#set-llm-key").value.trim(),

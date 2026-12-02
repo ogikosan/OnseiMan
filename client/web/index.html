@@ -88,6 +88,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input id="hist-search" type="search" placeholder="認識履歴を検索…">
           </label>
+          <button type="button" class="btn sm" id="btn-revert-ai" hidden title="直前に AI 整形して貼り付けた文章を、AI 整形前の原文へ差し戻します（音声で「そのままに戻して」でも同じ操作ができます）">直前の AI を原文に戻す</button>
           <button type="button" class="btn sm" id="btn-refresh">更新</button>
         </div>
         <div class="scroll" id="hist-list"></div>
@@ -425,6 +426,14 @@
               <button type="button" class="btn" id="btn-dict-sync">今すぐ合わせる</button>
               <span class="muted" id="dict-sync-status"></span>
             </div>
+            <details class="adv" style="margin-top:8px">
+              <summary>外部 TSV 辞書を自動で読み込む（上級者向け）</summary>
+              <div class="sub-fields">
+                <label class="field-label" for="set-ext-dicts">UTF-8 の TSV ファイル（<code>読み[Tab]表記</code>）のパスを 1 行に 1 つ記入。更新すると約 3 秒で自動反映されます（元ファイルは書き換えません）</label>
+                <textarea id="set-ext-dicts" class="inp" rows="3" placeholder="C:\Users\you\docs\terms.tsv"></textarea>
+                <div id="ext-dict-status" class="muted" style="font-size:12px"></div>
+              </div>
+            </details>
           </div>
 
           <div class="setting-card" data-sec="update" id="ver-card">
@@ -497,9 +506,10 @@
               <div class="form-row">
                 <label class="lbl">自動で登録</label>
                 <input type="number" min="0" max="20" id="set-auto-learn" class="inp" style="width:80px">
-                <span class="muted" style="font-size:12px">回同じ直しをしたら（0＝毎回聞く）</span>
+                <span class="muted" style="font-size:12px">回同じ直しをしたら（0＝毎回聞く・3 文字以下の短語は誤爆防止のため候補止まり）</span>
               </div>
               <label class="switch"><input type="checkbox" id="set-restore-cb"><span class="track"></span><span>入力のあと、コピーしていた内容を元に戻す</span></label>
+              <label class="switch"><input type="checkbox" id="set-privacy-guard"><span class="track"></span><span>パスワード欄やシークレット画面では履歴・録音保存と自動学習を自動で止める</span></label>
               <div class="form-row">
                 <label class="lbl" for="set-retention">履歴と録音の保存</label>
                 <select id="set-retention" class="inp" style="width:210px">
@@ -568,6 +578,8 @@
                     <label><input type="radio" name="llm_refine_mode" value="correct"> 誤変換だけ部分修正（語順や口調を保つ）</label>
                   </div>
                 </div>
+                <label class="switch"><input type="checkbox" id="set-llm-protect"><span class="track"></span><span>辞書語・英数字・絵文字・途中欠落を保護する（壊れたら原文へ戻す）</span></label>
+                <label class="switch"><input type="checkbox" id="set-left-context"><span class="track"></span><span>カーソル直前の文章（左文脈）を AI 整形に活かす（パスワード欄・シークレット画面は自動除外）</span></label>
                 <label class="switch"><input type="checkbox" id="set-llm-auto"><span class="track"></span><span>話し終えたら、いつも AI で整える</span></label>
                 <p class="muted field-note">オンにすると、ふだんの録音キーで話し終えるたびに自動で句読点や誤変換を整えます。</p>
                 <div id="llm-manual-key-wrap" class="sub-fields">

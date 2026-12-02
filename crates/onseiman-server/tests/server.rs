@@ -583,13 +583,14 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
     );
     assert_eq!(s.raw(bad_host_req.as_bytes()), 403);
 
-    // mode="correct" のときは部分修正用プロンプトが使われる
+    // mode="correct" + left_context のときは部分修正用プロンプトと左文脈ヒントが使われる
     let (status, body) = TestServer::finish(
         ureq::post(&s.url("/refine"))
             .set("Content-Type", "application/json")
             .send_json(json!({
                 "text": "あさってさんじからでおねがいします",
-                "mode": "correct"
+                "mode": "correct",
+                "left_context": "明日の予定についてですが、"
             })),
     );
     assert_eq!(status, 200, "{body}");
@@ -599,7 +600,24 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
             .as_str()
             .unwrap();
         assert!(last_sys.contains("部分校正専用エンジン"), "{last_sys}");
+        assert!(
+            last_sys.contains("明日の予定についてですが、"),
+            "{last_sys}"
+        );
     }
+
+    // 保護語が AI 出力で消滅した場合は原文へ安全フォールバックする
+    let (status, body) = TestServer::finish(
+        ureq::post(&s.url("/refine"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "text": "OnseiManのテスト",
+                "protected_terms": ["OnseiMan"],
+                "protect_terms": true
+            })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], json!("OnseiManのテスト"));
 
     // /suggest-vocabulary はサーバー固定の語彙分析プロンプトで動く
     let (status, body) = TestServer::finish(

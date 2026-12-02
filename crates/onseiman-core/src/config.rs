@@ -234,6 +234,14 @@ pub struct ClientConfig {
     pub llm_refine_mode: String,
     #[serde(default = "d_retention_policy")]
     pub retention_policy: String,
+    #[serde(default = "d_true")]
+    pub llm_protect_terms: bool,
+    #[serde(default = "d_true")]
+    pub use_left_context: bool,
+    #[serde(default = "d_true")]
+    pub privacy_guard: bool,
+    #[serde(default)]
+    pub external_dict_paths: Vec<String>,
 }
 
 impl Default for ClientConfig {

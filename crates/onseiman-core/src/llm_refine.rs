@@ -232,6 +232,155 @@ pub fn sanitize_llm_output(reply: &str, original: &str) -> Option<String> {
     Some(cleaned)
 }
 
+/// Mozkey 式「非破壊ガード」のオプション。
+#[derive(Debug, Clone, Default)]
+pub struct LlmGuardOptions<'a> {
+    pub mode: &'a str,
+    pub left_context: Option<&'a str>,
+    pub protected_terms: &'a [String],
+    pub protect_terms: bool,
+}
+
+fn is_emoji_char(c: char) -> bool {
+    let code = c as u32;
+    matches!(
+        code,
+        0x1F000..=0x1F02F
+            | 0x1F0A0..=0x1F0FF
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F300..=0x1FAFF
+            | 0x2600..=0x27BF
+            | 0xFE0F
+    )
+}
+
+fn strip_context_echo(cleaned: &str, original: &str, left_context: &str) -> String {
+    let ctx = left_context.trim();
+    if ctx.chars().count() < 6 {
+        return cleaned.to_string();
+    }
+    let ctx_chars: Vec<char> = ctx.chars().collect();
+    let max_probe = ctx_chars.len().min(60);
+    for len in (6..=max_probe).rev() {
+        let suffix: String = ctx_chars[ctx_chars.len() - len..].iter().collect();
+        let suffix_trimmed = suffix.trim_start();
+        if suffix_trimmed.chars().count() < 6 {
+            continue;
+        }
+        if cleaned.starts_with(suffix_trimmed) && !original.trim_start().starts_with(suffix_trimmed)
+        {
+            let rest = cleaned[suffix_trimmed.len()..].trim_start();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    cleaned.to_string()
+}
+
+fn trim_hallucinated_trailing_symbols(
+    cleaned: &str,
+    original: &str,
+    is_correct_mode: bool,
+) -> String {
+    let orig_trimmed = original.trim_end();
+    let mut out = cleaned.trim_end().to_string();
+    const EXPR_SYMS: &[char] = &['！', '!', '？', '?', '…', '〜', '~'];
+    let orig_has_expr = orig_trimmed
+        .chars()
+        .rev()
+        .take(3)
+        .any(|c| EXPR_SYMS.contains(&c));
+    if !orig_has_expr {
+        while out.chars().last().is_some_and(|c| EXPR_SYMS.contains(&c)) {
+            out.pop();
+        }
+    }
+    if is_correct_mode && !orig_trimmed.ends_with('。') && out.ends_with('。') {
+        out.pop();
+    }
+    out.trim_end().to_string()
+}
+
+fn contains_protected_term(haystack: &str, term: &str) -> bool {
+    if term.is_ascii() {
+        haystack
+            .to_ascii_lowercase()
+            .contains(&term.to_ascii_lowercase())
+    } else {
+        haystack.contains(term)
+    }
+}
+
+/// LLM の返答に対し、サニタイズ＋Mozkey 式の非破壊ガードを適用する。
+///
+/// 1. `<think>` / `<transcript>` / ANSI / 不可視文字 / 暴走長文を除去・棄却
+/// 2. 左文脈のオウム返し（context echo）を先頭から除去
+/// 3. 原文にない絵文字の勝手な混入を除去
+/// 4. 原文にない余剰な文末表現記号（`！`/`？`/`…` 等）を除去
+/// 5. 原文の 35% 未満への明らかな途中欠落を棄却（`None`）
+/// 6. 原文に既に含まれていた辞書保護語が破壊・消滅していたら棄却（`None`）
+pub fn guard_llm_output(reply: &str, original: &str, opts: &LlmGuardOptions<'_>) -> Option<String> {
+    let mut cleaned = sanitize_llm_output(reply, original)?;
+    if let Some(ctx) = opts.left_context.filter(|s| !s.trim().is_empty()) {
+        cleaned = strip_context_echo(&cleaned, original, ctx);
+    }
+    if opts.protect_terms {
+        let orig_has_emoji = original.chars().any(is_emoji_char);
+        if !orig_has_emoji && cleaned.chars().any(is_emoji_char) {
+            cleaned = cleaned.chars().filter(|c| !is_emoji_char(*c)).collect();
+            cleaned = cleaned.trim().to_string();
+        }
+        cleaned = trim_hallucinated_trailing_symbols(&cleaned, original, opts.mode == "correct");
+        if cleaned.is_empty() {
+            return None;
+        }
+        let orig_non_ws = original.chars().filter(|c| !c.is_whitespace()).count();
+        let clean_non_ws = cleaned.chars().filter(|c| !c.is_whitespace()).count();
+        if orig_non_ws >= 12 && clean_non_ws * 100 < orig_non_ws * 35 {
+            return None;
+        }
+        for term in opts.protected_terms {
+            let t = term.trim();
+            if t.chars().count() < 2 {
+                continue;
+            }
+            if contains_protected_term(original, t) && !contains_protected_term(&cleaned, t) {
+                return None;
+            }
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// カーソル直前のテキスト（左文脈）を安全に整形し、プロンプト補助指示として返す。
+/// 制御文字や `<transcript>` タグを除去し、最大 120 文字に収める。
+pub fn build_left_context_instruction(left_context: &str) -> Option<String> {
+    let cleaned: String = left_context
+        .replace("<transcript>", "")
+        .replace("</transcript>", "")
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let tail: String = if chars.len() > 120 {
+        chars[chars.len() - 120..].iter().collect()
+    } else {
+        trimmed.to_string()
+    };
+    Some(format!(
+        "直前まで入力されていた文章（参考文脈・この内容自体は絶対に出力へ繰り返さないこと）: 「{tail}」"
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmResult {
     pub text: String,
@@ -802,6 +951,48 @@ mod tests {
         assert_eq!(
             sanitize_llm_output(&"あ".repeat(203), "あ").map(|s| s.chars().count()),
             Some(203)
+        );
+    }
+
+    #[test]
+    fn guard_llm_output_protects_terms_strips_echo_emoji_and_rejects_truncation() {
+        let protected = vec!["OnseiMan".to_string(), "ComfyUI".to_string()];
+        let opts = LlmGuardOptions {
+            mode: "restructure",
+            left_context: Some("昨日から作業しているプロジェクトの"),
+            protected_terms: &protected,
+            protect_terms: true,
+        };
+        assert_eq!(
+            guard_llm_output(
+                "作業しているプロジェクトのOnseiManを起動します✨！",
+                "OnseiManを起動します",
+                &opts
+            )
+            .as_deref(),
+            Some("OnseiManを起動します")
+        );
+        assert_eq!(
+            guard_llm_output("音声マンを起動します。", "OnseiManを起動します", &opts),
+            None
+        );
+        assert_eq!(
+            guard_llm_output(
+                "明日の会議",
+                "明日の会議は午後三時から開発メンバー全員で実施する予定です",
+                &opts
+            ),
+            None
+        );
+        let opts_correct = LlmGuardOptions {
+            mode: "correct",
+            left_context: None,
+            protected_terms: &protected,
+            protect_terms: true,
+        };
+        assert_eq!(
+            guard_llm_output("OnseiManを使う。", "OnseiManを使う", &opts_correct).as_deref(),
+            Some("OnseiManを使う")
         );
     }
 }

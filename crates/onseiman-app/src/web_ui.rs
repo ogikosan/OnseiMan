@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use onseiman_core::config::ClientConfig;
 use onseiman_core::dict_format::valid_name;
-use onseiman_core::dictionary::CustomDictionary;
+use onseiman_core::dictionary::{CustomDictionary, ExternalDictStatus};
 use onseiman_core::fillers::DEFAULT_FILLERS;
 use onseiman_core::history::HistoryStore;
 use onseiman_core::learner::{CandidateStore, LearningCandidate};
@@ -30,6 +30,7 @@ use onseiman_core::vocab_suggest::{
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
+use onseiman_platform::paste::{paste_text, send_undo_shortcut};
 use onseiman_platform::recorder::{
     close_warm_mic, list_input_devices, set_mic_gain_db, warm_mic_with_preroll,
 };
@@ -122,6 +123,26 @@ pub fn mic_verdict(peak: f32) -> (&'static str, &'static str) {
     }
 }
 
+/// 直前の貼り付け記録（AI 整形のワンアクション原文差し戻し＆直後 Undo 学習ロールバック用）。
+#[derive(Debug, Clone)]
+pub struct LastPasteRecord {
+    pub pre_llm_text: String,
+    pub final_text: String,
+    pub used_llm: bool,
+    pub target_hwnd: isize,
+    pub pasted_at: std::time::Instant,
+    pub learned_pairs: Vec<(String, String)>,
+}
+
+impl LastPasteRecord {
+    pub fn can_revert_ai(&self) -> bool {
+        self.used_llm
+            && !self.pre_llm_text.is_empty()
+            && self.pre_llm_text != self.final_text
+            && self.pasted_at.elapsed() <= std::time::Duration::from_secs(120)
+    }
+}
+
 pub struct AppContext {
     pub root_dir: PathBuf,
     pub web_dir: PathBuf,
@@ -131,6 +152,7 @@ pub struct AppContext {
     pub port: Mutex<u16>,
     pub config: Mutex<ClientConfig>,
     pub dict: Mutex<CustomDictionary>,
+    pub external_dict_statuses: Mutex<Vec<ExternalDictStatus>>,
     pub history: Mutex<HistoryStore>,
     pub candidates: Mutex<CandidateStore>,
     pub transcriber: Arc<HybridTranscriber>,
@@ -140,6 +162,7 @@ pub struct AppContext {
     pub chatgpt_signing_in: Mutex<bool>,
     pub chatgpt_error: Mutex<String>,
     pub dict_sync_status: Mutex<Value>,
+    pub last_paste: Mutex<Option<LastPasteRecord>>,
 }
 
 impl AppContext {
@@ -150,7 +173,8 @@ impl AppContext {
         let audio_dir = logs_dir.join("audio");
         let web_dir = root_dir.join("client").join("web");
         let cfg = ClientConfig::load(&config_path);
-        let dict = CustomDictionary::load(&dict_path);
+        let (dict, ext_statuses) =
+            CustomDictionary::load_with_external_tsvs(&dict_path, &cfg.external_dict_paths);
         let history = HistoryStore::open(&logs_dir, 200);
         let candidates = CandidateStore::open(&logs_dir);
         let transcriber = Arc::new(HybridTranscriber::new(root_dir.clone()));
@@ -163,6 +187,7 @@ impl AppContext {
             port: Mutex::new(18765),
             config: Mutex::new(cfg),
             dict: Mutex::new(dict),
+            external_dict_statuses: Mutex::new(ext_statuses),
             history: Mutex::new(history),
             candidates: Mutex::new(candidates),
             transcriber,
@@ -172,6 +197,7 @@ impl AppContext {
             chatgpt_signing_in: Mutex::new(false),
             chatgpt_error: Mutex::new(String::new()),
             dict_sync_status: Mutex::new(json!({})),
+            last_paste: Mutex::new(None),
         }
     }
 
@@ -186,11 +212,65 @@ impl AppContext {
     }
 
     pub fn reload_dict(&self) {
-        let fresh = CustomDictionary::load(&self.dict_path);
+        let ext_paths = self
+            .config
+            .lock()
+            .map(|c| c.external_dict_paths.clone())
+            .unwrap_or_default();
+        let (fresh, statuses) =
+            CustomDictionary::load_with_external_tsvs(&self.dict_path, &ext_paths);
         if let Ok(mut d) = self.dict.lock() {
             *d = fresh;
         }
+        if let Ok(mut st) = self.external_dict_statuses.lock() {
+            *st = statuses;
+        }
     }
+}
+
+/// 直前の AI 整形結果を 1 アクションで「AI 整形前の文」に差し戻す（Ctrl+Z → 原文再貼り付け＋学習ロールバック）。
+pub fn revert_last_ai_paste(ctx: &AppContext) -> Result<String, String> {
+    let rec = {
+        let mut guard = ctx
+            .last_paste
+            .lock()
+            .map_err(|_| "状態ロックに失敗しました".to_string())?;
+        let Some(r) = guard.as_mut() else {
+            return Err("差し戻せる直前の AI 整形結果がありません".into());
+        };
+        if !r.can_revert_ai() {
+            return Err(
+                "差し戻せる直前の AI 整形結果がありません（2 分以内かつ AI 整形時のみ有効）".into(),
+            );
+        }
+        r.used_llm = false;
+        r.clone()
+    };
+
+    if !rec.learned_pairs.is_empty() {
+        if let Ok(mut cands) = ctx.candidates.lock() {
+            cands.rollback_edit(&rec.learned_pairs);
+        }
+    }
+
+    let cfg = ctx.config.lock().unwrap().clone();
+    let _ = send_undo_shortcut(rec.target_hwnd);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let pr = paste_text(
+        &rec.pre_llm_text,
+        cfg.restore_clipboard,
+        cfg.paste_delay_ms,
+        cfg.clipboard_restore_delay_ms,
+        rec.target_hwnd,
+    );
+    if !pr.ok {
+        let _ = clipboard::set_text(&rec.pre_llm_text);
+        return Err(
+            "貼り付け先に差し戻せなかったため、AI 整形前の文をクリップボードにコピーしました"
+                .into(),
+        );
+    }
+    Ok(rec.pre_llm_text)
 }
 
 pub fn router(ctx: Arc<AppContext>) -> Router {
@@ -218,6 +298,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
             "/api/suggest_vocabulary/apply",
             post(post_suggest_vocabulary_apply),
         )
+        .route("/api/revert_last_ai", post(post_revert_last_ai))
         .route("/api/capture_hotkey", post(post_capture_hotkey))
         .route("/api/capture_extra_hotkey", post(post_capture_extra_hotkey))
         .route("/api/clear_extra_hotkey", post(post_clear_extra_hotkey))
@@ -393,6 +474,17 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
         let cs = ctx.candidates.lock().unwrap();
         (cs.candidates().to_vec(), cs.dismissed().to_vec())
     };
+    let (can_revert_ai, last_ai_preview) = ctx
+        .last_paste
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().filter(|r| r.can_revert_ai()).map(|r| {
+                let preview: String = r.pre_llm_text.chars().take(40).collect();
+                (true, preview)
+            })
+        })
+        .unwrap_or((false, String::new()));
     json_no_store(
         StatusCode::OK,
         json!({
@@ -406,6 +498,8 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
             "stats": stats,
             "candidates": cands,
             "dismissed": dism,
+            "can_revert_ai": can_revert_ai,
+            "last_ai_preview": last_ai_preview,
             "update": ctx.latest_update.lock().ok().and_then(|g| g.clone()).unwrap_or(Value::Null),
             "version": env!("CARGO_PKG_VERSION"),
             "ui_theme": cfg.ui_theme,
@@ -536,6 +630,11 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "llm_provider": llm_provider,
             "llm_auto_refine": cfg.llm_auto_refine,
             "llm_refine_mode": if cfg.llm_refine_mode == "correct" { "correct" } else { "restructure" },
+            "llm_protect_terms": cfg.llm_protect_terms,
+            "use_left_context": cfg.use_left_context,
+            "privacy_guard": cfg.privacy_guard,
+            "external_dict_paths": cfg.external_dict_paths,
+            "external_dict_statuses": ctx.external_dict_statuses.lock().map(|g| g.clone()).unwrap_or_default(),
             "llm_model": cfg.llm_model,
             "llm_key_set": llm_key_set,
             "llm_providers": providers_json(),
@@ -1312,6 +1411,33 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             "restructure".into()
         };
     }
+    if let Some(v) = body.get("llm_protect_terms").and_then(|v| v.as_bool()) {
+        cfg.llm_protect_terms = v;
+    }
+    if let Some(v) = body.get("use_left_context").and_then(|v| v.as_bool()) {
+        cfg.use_left_context = v;
+    }
+    if let Some(v) = body.get("privacy_guard").and_then(|v| v.as_bool()) {
+        cfg.privacy_guard = v;
+    }
+    if let Some(ext_val) = body.get("external_dict_paths") {
+        let paths: Vec<String> = match ext_val {
+            Value::String(s) => s
+                .lines()
+                .map(|l| l.trim().trim_matches('"').to_string())
+                .filter(|l| !l.is_empty())
+                .take(32)
+                .collect(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().trim_matches('"').to_string()))
+                .filter(|s| !s.is_empty())
+                .take(32)
+                .collect(),
+            _ => Vec::new(),
+        };
+        cfg.external_dict_paths = paths;
+    }
     cfg.llm_model = body
         .get("llm_model")
         .and_then(|v| v.as_str())
@@ -1387,10 +1513,14 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     let new_mic_gain_db = cfg.mic_gain_db;
     let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
     let retention_policy = cfg.retention_policy.clone();
+    let ext_dict_changed = cfg.external_dict_paths != prev_cfg.external_dict_paths;
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
     }
     set_mic_gain_db(new_mic_gain_db);
+    if ext_dict_changed {
+        ctx.reload_dict();
+    }
     if retention_changed {
         if let Some(days) = HistoryStore::retention_days(&retention_policy) {
             if let Ok(mut h) = ctx.history.lock() {
@@ -1529,7 +1659,13 @@ async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             "restructure"
         };
         return match tokio::task::spawn_blocking(move || {
-            crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &[], false, mode, timeout)
+            let opts = crate::pipeline::ServerRefineOptions {
+                mode,
+                timeout_sec: timeout,
+                protect_terms: true,
+                ..Default::default()
+            };
+            crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &opts)
         })
         .await
         {
@@ -1992,6 +2128,18 @@ async fn post_suggest_vocabulary_apply(
         ctx.reload_dict();
     }
     json_no_store(StatusCode::OK, json!({ "ok": true, "applied": applied }))
+}
+
+async fn post_revert_last_ai(State(ctx): State<Arc<AppContext>>) -> Response {
+    let c = Arc::clone(&ctx);
+    match tokio::task::spawn_blocking(move || revert_last_ai_paste(&c)).await {
+        Ok(Ok(text)) => json_no_store(StatusCode::OK, json!({ "ok": true, "text": text })),
+        Ok(Err(e)) => json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+        Err(e) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
 }
 
 async fn post_candidates_approve(

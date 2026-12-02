@@ -2,13 +2,16 @@
 
 use onseiman_core::config::ClientConfig;
 use onseiman_core::dictionary::{strip_trailing_period, CustomDictionary};
-use onseiman_core::llm_refine::{sanitize_llm_output, LlmRefiner};
+use onseiman_core::llm_refine::{
+    build_left_context_instruction, guard_llm_output, LlmGuardOptions, LlmRefiner,
+};
 use onseiman_core::voice_commands::apply_voice_commands;
 use onseiman_platform::secret_store;
 
 #[derive(Debug, Clone)]
 pub struct FormatOutput {
     pub text: String,
+    pub pre_llm_text: String,
     pub used_llm: bool,
     pub llm_error: Option<String>,
 }
@@ -68,7 +71,33 @@ pub fn collect_llm_hint_terms(dict: &CustomDictionary) -> Vec<String> {
     terms
 }
 
-fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> String {
+fn collect_protected_terms_in_text(dict: &CustomDictionary, text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for term in collect_llm_hint_terms(dict) {
+        if term.chars().count() < 2 {
+            continue;
+        }
+        let present = if term.is_ascii() {
+            lower.contains(&term.to_ascii_lowercase())
+        } else {
+            text.contains(&term)
+        };
+        if present && !out.contains(&term) {
+            out.push(term);
+            if out.len() >= 40 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_llm_context_hint(
+    dict: &CustomDictionary,
+    target_app: Option<&str>,
+    left_context: Option<&str>,
+) -> String {
     let mut parts = Vec::new();
     let terms = collect_llm_hint_terms(dict);
     if !terms.is_empty() {
@@ -77,10 +106,24 @@ fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> 
             terms.join("、")
         ));
     }
+    if let Some(ctx_line) = left_context.and_then(build_left_context_instruction) {
+        parts.push(ctx_line);
+    }
     if is_chat_app(target_app) {
         parts.push("チャットアプリ向けの自然な短文にし、文末の「。」は省いてください。".into());
     }
     parts.join("\n")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerRefineOptions<'a> {
+    pub hints: &'a [String],
+    pub chat_mode: bool,
+    pub mode: &'a str,
+    pub left_context: Option<&'a str>,
+    pub protected_terms: &'a [String],
+    pub protect_terms: bool,
+    pub timeout_sec: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -110,10 +153,7 @@ pub fn ordered_server_urls(cfg: &ClientConfig) -> Vec<String> {
 pub fn refine_via_server(
     server_url: &str,
     text: &str,
-    hints: &[String],
-    chat_mode: bool,
-    mode: &str,
-    timeout_sec: f64,
+    opts: &ServerRefineOptions<'_>,
 ) -> Result<ServerRefineResult, String> {
     let base = server_url.trim().trim_end_matches('/');
     if !(base.starts_with("http://") || base.starts_with("https://")) {
@@ -121,17 +161,22 @@ pub fn refine_via_server(
     }
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs_f64(
-            timeout_sec.clamp(2.0, 120.0),
+            opts.timeout_sec.clamp(2.0, 120.0),
         ))
         .redirects(0)
         .build();
     let url = format!("{base}/refine");
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "text": text,
-        "hints": hints,
-        "chat_mode": chat_mode,
-        "mode": mode,
+        "hints": opts.hints,
+        "chat_mode": opts.chat_mode,
+        "mode": if opts.mode == "correct" { "correct" } else { "restructure" },
+        "protected_terms": opts.protected_terms,
+        "protect_terms": opts.protect_terms,
     });
+    if let Some(ctx) = opts.left_context.filter(|s| !s.trim().is_empty()) {
+        payload["left_context"] = serde_json::Value::String(ctx.to_string());
+    }
     match agent.post(&url).send_json(payload) {
         Ok(resp) => {
             let data: serde_json::Value = resp
@@ -178,14 +223,11 @@ pub fn refine_via_server(
 pub fn refine_via_server_list(
     urls: &[String],
     text: &str,
-    hints: &[String],
-    chat_mode: bool,
-    mode: &str,
-    timeout_sec: f64,
+    opts: &ServerRefineOptions<'_>,
 ) -> Result<ServerRefineResult, String> {
     let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
     for url in urls {
-        match refine_via_server(url, text, hints, chat_mode, mode, timeout_sec) {
+        match refine_via_server(url, text, opts) {
             Ok(res) if !res.text.trim().is_empty() => return Ok(res),
             Ok(_) => {
                 last_err = "認識サーバーの AI から返事がありませんでした".into();
@@ -273,10 +315,24 @@ pub fn format_utterance_full(
     root_dir: Option<&std::path::Path>,
     target_app: Option<&str>,
 ) -> FormatOutput {
+    format_utterance_with_context(raw, cfg, dict, force_llm, root_dir, target_app, None)
+}
+
+/// 1 発話のテキストを設定・辞書・貼り付け先アプリ・カーソル直前文脈（左文脈）に従って整形する。
+pub fn format_utterance_with_context(
+    raw: &str,
+    cfg: &ClientConfig,
+    dict: &CustomDictionary,
+    force_llm: bool,
+    root_dir: Option<&std::path::Path>,
+    target_app: Option<&str>,
+    left_context: Option<&str>,
+) -> FormatOutput {
     let mut text = raw.trim().to_string();
     if text.is_empty() {
         return FormatOutput {
-            text,
+            text: String::new(),
+            pre_llm_text: String::new(),
             used_llm: false,
             llm_error: None,
         };
@@ -303,6 +359,7 @@ pub fn format_utterance_full(
         text = strip_trailing_period(&text);
     }
 
+    let pre_llm_text = text.clone();
     let effective_provider = if cfg.llm_provider == "ollama" {
         if cfg.uses_servers() {
             "server"
@@ -320,6 +377,23 @@ pub fn format_utterance_full(
     } else {
         "restructure"
     };
+    let active_left_ctx = if cfg.use_left_context {
+        left_context.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let protected_terms = if cfg.llm_protect_terms {
+        collect_protected_terms_in_text(dict, &pre_llm_text)
+    } else {
+        Vec::new()
+    };
+    let guard_opts = LlmGuardOptions {
+        mode: refine_mode,
+        left_context: active_left_ctx,
+        protected_terms: &protected_terms,
+        protect_terms: cfg.llm_protect_terms,
+    };
+
     if want_llm && !text.trim().is_empty() {
         if effective_provider == "server" {
             if !cfg.uses_servers() {
@@ -330,10 +404,20 @@ pub fn format_utterance_full(
                 let hints = collect_llm_hint_terms(dict);
                 let chat_mode = is_chat_app(target_app);
                 let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
-                match refine_via_server_list(&urls, &text, &hints, chat_mode, refine_mode, timeout)
-                {
+                let srv_opts = ServerRefineOptions {
+                    hints: &hints,
+                    chat_mode,
+                    mode: refine_mode,
+                    left_context: active_left_ctx,
+                    protected_terms: &protected_terms,
+                    protect_terms: cfg.llm_protect_terms,
+                    timeout_sec: timeout,
+                };
+                match refine_via_server_list(&urls, &text, &srv_opts) {
                     Ok(res) => {
-                        if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
+                        if let Some(cleaned) =
+                            guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
+                        {
                             text = cleaned;
                             used_llm = true;
                         }
@@ -344,7 +428,7 @@ pub fn format_utterance_full(
                 }
             }
         } else if effective_provider == "chatgpt" {
-            let context_hint = build_llm_context_hint(dict, target_app);
+            let context_hint = build_llm_context_hint(dict, target_app, active_left_ctx);
             if let Some(root) = root_dir {
                 match crate::chatgpt_auth::refine_dictation_with_mode(
                     root,
@@ -354,7 +438,9 @@ pub fn format_utterance_full(
                     &context_hint,
                 ) {
                     Ok(res) if !res.text.trim().is_empty() => {
-                        if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
+                        if let Some(cleaned) =
+                            guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
+                        {
                             text = cleaned;
                             used_llm = true;
                         }
@@ -366,7 +452,7 @@ pub fn format_utterance_full(
                 }
             }
         } else {
-            let context_hint = build_llm_context_hint(dict, target_app);
+            let context_hint = build_llm_context_hint(dict, target_app, active_left_ctx);
             let stored = cfg
                 .llm_api_keys
                 .get(effective_provider)
@@ -383,7 +469,9 @@ pub fn format_utterance_full(
                 Ok(refiner) => {
                     match refiner.refine_dictation_with_mode(&text, refine_mode, &context_hint) {
                         Ok(res) if !res.text.trim().is_empty() => {
-                            if let Some(cleaned) = sanitize_llm_output(&res.text, &text) {
+                            if let Some(cleaned) =
+                                guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
+                            {
                                 text = cleaned;
                                 used_llm = true;
                             }
@@ -403,6 +491,7 @@ pub fn format_utterance_full(
 
     FormatOutput {
         text,
+        pre_llm_text,
         used_llm,
         llm_error,
     }
@@ -431,18 +520,21 @@ mod tests {
 
     #[test]
     fn sanitize_strips_transcript_tags_and_control_chars() {
+        let opts = LlmGuardOptions::default();
         assert_eq!(
-            sanitize_llm_output(
+            guard_llm_output(
                 "<transcript>\n明後日3時。\x1b[31m\n</transcript>",
-                "明後日3時"
+                "明後日3時",
+                &opts
             )
             .as_deref(),
             Some("明後日3時。")
         );
         assert_eq!(
-            sanitize_llm_output(
+            guard_llm_output(
                 "  <transcript>こんにちは\r\n世界</transcript>  ",
-                "こんにちは世界"
+                "こんにちは世界",
+                &opts
             )
             .as_deref(),
             Some("こんにちは 世界")
@@ -507,17 +599,20 @@ mod tests {
         stop1.store(true, Ordering::Relaxed);
         let _ = h1.join();
 
+        let test_opts = ServerRefineOptions {
+            mode: "restructure",
+            timeout_sec: 5.0,
+            ..Default::default()
+        };
         let (url_404, stop2, h2) = start_mock("404 Not Found", r#"{"detail":"Not Found"}"#);
-        let err_404 =
-            refine_via_server(&url_404, "テスト", &[], false, "restructure", 5.0).unwrap_err();
+        let err_404 = refine_via_server(&url_404, "テスト", &test_opts).unwrap_err();
         assert!(err_404.contains("古い版"), "{err_404}");
         stop2.store(true, Ordering::Relaxed);
         let _ = h2.join();
 
         let (url_503, stop3, h3) =
             start_mock("503 Service Unavailable", r#"{"detail":"disabled"}"#);
-        let err_503 =
-            refine_via_server(&url_503, "テスト", &[], false, "restructure", 5.0).unwrap_err();
+        let err_503 = refine_via_server(&url_503, "テスト", &test_opts).unwrap_err();
         assert!(err_503.contains("有効になっていません"), "{err_503}");
         stop3.store(true, Ordering::Relaxed);
         let _ = h3.join();

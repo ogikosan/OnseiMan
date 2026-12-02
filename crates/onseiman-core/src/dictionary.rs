@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::fillers::{FillerRemover, DEFAULT_FILLERS};
@@ -12,6 +13,50 @@ use crate::kana::{is_hiragana, is_kana_only, replace_katakana_word, to_katakana}
 use crate::normalize::TextNormalizer;
 
 pub const MAX_HOTWORDS: usize = 40;
+const MAX_EXTERNAL_TSV_ENTRIES: usize = 10_000;
+
+/// 外部 TSV 辞書ファイルの読み込み状態。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExternalDictStatus {
+    pub path: String,
+    pub ok: bool,
+    pub entries: usize,
+    pub error: String,
+}
+
+/// UTF-8 の 2 列 TSV（`読み\t表記`）を解析する。
+/// 空行・`#` コメント行・制御文字や列数不正の行は無視する。
+pub fn parse_tsv_entries(raw: &str) -> Vec<(String, String)> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let Some(c0) = cols.next() else { continue };
+        let Some(c1) = cols.next() else { continue };
+        if cols.next().is_some() {
+            continue;
+        }
+        let src = c0.trim();
+        let dst = c1.trim();
+        if src.is_empty()
+            || dst.is_empty()
+            || src == dst
+            || src.chars().any(char::is_control)
+            || dst.chars().any(char::is_control)
+        {
+            continue;
+        }
+        out.push((src.to_string(), dst.to_string()));
+        if out.len() >= MAX_EXTERNAL_TSV_ENTRIES {
+            break;
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 enum ReplaceRule {
@@ -64,6 +109,62 @@ impl CustomDictionary {
         };
         dict.path = Some(path.to_path_buf());
         dict
+    }
+
+    /// `dict.json` に加えて外部 TSV 辞書（読み取り専用・非破壊）を統合して読み込む。
+    /// ユーザー本体の `dict.json` に既に登録されている読みは外部 TSV で上書きしない。
+    pub fn load_with_external_tsvs(
+        path: &Path,
+        external_paths: &[String],
+    ) -> (Self, Vec<ExternalDictStatus>) {
+        let mut dict = Self::load(path);
+        let mut statuses = Vec::new();
+        let mut existing_keys: std::collections::HashSet<String> =
+            dict.replacements.iter().map(|(k, _)| k.clone()).collect();
+        let mut added_any = false;
+
+        for raw_p in external_paths.iter().take(32) {
+            let p_str = raw_p.trim().trim_matches('"');
+            if p_str.is_empty() {
+                continue;
+            }
+            let p = Path::new(p_str);
+            match fs::read_to_string(p) {
+                Ok(content) => {
+                    let entries = parse_tsv_entries(&content);
+                    let count = entries.len();
+                    for (src, dst) in entries {
+                        if !dict.hotwords.iter().any(|h| h == &dst) {
+                            dict.hotwords.push(dst.clone());
+                        }
+                        if existing_keys.insert(src.clone()) {
+                            dict.replacements.push((src, dst));
+                            added_any = true;
+                        }
+                    }
+                    statuses.push(ExternalDictStatus {
+                        path: p_str.to_string(),
+                        ok: true,
+                        entries: count,
+                        error: String::new(),
+                    });
+                }
+                Err(e) => {
+                    statuses.push(ExternalDictStatus {
+                        path: p_str.to_string(),
+                        ok: false,
+                        entries: 0,
+                        error: e.to_string(),
+                    });
+                }
+            }
+        }
+        if added_any {
+            dict.replacements
+                .sort_by_key(|(k, _)| std::cmp::Reverse(k.chars().count()));
+            dict.rules = compile_rules(&dict.replacements);
+        }
+        (dict, statuses)
     }
 
     pub fn from_value(data: &Value) -> Self {
@@ -314,4 +415,38 @@ pub fn strip_trailing_period(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_tsv_parses_and_respects_user_dict_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let dict_path = dir.path().join("dict.json");
+        fs::write(
+            &dict_path,
+            r#"{"replacements":{"おんせいまん":"OnseiMan-User"},"hotwords":["OnseiMan-User"]}"#,
+        )
+        .unwrap();
+        let tsv_path = dir.path().join("team.tsv");
+        fs::write(
+            &tsv_path,
+            "\u{feff}# コメント行\nおんせいまん\tOnseiMan-TSV\nもずきー\tMozkey\n不正行\na\tb\tc\n",
+        )
+        .unwrap();
+
+        let (dict, statuses) = CustomDictionary::load_with_external_tsvs(
+            &dict_path,
+            &[tsv_path.to_string_lossy().into_owned()],
+        );
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].ok);
+        assert_eq!(statuses[0].entries, 2);
+        // ユーザー本体 dict.json が優先され、外部 TSV の新規語は追加される
+        assert_eq!(dict.apply_replacements("おんせいまん"), "OnseiMan-User");
+        assert_eq!(dict.apply_replacements("モズキーを使う"), "Mozkeyを使う");
+        assert!(dict.active_hotwords().iter().any(|w| w == "Mozkey"));
+    }
 }
