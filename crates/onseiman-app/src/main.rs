@@ -78,7 +78,7 @@ use onseiman_platform::hotkey::{
 };
 use onseiman_platform::overlay::{OverlayAction, OverlayState, RecordingOverlay};
 use onseiman_platform::paste::{
-    capture_paste_target, paste_text, send_undo_shortcut, target_process_name,
+    capture_paste_target, paste_text, send_undo_shortcut, set_paste_log_hook, target_process_name,
 };
 use onseiman_platform::recorder::{
     list_input_devices, set_mic_gain_db, start_recording_with_preroll, warm_mic_with_preroll,
@@ -305,6 +305,12 @@ async fn main() {
                 }
             }
         });
+    }
+
+    // クリップボード復元の異常・タイムアウト診断をログへ残す（本文・クリップボード内容は含まない）
+    {
+        let root_paste = ctx.root_dir.clone();
+        set_paste_log_hook(move |msg| append_log(&root_paste, msg));
     }
 
     // 非アクティブ・最前面カプセルオーバーレイ

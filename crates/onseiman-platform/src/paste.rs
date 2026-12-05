@@ -14,11 +14,13 @@ pub mod tx {
     use std::time::{Duration, Instant};
 
     /// 貼り付け先が最後に読み取ってから復元するまでの静穏期間。
-    pub const QUIET_PERIOD: Duration = Duration::from_millis(200);
+    pub const QUIET_PERIOD: Duration = Duration::from_millis(150);
+    /// 送信前にクリップボード監視等へ実体化された後、貼り付け先が Ctrl+V を読み終えるまでの待機。
+    pub const DEFAULT_MATERIALIZED_GRACE: Duration = Duration::from_millis(350);
     /// 読み取り通知が来ない場合の最大待機時間。
-    pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
+    pub const RESTORE_TIMEOUT: Duration = Duration::from_millis(1500);
     /// Ctrl+V 送信自体が失敗した場合の短縮タイムアウト。
-    pub const FAILED_INJECTION_TIMEOUT: Duration = Duration::from_millis(500);
+    pub const FAILED_INJECTION_TIMEOUT: Duration = Duration::from_millis(300);
 
     #[derive(Debug, Clone)]
     pub struct TxState {
@@ -26,6 +28,8 @@ pub mod tx {
         pub injected_at: Option<Instant>,
         pub injection_failed: bool,
         pub last_read_at: Option<Instant>,
+        pub rendered_before_injection: bool,
+        pub materialized_grace: Duration,
         pub ownership_lost: bool,
     }
 
@@ -39,11 +43,17 @@ pub mod tx {
 
     impl TxState {
         pub fn new(now: Instant) -> Self {
+            Self::with_materialized_grace(now, DEFAULT_MATERIALIZED_GRACE)
+        }
+
+        pub fn with_materialized_grace(now: Instant, materialized_grace: Duration) -> Self {
             Self {
                 created_at: now,
                 injected_at: None,
                 injection_failed: false,
                 last_read_at: None,
+                rendered_before_injection: false,
+                materialized_grace,
                 ownership_lost: false,
             }
         }
@@ -64,11 +74,47 @@ pub mod tx {
                     return WaitDecision::FinishRead;
                 }
             }
+            // Ctrl+V 送信前に監視アプリ等で一度でも実体化されると Win32 は二度と WM_RENDERFORMAT を
+            // 送らないため、送信後の短い猶予後に必ず元のクリップボードへ戻す。
+            if self.rendered_before_injection {
+                if let Some(inj) = self.injected_at {
+                    if now.saturating_duration_since(inj) >= self.materialized_grace {
+                        return WaitDecision::FinishRead;
+                    }
+                }
+            }
             let base = self.injected_at.unwrap_or(self.created_at);
             if now.saturating_duration_since(base) >= RESTORE_TIMEOUT {
                 return WaitDecision::FinishTimeout;
             }
             WaitDecision::Wait
+        }
+    }
+}
+
+type PasteLogHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// クリップボード復元の異常系診断ログを受け取るフック（本文やクリップボード内容は含まない）。
+static PASTE_LOG_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<PasteLogHook>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_paste_log_hook<F>(cb: F)
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    let lock = PASTE_LOG_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(std::sync::Arc::new(cb));
+    }
+}
+
+#[cfg(windows)]
+fn emit_paste_log(msg: &str) {
+    if let Some(lock) = PASTE_LOG_HOOK.get() {
+        if let Ok(g) = lock.lock() {
+            if let Some(ref f) = *g {
+                f(msg);
+            }
         }
     }
 }
@@ -178,24 +224,47 @@ mod imp {
         finished: bool,
     }
 
-    unsafe fn finish_and_quit(hwnd: HWND, ctx: &mut WorkerCtx) {
+    unsafe fn finish_and_quit(hwnd: HWND, ctx: &mut WorkerCtx, reason: &'static str) {
         if ctx.finished {
             return;
         }
         ctx.finished = true;
         KillTimer(hwnd, TIMER_ID);
 
-        let ownership_lost = ctx.state.lock().map(|s| s.ownership_lost).unwrap_or(false);
+        let (ownership_lost, pre_rendered) = ctx
+            .state
+            .lock()
+            .map(|s| (s.ownership_lost, s.rendered_before_injection))
+            .unwrap_or((false, false));
         let still_owner = !ownership_lost && GetClipboardOwner() == hwnd;
 
         if still_owner {
             if ctx.restore_clipboard {
                 if let Some(snap) = ctx.snapshot.take() {
-                    let _ = snap.restore(None, None);
+                    let restored = snap.restore_with_hwnd(hwnd, None, None);
+                    if !restored {
+                        let cleared = clipboard::clear_with_hwnd(hwnd);
+                        emit_paste_log(&format!(
+                            "clip_restore: failed reason={reason} pre_render={pre_rendered} fallback_cleared={cleared}"
+                        ));
+                    } else if pre_rendered || reason == "timeout" {
+                        emit_paste_log(&format!(
+                            "clip_restore: ok reason={reason} pre_render={pre_rendered}"
+                        ));
+                    }
+                } else {
+                    let cleared = clipboard::clear_with_hwnd(hwnd);
+                    emit_paste_log(&format!(
+                        "clip_restore: snapshot_missing reason={reason} cleared={cleared}"
+                    ));
                 }
             } else {
                 let _ = clipboard::set_text(&ctx.text);
             }
+        } else if ctx.restore_clipboard {
+            emit_paste_log(&format!(
+                "clip_restore: skipped_owner_changed reason={reason} ownership_lost={ownership_lost}"
+            ));
         }
 
         DestroyWindow(hwnd);
@@ -218,7 +287,11 @@ mod imp {
                 if (wparam as u32) == CF_UNICODETEXT {
                     let _ = clipboard::render_unicode_in_callback(&ctx.text);
                     if let Ok(mut st) = ctx.state.lock() {
-                        st.last_read_at = Some(Instant::now());
+                        let now = Instant::now();
+                        if st.injected_at.is_none() {
+                            st.rendered_before_injection = true;
+                        }
+                        st.last_read_at = Some(now);
                     }
                 }
                 0
@@ -234,12 +307,12 @@ mod imp {
                     if let Ok(mut st) = ctx.state.lock() {
                         st.ownership_lost = true;
                     }
-                    finish_and_quit(hwnd, ctx);
+                    finish_and_quit(hwnd, ctx, "destroy_clipboard");
                 }
                 0
             }
             WM_FLUSH_TX => {
-                finish_and_quit(hwnd, ctx);
+                finish_and_quit(hwnd, ctx, "flush");
                 0
             }
             WM_TIMER => {
@@ -248,8 +321,13 @@ mod imp {
                     .lock()
                     .map(|st| st.evaluate(Instant::now()))
                     .unwrap_or(tx::WaitDecision::FinishTimeout);
-                if decision != tx::WaitDecision::Wait {
-                    finish_and_quit(hwnd, ctx);
+                match decision {
+                    tx::WaitDecision::Wait => {}
+                    tx::WaitDecision::FinishRead => finish_and_quit(hwnd, ctx, "read"),
+                    tx::WaitDecision::FinishTimeout => finish_and_quit(hwnd, ctx, "timeout"),
+                    tx::WaitDecision::FinishOwnershipLost => {
+                        finish_and_quit(hwnd, ctx, "ownership_lost")
+                    }
                 }
                 0
             }
@@ -261,6 +339,7 @@ mod imp {
         text: &str,
         restore_clipboard: bool,
         paste_delay_ms: u32,
+        restore_delay_ms: u32,
         target_hwnd: isize,
     ) -> Result<PasteResult, ()> {
         let mut fg = unsafe { GetForegroundWindow() };
@@ -282,7 +361,18 @@ mod imp {
         ensure_window_class()?;
         flush_pending_tx();
 
-        let state = Arc::new(Mutex::new(tx::TxState::new(Instant::now())));
+        // 修飾キー解放と貼り付け前ディレイはクリップボードを書き換える前に済ませ、
+        // publish_delayed_for_paste → Ctrl+V の隙間を 1ms 未満にして外部監視の先読みを防ぐ。
+        release_stuck_modifiers();
+        if paste_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(paste_delay_ms as u64));
+        }
+
+        let grace = Duration::from_millis((restore_delay_ms as u64).clamp(250, 600));
+        let state = Arc::new(Mutex::new(tx::TxState::with_materialized_grace(
+            Instant::now(),
+            grace,
+        )));
         let state_worker = Arc::clone(&state);
         let text_owned = text.to_string();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, ()>>();
@@ -312,16 +402,10 @@ mod imp {
                 }
 
                 let snapshot = if restore_clipboard {
-                    clipboard::ClipboardSnapshot::capture()
+                    clipboard::ClipboardSnapshot::capture_with_hwnd(hwnd)
                 } else {
                     None
                 };
-
-                if clipboard::publish_delayed_for_paste(hwnd).is_none() {
-                    DestroyWindow(hwnd);
-                    let _ = ready_tx.send(Err(()));
-                    return;
-                }
 
                 let ctx = Box::new(WorkerCtx {
                     text: text_owned,
@@ -331,7 +415,17 @@ mod imp {
                     finished: false,
                 });
                 let ctx_ptr = Box::into_raw(ctx);
+                // WM_RENDERFORMAT / WM_DESTROYCLIPBOARD を取りこぼさないよう、クリップボード登録前に設定する
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+
+                if clipboard::publish_delayed_for_paste(hwnd).is_none() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ctx_ptr));
+                    DestroyWindow(hwnd);
+                    let _ = ready_tx.send(Err(()));
+                    return;
+                }
+
                 SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
                 let _ = ready_tx.send(Ok(hwnd as isize));
 
@@ -345,9 +439,13 @@ mod imp {
                 let mut boxed = Box::from_raw(ctx_ptr);
                 if !boxed.finished {
                     boxed.finished = true;
-                    if let Some(snap) = boxed.snapshot.take() {
-                        if restore_clipboard && GetClipboardOwner() == hwnd {
-                            let _ = snap.restore(None, None);
+                    if restore_clipboard && GetClipboardOwner() == hwnd {
+                        if let Some(snap) = boxed.snapshot.take() {
+                            if !snap.restore_with_hwnd(hwnd, None, None) {
+                                let _ = clipboard::clear_with_hwnd(hwnd);
+                            }
+                        } else {
+                            let _ = clipboard::clear_with_hwnd(hwnd);
                         }
                     }
                 }
@@ -369,9 +467,6 @@ mod imp {
             });
         }
 
-        if paste_delay_ms > 0 {
-            thread::sleep(Duration::from_millis(paste_delay_ms as u64));
-        }
         if let Ok(mut st) = state.lock() {
             st.injected_at = Some(Instant::now());
         }
@@ -538,7 +633,13 @@ mod imp {
                 hwnd: 0,
             };
         }
-        if let Ok(res) = try_reliable_paste(text, restore_clipboard, paste_delay_ms, target_hwnd) {
+        if let Ok(res) = try_reliable_paste(
+            text,
+            restore_clipboard,
+            paste_delay_ms,
+            restore_delay_ms,
+            target_hwnd,
+        ) {
             return res;
         }
         // 遅延レンダリングウィンドウ作成に失敗した場合のみ従来の即時貼り付けへフォールバック
@@ -749,7 +850,10 @@ mod tests {
         let t0 = Instant::now();
         let mut st = TxState::new(t0);
         st.injected_at = Some(t0 + Duration::from_millis(50));
-        assert_eq!(st.evaluate(t0 + Duration::from_secs(3)), WaitDecision::Wait);
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(800)),
+            WaitDecision::Wait
+        );
         assert_eq!(
             st.evaluate(t0 + Duration::from_millis(50) + RESTORE_TIMEOUT),
             WaitDecision::FinishTimeout
@@ -763,7 +867,7 @@ mod tests {
         st.injected_at = Some(t0 + Duration::from_millis(20));
         st.last_read_at = Some(t0 + Duration::from_millis(60));
         assert_eq!(
-            st.evaluate(t0 + Duration::from_millis(200)),
+            st.evaluate(t0 + Duration::from_millis(160)),
             WaitDecision::Wait
         );
         assert_eq!(
@@ -773,11 +877,31 @@ mod tests {
     }
 
     #[test]
-    fn pre_injection_receipt_does_not_count() {
+    fn pre_injection_render_restores_after_materialized_grace_not_full_timeout() {
         let t0 = Instant::now();
-        let mut st = TxState::new(t0);
+        let mut st = TxState::with_materialized_grace(t0, Duration::from_millis(350));
+        // 送信前に監視アプリ等で WM_RENDERFORMAT が発火・実体化されたケース
+        st.rendered_before_injection = true;
         st.last_read_at = Some(t0 + Duration::from_millis(10));
         st.injected_at = Some(t0 + Duration::from_millis(50));
+        // 送信直後は貼り付け先が読み終えるまで待機
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(250)),
+            WaitDecision::Wait
+        );
+        // 猶予経過後は 1.5s/8s タイムアウトを待たずに即座に復元へ進む
+        assert_eq!(
+            st.evaluate(t0 + Duration::from_millis(50) + Duration::from_millis(350)),
+            WaitDecision::FinishRead
+        );
+    }
+
+    #[test]
+    fn pre_injection_receipt_alone_does_not_finish_before_injection() {
+        let t0 = Instant::now();
+        let mut st = TxState::with_materialized_grace(t0, Duration::from_millis(350));
+        st.rendered_before_injection = true;
+        st.last_read_at = Some(t0 + Duration::from_millis(10));
         assert_eq!(
             st.evaluate(t0 + Duration::from_millis(500)),
             WaitDecision::Wait

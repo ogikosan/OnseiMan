@@ -46,12 +46,12 @@ mod imp {
     }
 
     fn open_retry_hwnd(hwnd: HWND) -> bool {
-        for _ in 0..20 {
+        for _ in 0..40 {
             // SAFETY: Win32 OpenClipboard with optional owner hwnd.
             if unsafe { OpenClipboard(hwnd) } != 0 {
                 return true;
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(15));
         }
         false
     }
@@ -373,19 +373,32 @@ mod imp {
     /// クリップボードの全フォーマット（画像・ファイル・テキスト等）のスナップショット。
     pub struct ClipboardSnapshot {
         formats: Vec<OwnedFormat>,
+        /// 形式複製や復元が万一失敗しても元の文字列（URL 等）を失わないための予備コピー。
+        fallback_text: Option<String>,
+        /// パスワードマネージャ等の秘匿マーカーが付いていた場合は復元対象を持たず空へ戻す。
+        concealed_secret: bool,
     }
 
     impl ClipboardSnapshot {
         pub fn capture() -> Option<Self> {
-            if !open_retry() {
+            Self::capture_with_hwnd(ptr::null_mut())
+        }
+
+        pub(crate) fn capture_with_hwnd(hwnd: HWND) -> Option<Self> {
+            if !open_retry_hwnd(hwnd) {
                 return None;
             }
             if has_concealed_secret_locked() {
                 unsafe {
                     CloseClipboard();
                 }
-                return None;
+                return Some(Self {
+                    formats: Vec::new(),
+                    fallback_text: None,
+                    concealed_secret: true,
+                });
             }
+            let fallback_text = read_unicode_locked();
             let mut formats = Vec::new();
             let mut used_bytes = 0usize;
             let mut fmt = 0u32;
@@ -452,16 +465,29 @@ mod imp {
                 CloseClipboard();
             }
             if ok {
-                Some(Self { formats })
+                Some(Self {
+                    formats,
+                    fallback_text,
+                    concealed_secret: false,
+                })
             } else {
                 None
             }
         }
 
-        /// 元のクリップボードを復元する（元が空なら空にする）。
+        /// 元のクリップボードを復元する（元が空または秘匿データなら空にする）。
         /// 待機中に他アプリがクリップボードを書き換えていた場合は上書きしない。
-        pub fn restore(mut self, expected_seq: Option<u32>, expected_text: Option<&str>) -> bool {
-            if !open_retry() {
+        pub fn restore(self, expected_seq: Option<u32>, expected_text: Option<&str>) -> bool {
+            self.restore_with_hwnd(ptr::null_mut(), expected_seq, expected_text)
+        }
+
+        pub(crate) fn restore_with_hwnd(
+            mut self,
+            hwnd: HWND,
+            expected_seq: Option<u32>,
+            expected_text: Option<&str>,
+        ) -> bool {
+            if !open_retry_hwnd(hwnd) {
                 return false;
             }
             let ok = unsafe {
@@ -482,16 +508,29 @@ mod imp {
                 }
                 if EmptyClipboard() == 0 {
                     false
-                } else if self.formats.is_empty() {
-                    // 元が空なら空のまま（認識文を残さない）
+                } else if self.concealed_secret
+                    || (self.formats.is_empty() && self.fallback_text.is_none())
+                {
+                    // 元が空またはパスワード等の秘匿データなら空のまま（認識文を残さない）
                     true
                 } else {
                     let mut any_ok = false;
+                    let mut unicode_restored = false;
                     for item in &mut self.formats {
                         if !SetClipboardData(item.format, item.handle).is_null() {
+                            if item.format == CF_UNICODETEXT {
+                                unicode_restored = true;
+                            }
                             item.handle = ptr::null_mut();
                             item.nested_metafile = ptr::null_mut();
                             any_ok = true;
+                        }
+                    }
+                    if !unicode_restored {
+                        if let Some(ref txt) = self.fallback_text {
+                            if write_unicode_locked(txt) {
+                                any_ok = true;
+                            }
                         }
                     }
                     if any_ok {
@@ -505,6 +544,18 @@ mod imp {
             }
             ok
         }
+    }
+
+    /// クリップボードを空にする（スナップショット取得失敗時でも認識文を残さない安全策）。
+    pub(crate) fn clear_with_hwnd(hwnd: HWND) -> bool {
+        if !open_retry_hwnd(hwnd) {
+            return false;
+        }
+        let ok = unsafe { EmptyClipboard() != 0 };
+        unsafe {
+            CloseClipboard();
+        }
+        ok
     }
 }
 
@@ -581,7 +632,7 @@ pub use imp::{get_text, set_text, set_text_for_paste, ClipboardSnapshot};
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    publish_delayed_for_paste, render_all_formats_for, render_unicode_in_callback,
+    clear_with_hwnd, publish_delayed_for_paste, render_all_formats_for, render_unicode_in_callback,
 };
 
 #[cfg(all(test, windows))]
