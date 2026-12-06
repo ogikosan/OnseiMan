@@ -72,7 +72,9 @@ use onseiman_platform::recorder::{
     RecordingHandle,
 };
 use onseiman_platform::tray::{TrayEvent, TrayIcon};
-use onseiman_platform::uia_watcher::{capture_target_context, EditCorrectionWatcher};
+use onseiman_platform::uia_watcher::{
+    spawn_target_context_probe, EditCorrectionWatcher, TargetContext,
+};
 use onseiman_platform::watchdog::HookWatchdog;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -505,8 +507,8 @@ struct ActiveSession {
     _mute_guard: Option<AudioMuteGuard>,
     target: isize,
     target_app: Option<String>,
-    left_context: Option<String>,
-    private_session: bool,
+    target_ctx: Arc<Mutex<TargetContext>>,
+    privacy_logged: bool,
     use_ai: bool,
     handsfree: bool,
     silence_triggered: Arc<AtomicBool>,
@@ -591,16 +593,12 @@ fn start_hotkey_loop(
             let cfg = ctx.config.lock().unwrap().clone();
             let target = capture_paste_target();
             let target_app = target_process_name(target);
-            let target_ctx = capture_target_context(target, cfg.use_left_context);
-            let private_session = cfg.privacy_guard && target_ctx.is_private;
-            let left_context = if !private_session
-                && cfg.use_left_context
-                && !target_ctx.left_context.is_empty()
-            {
-                Some(target_ctx.left_context)
-            } else {
-                None
-            };
+            // UIA 読み取りは他プロセス応答待ちで数秒ブロックし得るため非同期に逃がし、
+            // 録音開始・オーバーレイ・ビープを 0ms 待ちで即時実行する。
+            let target_ctx = spawn_target_context_probe(target, cfg.use_left_context);
+            let privacy_guard = cfg.privacy_guard;
+            let initial_private =
+                privacy_guard && target_ctx.lock().map(|g| g.is_private).unwrap_or(false);
             let mic_name = cfg.microphone.as_ref().and_then(|v| v.as_str());
             let show_ov = cfg.show_overlay;
             let overlay_place = cfg.overlay_place.clone();
@@ -609,6 +607,7 @@ fn start_hotkey_loop(
             let silence_rms = cfg.silence_rms_threshold as f32;
             let live_text = Arc::new(Mutex::new(String::new()));
             let live_text_cb = Arc::clone(&live_text);
+            let target_ctx_cb = Arc::clone(&target_ctx);
             let ov_cb = Arc::clone(ov);
             let tx_cb = tx_auto.clone();
             let heard_speech = Arc::new(AtomicBool::new(false));
@@ -623,10 +622,12 @@ fn start_hotkey_loop(
                         if lp.elapsed() >= Duration::from_millis(60) {
                             *lp = Instant::now();
                             let lt = live_text_cb.lock().map(|g| g.clone()).unwrap_or_default();
+                            let priv_now = privacy_guard
+                                && target_ctx_cb.lock().map(|g| g.is_private).unwrap_or(false);
                             ov_cb.set_state(OverlayState::Recording {
                                 ai: use_ai,
                                 handsfree,
-                                private: private_session,
+                                private: priv_now,
                                 level: rms,
                                 live_text: lt,
                             });
@@ -671,12 +672,12 @@ fn start_hotkey_loop(
                         ov.set_state(OverlayState::Recording {
                             ai: use_ai,
                             handsfree,
-                            private: private_session,
+                            private: initial_private,
                             level: 0.0,
                             live_text: String::new(),
                         });
                     }
-                    if private_session {
+                    if initial_private {
                         tray.set_state((0xd9, 0x77, 0x06), "OnseiMan | 保護録音中（履歴なし）…");
                     } else if use_ai {
                         tray.set_state((0x7c, 0x3a, 0xed), "OnseiMan | AI 録音中…");
@@ -692,6 +693,7 @@ fn start_hotkey_loop(
                         let hw = dict_live.active_hotwords();
                         let rd = dict_live.readings();
                         let lt_prog = Arc::clone(&live_text);
+                        let target_ctx_prog = Arc::clone(&target_ctx);
                         let ov_prog = Arc::clone(ov);
                         let rec_fn = Arc::new(move |seg: &[f32]| {
                             let norm = normalize_voice_dynamics(seg, 16_000);
@@ -711,10 +713,15 @@ fn start_hotkey_loop(
                                     *g = so_far.to_string();
                                 }
                                 if show_ov {
+                                    let priv_now = privacy_guard
+                                        && target_ctx_prog
+                                            .lock()
+                                            .map(|g| g.is_private)
+                                            .unwrap_or(false);
                                     ov_prog.set_state(OverlayState::Recording {
                                         ai: use_ai,
                                         handsfree,
-                                        private: private_session,
+                                        private: priv_now,
                                         level: 0.0,
                                         live_text: so_far.to_string(),
                                     });
@@ -724,7 +731,7 @@ fn start_hotkey_loop(
                     } else {
                         None
                     };
-                    if private_session {
+                    if initial_private {
                         append_log(
                             &ctx.root_dir,
                             "プライバシー保護発動（パスワード欄またはシークレット画面のため履歴・学習を停止）",
@@ -740,8 +747,8 @@ fn start_hotkey_loop(
                         _mute_guard: mute_guard,
                         target,
                         target_app,
-                        left_context,
-                        private_session,
+                        target_ctx,
+                        privacy_logged: initial_private,
                         use_ai,
                         handsfree,
                         silence_triggered,
@@ -755,6 +762,7 @@ fn start_hotkey_loop(
                 }
                 Err(e) => {
                     play_beep(cfg.beep_enabled, 300, 150);
+                    append_log(&ctx.root_dir, &format!("録音開始エラー: {e}"));
                     eprintln!("録音開始エラー: {e}");
                 }
             }
@@ -784,6 +792,12 @@ fn start_hotkey_loop(
                 play_beep(beep_enabled, 300, 120);
                 ov.set_state(OverlayState::Hidden);
                 restore_idle_tray(ctx, &tray);
+                append_log(
+                    &ctx.root_dir,
+                    &format!(
+                        "録音スキップ (短すぎ: 経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
+                    ),
+                );
                 eprintln!(
                     "録音が短すぎるためスキップ (経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
                 );
@@ -797,6 +811,10 @@ fn start_hotkey_loop(
                 play_beep(beep_enabled, 300, 120);
                 ov.set_state(OverlayState::Hidden);
                 restore_idle_tray(ctx, &tray);
+                append_log(
+                    &ctx.root_dir,
+                    &format!("録音スキップ (無音: {duration_sec:.2}s)"),
+                );
                 eprintln!("無音のため文字起こしをスキップ ({duration_sec:.2}s)");
                 return;
             }
@@ -813,8 +831,8 @@ fn start_hotkey_loop(
             let ov_gen_job = Arc::clone(&overlay_gen);
             let target = sess.target;
             let target_app = sess.target_app.take();
-            let left_context = sess.left_context.take();
-            let private_session = sess.private_session;
+            let target_ctx = sess.target_ctx;
+            let privacy_logged = sess.privacy_logged;
             let use_ai = sess.use_ai;
             let live_opt = sess.live.take();
             let mut adaptive_seg = sess.adaptive_seg.take();
@@ -826,6 +844,22 @@ fn start_hotkey_loop(
                 let dict = ctx_job.dict.lock().unwrap().clone();
                 let hotwords = dict.active_hotwords();
                 let readings = dict.readings();
+                let probed = target_ctx.lock().map(|g| g.clone()).unwrap_or_default();
+                let private_session = cfg.privacy_guard && probed.is_private;
+                if private_session && !privacy_logged {
+                    append_log(
+                        &ctx_job.root_dir,
+                        "プライバシー保護発動（パスワード欄またはシークレット画面のため履歴・学習を停止）",
+                    );
+                }
+                let left_context = if !private_session
+                    && cfg.use_left_context
+                    && !probed.left_context.is_empty()
+                {
+                    Some(probed.left_context)
+                } else {
+                    None
+                };
                 let retain_history =
                     !private_session && !cfg.retention_policy.eq_ignore_ascii_case("never");
 

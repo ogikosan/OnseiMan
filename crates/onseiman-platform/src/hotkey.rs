@@ -3,6 +3,8 @@
 //! Windows では `WH_KEYBOARD_LL` と `WH_MOUSE_LL` を専用のメッセージループスレッドで回す。
 //! 自前の `SendInput`（`LLKHF_INJECTED` / `LLMHF_INJECTED`）は無視する。
 
+use std::time::{Duration, Instant};
+
 use crate::binding::Binding;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,107 @@ pub struct HotkeyConfig {
     pub ai: Option<Binding>,
     pub cancel: Option<Binding>,
     pub suppress: bool,
+}
+
+/// 同一キーボードキーの OS 自動リピート間隔の上限（Windows 最遅設定 1.0 秒）を超える猶予。
+/// これ以上経過した後の同キー押下は前回 UP 取りこぼし（UAC / 管理者ウィンドウ遷移等）とみなして自動復帰する。
+const KEY_STUCK_RECOVERY: Duration = Duration::from_millis(1200);
+
+/// OS 共通のホットキー押下状態トラッカー。
+/// - マウスボタンは OS 自動リピートが存在しないため、前回 UP 取りこぼしがあっても常に押下を通す。
+/// - 別バインド（例: `ralt` の UP 取りこぼし後に `mouse_x2` を押す）は即座に受け付ける。
+/// - 同一キーボードキーの長押しリピートは抑制しつつ、`KEY_STUCK_RECOVERY` 以上空いたら自動復帰する。
+struct BindingTracker {
+    cfg: HotkeyConfig,
+    primary_down: Option<(Binding, Instant)>,
+    ai_down: Option<(Binding, Instant)>,
+}
+
+impl BindingTracker {
+    fn new(cfg: HotkeyConfig) -> Self {
+        Self {
+            cfg,
+            primary_down: None,
+            ai_down: None,
+        }
+    }
+
+    fn update_config(&mut self, cfg: HotkeyConfig) {
+        self.cfg = cfg;
+        self.primary_down = None;
+        self.ai_down = None;
+    }
+
+    fn accept_down(slot: &mut Option<(Binding, Instant)>, b: Binding, now: Instant) -> bool {
+        if matches!(b, Binding::Mouse(_)) {
+            *slot = Some((b, now));
+            return true;
+        }
+        match *slot {
+            None => {
+                *slot = Some((b, now));
+                true
+            }
+            Some((prev, _)) if prev != b => {
+                *slot = Some((b, now));
+                true
+            }
+            Some((_, last_at)) if now.saturating_duration_since(last_at) >= KEY_STUCK_RECOVERY => {
+                *slot = Some((b, now));
+                true
+            }
+            Some((_, ref mut last_at)) => {
+                // 長押し中の OS 自動リピート：最終イベント時刻だけ更新して誤再発火を防ぐ
+                *last_at = now;
+                false
+            }
+        }
+    }
+
+    /// `(送出すべきイベント, OS 側へのキー通過を抑止するか)` を返す。
+    fn process_at(
+        &mut self,
+        b: Binding,
+        is_down: bool,
+        is_up: bool,
+        now: Instant,
+    ) -> (Option<HotkeyEvent>, bool) {
+        let is_primary = self.cfg.primary == b || self.cfg.extra == Some(b);
+        if is_primary {
+            let ev = if is_down {
+                if Self::accept_down(&mut self.primary_down, b, now) {
+                    Some(HotkeyEvent::PrimaryPress)
+                } else {
+                    None
+                }
+            } else if is_up && self.primary_down.is_some() {
+                self.primary_down = None;
+                Some(HotkeyEvent::PrimaryRelease)
+            } else {
+                None
+            };
+            return (ev, self.cfg.suppress);
+        }
+        if self.cfg.ai == Some(b) {
+            let ev = if is_down {
+                if Self::accept_down(&mut self.ai_down, b, now) {
+                    Some(HotkeyEvent::AiPress)
+                } else {
+                    None
+                }
+            } else if is_up && self.ai_down.is_some() {
+                self.ai_down = None;
+                Some(HotkeyEvent::AiRelease)
+            } else {
+                None
+            };
+            return (ev, self.cfg.suppress);
+        }
+        if self.cfg.cancel == Some(b) && is_down {
+            return (Some(HotkeyEvent::Cancel), false);
+        }
+        (None, false)
+    }
 }
 
 #[cfg(windows)]
@@ -53,9 +156,7 @@ mod imp {
     type CaptureCb = Box<dyn FnOnce(Option<String>) + Send>;
 
     struct HookState {
-        cfg: HotkeyConfig,
-        primary_down: bool,
-        ai_down: bool,
+        tracker: BindingTracker,
         tx: Sender<HotkeyEvent>,
         capture: Option<(Instant, CaptureCb)>,
     }
@@ -85,31 +186,11 @@ mod imp {
                 }
                 return true;
             }
-            let is_primary = self.cfg.primary == b || self.cfg.extra == Some(b);
-            if is_primary {
-                if is_down && !self.primary_down {
-                    self.primary_down = true;
-                    let _ = self.tx.send(HotkeyEvent::PrimaryPress);
-                } else if is_up && self.primary_down {
-                    self.primary_down = false;
-                    let _ = self.tx.send(HotkeyEvent::PrimaryRelease);
-                }
-                return self.cfg.suppress;
+            let (ev, suppress) = self.tracker.process_at(b, is_down, is_up, Instant::now());
+            if let Some(ev) = ev {
+                let _ = self.tx.send(ev);
             }
-            if self.cfg.ai == Some(b) {
-                if is_down && !self.ai_down {
-                    self.ai_down = true;
-                    let _ = self.tx.send(HotkeyEvent::AiPress);
-                } else if is_up && self.ai_down {
-                    self.ai_down = false;
-                    let _ = self.tx.send(HotkeyEvent::AiRelease);
-                }
-                return self.cfg.suppress;
-            }
-            if self.cfg.cancel == Some(b) && is_down {
-                let _ = self.tx.send(HotkeyEvent::Cancel);
-            }
-            false
+            suppress
         }
     }
 
@@ -181,9 +262,7 @@ mod imp {
         pub fn start(cfg: HotkeyConfig, tx: Sender<HotkeyEvent>) -> Result<Self, String> {
             let lock = STATE.get_or_init(|| Mutex::new(None));
             *lock.lock().map_err(|_| "lock poisoned")? = Some(HookState {
-                cfg,
-                primary_down: false,
-                ai_down: false,
+                tracker: BindingTracker::new(cfg),
                 tx,
                 capture: None,
             });
@@ -228,9 +307,7 @@ mod imp {
             if let Some(lock) = STATE.get() {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
-                        st.cfg = cfg;
-                        st.primary_down = false;
-                        st.ai_down = false;
+                        st.tracker.update_config(cfg);
                     }
                 }
             }
@@ -370,39 +447,17 @@ mod imp {
     }
 
     struct MacHookState {
-        cfg: HotkeyConfig,
-        primary_down: bool,
-        ai_down: bool,
+        tracker: BindingTracker,
         tx: Sender<HotkeyEvent>,
     }
 
     impl MacHookState {
         fn handle(&mut self, b: Binding, is_down: bool, is_up: bool) -> bool {
-            let is_primary = self.cfg.primary == b || self.cfg.extra == Some(b);
-            if is_primary {
-                if is_down && !self.primary_down {
-                    self.primary_down = true;
-                    let _ = self.tx.send(HotkeyEvent::PrimaryPress);
-                } else if is_up && self.primary_down {
-                    self.primary_down = false;
-                    let _ = self.tx.send(HotkeyEvent::PrimaryRelease);
-                }
-                return self.cfg.suppress;
+            let (ev, suppress) = self.tracker.process_at(b, is_down, is_up, Instant::now());
+            if let Some(ev) = ev {
+                let _ = self.tx.send(ev);
             }
-            if self.cfg.ai == Some(b) {
-                if is_down && !self.ai_down {
-                    self.ai_down = true;
-                    let _ = self.tx.send(HotkeyEvent::AiPress);
-                } else if is_up && self.ai_down {
-                    self.ai_down = false;
-                    let _ = self.tx.send(HotkeyEvent::AiRelease);
-                }
-                return self.cfg.suppress;
-            }
-            if self.cfg.cancel == Some(b) && is_down {
-                let _ = self.tx.send(HotkeyEvent::Cancel);
-            }
-            false
+            suppress
         }
     }
 
@@ -459,9 +514,7 @@ mod imp {
         pub fn start(cfg: HotkeyConfig, tx: Sender<HotkeyEvent>) -> Result<Self, String> {
             let lock = MAC_STATE.get_or_init(|| Mutex::new(None));
             *lock.lock().map_err(|_| "lock poisoned")? = Some(MacHookState {
-                cfg,
-                primary_down: false,
-                ai_down: false,
+                tracker: BindingTracker::new(cfg),
                 tx,
             });
             let (rl_tx, rl_rx) = std::sync::mpsc::channel::<Result<usize, String>>();
@@ -513,9 +566,7 @@ mod imp {
             if let Some(lock) = MAC_STATE.get() {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
-                        st.cfg = cfg;
-                        st.primary_down = false;
-                        st.ai_down = false;
+                        st.tracker.update_config(cfg);
                     }
                 }
             }
@@ -573,3 +624,89 @@ mod imp {
 }
 
 pub use imp::{heartbeat, GlobalHotkey};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::MouseButton;
+
+    fn sample_cfg() -> HotkeyConfig {
+        HotkeyConfig {
+            primary: Binding::Key(0xA5), // ralt
+            extra: Some(Binding::Mouse(MouseButton::X2)),
+            ai: Some(Binding::Key(0x78)), // f9
+            cancel: Some(Binding::Key(0x1B)),
+            suppress: true,
+        }
+    }
+
+    #[test]
+    fn mouse_button_fires_even_after_missed_up() {
+        let mut tr = BindingTracker::new(sample_cfg());
+        let t0 = Instant::now();
+        let x2 = Binding::Mouse(MouseButton::X2);
+        assert_eq!(
+            tr.process_at(x2, true, false, t0),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+        // UP を取りこぼした状態で 200ms 後に再度押しても即座に反応する
+        assert_eq!(
+            tr.process_at(x2, true, false, t0 + Duration::from_millis(200)),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+    }
+
+    #[test]
+    fn stuck_keyboard_key_does_not_block_mouse_extra_binding() {
+        let mut tr = BindingTracker::new(sample_cfg());
+        let t0 = Instant::now();
+        let ralt = Binding::Key(0xA5);
+        let x2 = Binding::Mouse(MouseButton::X2);
+        assert_eq!(
+            tr.process_at(ralt, true, false, t0),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+        // ralt の UP が取りこぼされても mouse_x2 は即座に反応する
+        assert_eq!(
+            tr.process_at(x2, true, false, t0 + Duration::from_millis(100)),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+    }
+
+    #[test]
+    fn held_keyboard_key_suppresses_os_autorepeat_throughout_long_hold() {
+        let mut tr = BindingTracker::new(sample_cfg());
+        let t0 = Instant::now();
+        let ralt = Binding::Key(0xA5);
+        assert_eq!(
+            tr.process_at(ralt, true, false, t0),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+        // 500ms の初回遅延後、33ms おきに 5 秒間押し続けても再発火しない
+        let mut t = t0 + Duration::from_millis(500);
+        for _ in 0..150 {
+            assert_eq!(tr.process_at(ralt, true, false, t), (None, true));
+            t += Duration::from_millis(33);
+        }
+        assert_eq!(
+            tr.process_at(ralt, false, true, t),
+            (Some(HotkeyEvent::PrimaryRelease), true)
+        );
+    }
+
+    #[test]
+    fn stuck_keyboard_key_auto_recovers_after_timeout_without_repeats() {
+        let mut tr = BindingTracker::new(sample_cfg());
+        let t0 = Instant::now();
+        let ralt = Binding::Key(0xA5);
+        assert_eq!(
+            tr.process_at(ralt, true, false, t0),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+        // UP を取りこぼして 1.3 秒後に同じ ralt を再度押すと自動復帰する
+        assert_eq!(
+            tr.process_at(ralt, true, false, t0 + Duration::from_millis(1300)),
+            (Some(HotkeyEvent::PrimaryPress), true)
+        );
+    }
+}

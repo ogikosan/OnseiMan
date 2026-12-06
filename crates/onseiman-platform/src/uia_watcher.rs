@@ -37,6 +37,60 @@ pub fn is_private_window_title(title: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// ウィンドウタイトルだけから即座にプライベート画面かどうか判定する（< 0.1ms・他プロセス非ブロック）。
+#[cfg(windows)]
+pub fn is_private_target_window(target_hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+
+    let hwnd = if target_hwnd != 0 {
+        target_hwnd as HWND
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    is_private_window_title(&title)
+}
+
+#[cfg(not(windows))]
+pub fn is_private_target_window(_target_hwnd: isize) -> bool {
+    false
+}
+
+/// ホットキースレッドを絶対にブロックしないよう、タイトル判定だけ即時で行い
+/// UIA（パスワード欄判定・左文脈）はバックグラウンドスレッドで非同期取得する。
+pub fn spawn_target_context_probe(
+    target_hwnd: isize,
+    read_left_context: bool,
+) -> Arc<Mutex<TargetContext>> {
+    let initial = TargetContext {
+        is_private: is_private_target_window(target_hwnd),
+        is_password: false,
+        left_context: String::new(),
+    };
+    let slot = Arc::new(Mutex::new(initial));
+    let slot_bg = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let probed = capture_target_context(target_hwnd, read_left_context);
+        if let Ok(mut g) = slot_bg.lock() {
+            g.is_password = probed.is_password;
+            g.is_private = g.is_private || probed.is_private;
+            if !g.is_private && !probed.left_context.is_empty() {
+                g.left_context = probed.left_context;
+            }
+        }
+    });
+    slot
+}
+
 /// 録音開始時の対象ウィンドウからプライバシー状態（パスワード欄・シークレット画面）と
 /// 許可時のみの左文脈（最大 120 文字）を取得する。
 #[cfg(windows)]
