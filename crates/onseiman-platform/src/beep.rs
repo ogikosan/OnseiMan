@@ -1,21 +1,25 @@
 //! 録音開始・終了・キャンセル・エラーの効果音（Windows `winmm::PlaySoundW`＋オンメモリ PCM WAV）。
 //!
-//! 従来の `kernel32::Beep()` はレガシーな `Beep.sys` 経由のため、Windows 11＋USB ヘッドセット環境で
-//! 無音になりやすく、かつ `onseiman.exe` 自身の出力オーディオセッションを作らないため
-//! 音量ミキサーのスライダーがグレーアウト（操作不可）になる問題があった。
-//! オンメモリ PCM WAV を `PlaySoundW(SND_MEMORY | SND_SYNC | SND_NODEFAULT)` で再生することで、
-//! 既定の出力デバイス（USB ヘッドセット等）から確実に鳴らし、音量ミキサーからも調整可能にする。
+//! 従来の `kernel32::Beep()`（`Beep.sys`）は Windows 11＋USB ヘッドセット環境で無音になりやすく
+//! 音量ミキサーのスライダーもグレーアウトするため、`PlaySoundW(SND_MEMORY | SND_SYNC | SND_NODEFAULT)` で
+//! 元の `Beep()` と同じ純粋なサイン波ビープ音を `onseiman.exe` 自身の出力セッションから再生する。
 
 use std::f64::consts::PI;
 
 const SAMPLE_RATE: u32 = 44_100;
-/// USB / Bluetooth ヘッドセットの DAC 省電力復帰で先頭が欠けないための無音パッド（ms）。
-const LEAD_IN_SILENCE_MS: u32 = 35;
+/// USB ヘッドセットの DAC 復帰で先頭が欠けないための短い無音パッド（ms）。
+const LEAD_IN_SILENCE_MS: u32 = 30;
 /// 再生末尾のクリックノイズ防止用無音パッド（ms）。
-const TAIL_SILENCE_MS: u32 = 25;
-const FADE_IN_MS: f64 = 6.0;
-const FADE_OUT_MS: f64 = 14.0;
-const PEAK_AMPLITUDE: f64 = 0.38;
+const TAIL_SILENCE_MS: u32 = 15;
+/// ポップノイズ防止のための最小限の立ち上がり／立ち下がり（ms）。
+const EDGE_FADE_MS: f64 = 2.0;
+
+/// 周波数ごとの聴感差（高い音ほど大きく聞こえる）を均す振幅係数。
+fn loudness_balanced_amplitude(freq_hz: f64) -> f64 {
+    // 660Hz を基準 0.22 とし、高音（880〜1040Hz）は少し抑え、低音（300Hz）は少し補う
+    let scale = (660.0 / freq_hz.clamp(240.0, 2000.0)).powf(0.35);
+    (0.22 * scale).clamp(0.14, 0.28)
+}
 
 fn encode_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -41,35 +45,26 @@ fn encode_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// 指定周波数・長さの柔らかいチャイム音（16-bit モノラル 44.1kHz WAV）をメモリ上に生成する。
+/// 元の `Beep(freq, duration_ms)` と同じ純粋なサイン波（16-bit モノラル 44.1kHz WAV）を生成する。
 pub fn build_tone_wav(freq_hz: u32, duration_ms: u32) -> Vec<u8> {
     let freq = (freq_hz.clamp(120, 4000)) as f64;
-    let tone_ms = duration_ms.clamp(75, 600);
+    let tone_ms = duration_ms.clamp(30, 600);
     let lead_n = ((SAMPLE_RATE as u64 * LEAD_IN_SILENCE_MS as u64) / 1000) as usize;
     let tone_n = ((SAMPLE_RATE as u64 * tone_ms as u64) / 1000) as usize;
     let tail_n = ((SAMPLE_RATE as u64 * TAIL_SILENCE_MS as u64) / 1000) as usize;
 
     let mut samples = vec![0i16; lead_n + tone_n + tail_n];
     let sr = SAMPLE_RATE as f64;
-    let fade_in_n = ((sr * FADE_IN_MS) / 1000.0).max(1.0);
-    let fade_out_n = ((sr * FADE_OUT_MS) / 1000.0).max(1.0);
+    let edge_n = ((sr * EDGE_FADE_MS) / 1000.0).max(1.0);
+    let amp = loudness_balanced_amplitude(freq);
 
     for i in 0..tone_n {
         let t = i as f64 / sr;
-        let fi = if (i as f64) < fade_in_n {
-            0.5 * (1.0 - (PI * (i as f64) / fade_in_n).cos())
-        } else {
-            1.0
-        };
-        let rem = (tone_n - 1 - i) as f64;
-        let fo = if rem < fade_out_n {
-            0.5 * (1.0 - (PI * rem / fade_out_n).cos())
-        } else {
-            1.0
-        };
+        let fi = ((i as f64) / edge_n).min(1.0);
+        let fo = (((tone_n - 1 - i) as f64) / edge_n).min(1.0);
         let env = fi.min(fo);
-        let wave = 0.85 * (2.0 * PI * freq * t).sin() + 0.15 * (4.0 * PI * freq * t).sin();
-        let val = (wave * env * PEAK_AMPLITUDE * i16::MAX as f64)
+        let wave = (2.0 * PI * freq * t).sin();
+        let val = (wave * env * amp * i16::MAX as f64)
             .round()
             .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         samples[lead_n + i] = val;
@@ -185,9 +180,15 @@ mod tests {
         assert!(samples[..1000].iter().all(|&s| s == 0));
         // 中央のトーン部分ははっきりした振幅がある
         let peak = samples.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
-        assert!(peak > 8000, "peak={peak} too quiet");
+        assert!(peak > 4500 && peak < 12000, "peak={peak} out of range");
         // 末尾は無音パッドで綺麗に終わる
-        assert!(samples[samples.len() - 500..].iter().all(|&s| s == 0));
+        assert!(samples[samples.len() - 400..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn loudness_balance_attenuates_higher_frequencies() {
+        assert!(loudness_balanced_amplitude(1040.0) < loudness_balanced_amplitude(660.0));
+        assert!(loudness_balanced_amplitude(660.0) < loudness_balanced_amplitude(300.0));
     }
 
     #[test]
