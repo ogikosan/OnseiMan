@@ -1,6 +1,7 @@
 //! OnseiMan の OS ごとの仕組み（Windows / macOS）を共通の口で包む。
 
 pub mod audio_mute;
+pub mod beep;
 pub mod binding;
 pub mod caret;
 pub mod clipboard;

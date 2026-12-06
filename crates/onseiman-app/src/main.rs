@@ -12,25 +12,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-/// 録音開始・終了・キャンセル・エラーの効果音をバックグラウンドで鳴らす（旧 Python 版 `winsound.Beep` と同じ）。
+/// 録音開始・終了・キャンセル・エラーの効果音をバックグラウンドで鳴らす。
 fn play_beep(enabled: bool, freq: u32, duration_ms: u32) {
     if !enabled {
         return;
     }
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
-        }
-        thread::spawn(move || unsafe {
-            let _ = Beep(freq, duration_ms);
-        });
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (freq, duration_ms);
-    }
+    onseiman_platform::beep::play_beep(freq, duration_ms);
 }
 
 fn append_log(root: &Path, msg: &str) {
@@ -305,6 +292,11 @@ async fn main() {
                 }
             }
         });
+    }
+
+    // 起動時に出力オーディオセッションを無音初期化し、Windows 音量ミキサーから操作可能にする
+    if ctx.config.lock().map(|c| c.beep_enabled).unwrap_or(true) {
+        onseiman_platform::beep::warm_audio_output();
     }
 
     // クリップボード復元の異常・タイムアウト診断をログへ残す（本文・クリップボード内容は含まない）
