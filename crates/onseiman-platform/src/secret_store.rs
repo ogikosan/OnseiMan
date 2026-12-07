@@ -5,6 +5,32 @@
 pub const DPAPI_PREFIX: &str = "dpapi:";
 pub const KEYCHAIN_PREFIX: &str = "keychain:";
 
+#[cfg(target_os = "macos")]
+fn sanitize_keychain_account(account: &str) -> String {
+    let safe: String = account
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe.is_empty() {
+        "default".to_string()
+    } else {
+        safe
+    }
+}
+
+/// 保存文字列（`keychain:<account>` 等）から macOS Keychain のアカウント名を取り出す。
+pub fn parse_keychain_account(stored: &str) -> Option<String> {
+    let raw = stored.strip_prefix(KEYCHAIN_PREFIX)?;
+    if raw.is_empty()
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 #[cfg(windows)]
 pub fn protect(value: &str) -> Result<String, String> {
     use base64::Engine as _;
@@ -103,23 +129,47 @@ pub fn protect_for(_account: &str, value: &str) -> Result<String, String> {
     protect(value)
 }
 
+#[cfg(windows)]
+pub fn delete_for(_account: &str) {}
+
+#[cfg(windows)]
+pub fn delete(_stored: &str) {}
+
+#[cfg(target_os = "macos")]
+pub fn delete_for(account: &str) {
+    use std::process::{Command, Stdio};
+    let safe_account = sanitize_keychain_account(account);
+    let _ = Command::new("/usr/bin/security")
+        .args([
+            "delete-generic-password",
+            "-s",
+            "OnseiMan",
+            "-a",
+            &safe_account,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+pub fn delete(stored: &str) {
+    if let Some(account) = parse_keychain_account(stored) {
+        delete_for(&account);
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn protect_named(account: &str, value: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let safe_account = sanitize_keychain_account(account);
     if value.is_empty() {
+        delete_for(&safe_account);
         return Ok(String::new());
     }
-    let safe_account: String = account
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let safe_account = if safe_account.is_empty() {
-        "default".to_string()
-    } else {
-        safe_account
-    };
     let hex_val: String = value
         .as_bytes()
         .iter()
@@ -196,6 +246,33 @@ pub fn protect_for(_account: &str, value: &str) -> Result<String, String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn unprotect(_stored: &str) -> String {
     String::new()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn delete_for(_account: &str) {}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn delete(_stored: &str) {}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_keychain_pointers_only() {
+        assert_eq!(
+            parse_keychain_account("keychain:openai"),
+            Some("openai".to_string())
+        );
+        assert_eq!(
+            parse_keychain_account("keychain:chatgpt-oauth_1"),
+            Some("chatgpt-oauth_1".to_string())
+        );
+        assert_eq!(parse_keychain_account("keychain:"), None);
+        assert_eq!(parse_keychain_account("keychain:bad space"), None);
+        assert_eq!(parse_keychain_account("dpapi:abc"), None);
+        delete("keychain:nonexistent-test-key");
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -222,8 +222,9 @@ struct AppState {
     cfg: Config,
     /// 起動ごとの番号（さがす側が「同じパソコンが 2 つの行き方で見つかった」と分かるように）
     server_id: String,
-    transcribe_slots: Semaphore,
-    refine_slots: Semaphore,
+    transcribe_slots: Arc<Semaphore>,
+    refine_slots: Arc<Semaphore>,
+    dict_slots: Arc<Semaphore>,
     dict_lock: Mutex<()>,
 }
 
@@ -567,6 +568,8 @@ fn recognize(
 async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
     let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
     let mut keywords_alpha: Option<f32> = None;
+    let (mut seen_audio, mut seen_hotwords, mut seen_keywords, mut seen_alpha) =
+        (false, false, false, false);
     loop {
         let field = match form.next_field().await {
             Ok(Some(f)) => f,
@@ -589,10 +592,32 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
             }
         };
         match name.as_str() {
-            "audio" => audio = Some(data),
-            "hotwords" => hotwords = String::from_utf8_lossy(&data).into_owned(),
-            "keywords" => keywords = String::from_utf8_lossy(&data).into_owned(),
+            "audio" => {
+                if seen_audio {
+                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
+                }
+                seen_audio = true;
+                audio = Some(data);
+            }
+            "hotwords" => {
+                if seen_hotwords {
+                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
+                }
+                seen_hotwords = true;
+                hotwords = String::from_utf8_lossy(&data).into_owned();
+            }
+            "keywords" => {
+                if seen_keywords {
+                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
+                }
+                seen_keywords = true;
+                keywords = String::from_utf8_lossy(&data).into_owned();
+            }
             "keywords_alpha" => {
+                if seen_alpha {
+                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
+                }
+                seen_alpha = true;
                 if let Ok(v) = String::from_utf8_lossy(&data).trim().parse::<f32>() {
                     if v.is_finite() && (0.05..=5.0).contains(&v) {
                         keywords_alpha = Some(v);
@@ -613,11 +638,12 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
         hotwords = hotwords.chars().take(limits.max_hotwords_chars).collect();
     }
     let readings = parse_readings(&keywords, limits.max_hotwords_chars);
-    let Ok(_slot) = st.transcribe_slots.acquire().await else {
+    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         recognize(&state, audio, &hotwords, &readings, keywords_alpha)
     })
     .await;
@@ -681,15 +707,28 @@ async fn get_dict(State(st): State<Shared>, Path(name): Path<String>) -> Respons
         Ok(p) => p,
         Err((s, d)) => return fail(s, d),
     };
-    let _guard = st.dict_lock.lock().unwrap_or_else(|e| e.into_inner());
-    match read_dict(&path) {
-        Ok(d) => {
+    let Ok(slot) = st.dict_slots.clone().acquire_owned().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
+    let state = st.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _guard = state.dict_lock.lock().unwrap_or_else(|e| e.into_inner());
+        read_dict(&path)
+    })
+    .await;
+    match done {
+        Ok(Ok(d)) => {
             Json(json!({"store": d.store, "version": d.version, "data": d.data})).into_response()
         }
-        Err((s, d)) => {
+        Ok(Err((s, d))) => {
             log!("預かった辞書を読めませんでした: {name}.json");
             fail(s, d)
         }
+        Err(_) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored dictionary is broken",
+        ),
     }
 }
 
@@ -780,19 +819,32 @@ async fn put_dict(
         Ok(b) => b,
         Err(e) => return fail(e.status(), "Request too large"),
     };
-    let invalid = || fail(StatusCode::BAD_REQUEST, "Invalid dictionary");
-    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&raw) else {
-        return invalid();
+    let Ok(slot) = st.dict_slots.clone().acquire_owned().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
-    let (Some(version), Some(data @ Value::Object(_))) =
-        (body.get("version").and_then(as_version), body.get("data"))
-    else {
-        return invalid();
-    };
-    let data = clean_data(data, None);
-    match store_dict(&st, &name, &path, version, &data) {
-        Ok(v) => Json(v).into_response(),
-        Err((s, d)) => fail(s, d),
+    let state = st.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<Value, Failure> {
+        let _slot = slot;
+        let invalid = (StatusCode::BAD_REQUEST, "Invalid dictionary");
+        let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&raw) else {
+            return Err(invalid);
+        };
+        let (Some(version), Some(data @ Value::Object(_))) =
+            (body.get("version").and_then(as_version), body.get("data"))
+        else {
+            return Err(invalid);
+        };
+        let data = clean_data(data, None);
+        store_dict(&state, &name, &path, version, &data)
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err((s, d))) => fail(s, d),
+        Err(_) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not store the dictionary",
+        ),
     }
 }
 
@@ -902,11 +954,12 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
     let protected_terms = extract_clean_terms(obj.get("protected_terms"), 40);
     let extra = build_refine_extra(obj.get("hints"), chat_mode, left_context.as_deref());
 
-    let Ok(_slot) = st.refine_slots.acquire().await else {
+    let Ok(slot) = st.refine_slots.clone().acquire_owned().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let ai = st.cfg.ai.clone();
     let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let _slot = slot;
         let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, ai.timeout_sec)?
             .with_keep_alive(&ai.keep_alive);
         let res = refiner.refine_dictation_with_mode(&text, &mode, &extra)?;
@@ -985,11 +1038,12 @@ async fn suggest_vocabulary(
     if input.chars().count() > MAX_SUGGEST_INPUT_CHARS {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "Input too long");
     }
-    let Ok(_slot) = st.refine_slots.acquire().await else {
+    let Ok(slot) = st.refine_slots.clone().acquire_owned().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let ai = st.cfg.ai.clone();
     let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let _slot = slot;
         let timeout = ai.timeout_sec.max(45.0);
         let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, timeout)?
             .with_keep_alive(&ai.keep_alive);
@@ -1022,8 +1076,9 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
     let state: Shared = Arc::new(AppState {
         engine,
         server_id: new_id(),
-        transcribe_slots: Semaphore::new(limits.max_concurrent_transcribe),
-        refine_slots: Semaphore::new(limits.max_concurrent_refine),
+        transcribe_slots: Arc::new(Semaphore::new(limits.max_concurrent_transcribe)),
+        refine_slots: Arc::new(Semaphore::new(limits.max_concurrent_refine)),
+        dict_slots: Arc::new(Semaphore::new(4)),
         dict_lock: Mutex::new(()),
         cfg,
     });

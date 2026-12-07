@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use onseiman_core::http_util::read_json_limited;
 use onseiman_core::llm_refine::{
     strip_transcript_tags, wrap_transcript, LlmResult, REFINE_CORRECT_SYSTEM_PROMPT,
     REFINE_SYSTEM_PROMPT,
@@ -175,7 +176,7 @@ pub fn sign_in(root: &Path) -> Result<ChatGptStatus, String> {
     let url = format!("{AUTHORIZE_URL}?{}", encode_query(&params));
     open_auth_url(&url);
 
-    let query = wait_for_callback(&listener, Duration::from_secs(300))?;
+    let query = wait_for_callback(&listener, &state, port, Duration::from_secs(300))?;
     if query.get("state").map(String::as_str) != Some(state.as_str()) {
         return Err("サインインの応答が一致しません。もう一度お試しください".into());
     }
@@ -221,6 +222,7 @@ pub fn sign_in(root: &Path) -> Result<ChatGptStatus, String> {
 
 pub fn sign_out(root: &Path) -> Result<(), String> {
     let _g = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let stored_raw = std::fs::read_to_string(tokens_path(root)).ok();
     if let Some(t) = load_tokens(root) {
         let reg = load_registration(root);
         let endpoint = shared_agent()
@@ -228,7 +230,7 @@ pub fn sign_out(root: &Path) -> Result<(), String> {
             .timeout(Duration::from_secs(6))
             .call()
             .ok()
-            .and_then(|r| r.into_json::<serde_json::Value>().ok())
+            .and_then(|r| read_json_limited::<serde_json::Value>(r, 64 * 1024).ok())
             .and_then(|v| v["revocation_endpoint"].as_str().map(str::to_string));
         if let Some(url) = endpoint.filter(|u| u.starts_with("https://auth.openai.com/")) {
             let _ = shared_agent()
@@ -241,6 +243,10 @@ pub fn sign_out(root: &Path) -> Result<(), String> {
                 ]);
         }
     }
+    if let Some(ref raw) = stored_raw {
+        secret_store::delete(raw.trim());
+    }
+    secret_store::delete_for("chatgpt_tokens");
     match std::fs::remove_file(tokens_path(root)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -295,7 +301,8 @@ pub fn list_models(root: &Path) -> Result<Vec<String>, String> {
         .set("Authorization", &format!("Bearer {token}"))
         .call()
         .map_err(|e| format!("モデル一覧を取得できません: {e}"))?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    let v: serde_json::Value =
+        read_json_limited(resp, 2 * 1024 * 1024).map_err(|e| e.to_string())?;
     let mut out: Vec<String> = v["models"]
         .as_array()
         .into_iter()
@@ -405,7 +412,8 @@ fn call_responses_sse(
                 Ok(r) => r,
                 Err(e2) => match *e2 {
                     ureq::Error::Status(code, r) => {
-                        let v: serde_json::Value = r.into_json().unwrap_or_default();
+                        let v: serde_json::Value =
+                            read_json_limited(r, 64 * 1024).unwrap_or_default();
                         let err_code = v["error"]["code"].as_str().unwrap_or("");
                         return Err(explain_error(code, err_code));
                     }
@@ -413,7 +421,7 @@ fn call_responses_sse(
                 },
             },
             ureq::Error::Status(code, r) => {
-                let v: serde_json::Value = r.into_json().unwrap_or_default();
+                let v: serde_json::Value = read_json_limited(r, 64 * 1024).unwrap_or_default();
                 let err_code = v["error"]["code"].as_str().unwrap_or("");
                 return Err(explain_error(code, err_code));
             }
@@ -480,24 +488,62 @@ fn explain_error(http: u16, code: &str) -> String {
 
 fn wait_for_callback(
     listener: &TcpListener,
+    expected_state: &str,
+    port: u16,
     timeout: Duration,
 ) -> Result<HashMap<String, String>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
+    let host_ip = format!("127.0.0.1:{port}");
+    let host_local = format!("localhost:{port}");
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 stream.set_nonblocking(false).ok();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-                let mut line = String::new();
-                BufReader::new((&mut stream).take(8192))
-                    .read_line(&mut line)
-                    .ok();
-                let target = line.split_whitespace().nth(1).unwrap_or("");
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut reader = BufReader::new((&mut stream).take(8192));
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+
+                let mut host_hdr = String::new();
+                let mut fetch_mode = String::new();
+                loop {
+                    let mut hline = String::new();
+                    let n = reader.read_line(&mut hline).unwrap_or(0);
+                    if n == 0 || hline == "\r\n" || hline == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hline.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vt = v.trim();
+                        if kl == "host" {
+                            host_hdr = vt.to_ascii_lowercase();
+                        } else if kl == "sec-fetch-mode" {
+                            fetch_mode = vt.to_ascii_lowercase();
+                        }
+                    }
+                }
+                drop(reader);
+
                 if path != CALLBACK_PATH {
                     let _ = stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let host_ok = host_hdr == host_ip || host_hdr == host_local;
+                let mode_ok = fetch_mode.is_empty() || fetch_mode == "navigate";
+                let parsed = parse_query(query_str);
+                let state_ok = parsed.get("state").map(String::as_str) == Some(expected_state);
+                if method != "GET" || !host_ok || !mode_ok || !state_ok {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                     continue;
                 }
@@ -507,7 +553,7 @@ fn wait_for_callback(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                return Ok(parse_query(query));
+                return Ok(parsed);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() > deadline {
@@ -547,12 +593,12 @@ fn check_id_token(id_token: &str, client_id: &str, nonce: &str) -> Result<IdClai
         return Err("想定外のIDトークン署名方式です".into());
     }
     let kid = header.kid.ok_or("IDトークンの署名鍵IDがありません")?;
-    let jwks: serde_json::Value = shared_agent()
+    let jwks_resp = shared_agent()
         .get(JWKS_URL)
         .timeout(Duration::from_secs(15))
         .call()
-        .map_err(|e| format!("署名鍵を取得できません: {e}"))?
-        .into_json()
+        .map_err(|e| format!("署名鍵を取得できません: {e}"))?;
+    let jwks: serde_json::Value = read_json_limited(jwks_resp, 256 * 1024)
         .map_err(|e| format!("署名鍵を読めません: {e}"))?;
     let key = jwks["keys"]
         .as_array()
@@ -599,11 +645,10 @@ fn post_form<T: serde::de::DeserializeOwned>(form: &[(&str, &str)]) -> Result<T,
         .timeout(Duration::from_secs(15))
         .send_form(form)
     {
-        Ok(r) => r
-            .into_json()
+        Ok(r) => read_json_limited(r, 256 * 1024)
             .map_err(|e| format!("トークンの応答を読めません: {e}")),
         Err(ureq::Error::Status(code, r)) => {
-            let body: serde_json::Value = r.into_json().unwrap_or_default();
+            let body: serde_json::Value = read_json_limited(r, 64 * 1024).unwrap_or_default();
             Err(format!(
                 "トークンの取得に失敗しました（{code} {}）",
                 body["error"].as_str().unwrap_or("")
@@ -696,7 +741,9 @@ fn open_auth_url(url: &str) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let explorer = PathBuf::from(sys_root).join("explorer.exe");
+        let _ = std::process::Command::new(explorer).arg(url).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -739,5 +786,36 @@ mod tests {
     fn sse_stream_collects_deltas() {
         let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"明日\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"です。\"}\n\ndata: {\"type\":\"response.completed\"}\n";
         assert_eq!(read_sse_stream(sse.as_bytes()).unwrap(), "明日です。");
+    }
+
+    #[test]
+    fn wait_for_callback_ignores_invalid_state_and_accepts_valid_hit() {
+        use std::net::TcpStream;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            // 1. 不正 state のアクセスは 400 で弾かれ、待機が継続すること
+            let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req1 = format!(
+                "GET /auth/callback?state=wrong&code=bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            s1.write_all(req1.as_bytes()).unwrap();
+            let mut resp1 = String::new();
+            s1.read_to_string(&mut resp1).unwrap();
+            assert!(resp1.starts_with("HTTP/1.1 400"), "resp1={resp1}");
+
+            // 2. 正しい state のアクセスが 200 で受理されること
+            let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req2 = format!(
+                "GET /auth/callback?state=goodstate&code=okcode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Mode: navigate\r\n\r\n"
+            );
+            s2.write_all(req2.as_bytes()).unwrap();
+            let mut resp2 = String::new();
+            s2.read_to_string(&mut resp2).unwrap();
+            assert!(resp2.starts_with("HTTP/1.1 200"), "resp2={resp2}");
+        });
+        let query = wait_for_callback(&listener, "goodstate", port, Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(query.get("code").map(String::as_str), Some("okcode"));
     }
 }

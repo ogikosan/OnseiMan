@@ -1,19 +1,27 @@
 //! ユーザー辞書（優先語・置き換え・定型文・言いよどみ・標準の変換）。
 //! Python 版 `shared/dictionary.py` および文末の「。」削り（`client/app_context.py`）と同じ決まり。
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::dict_format::{
+    sanitize_single_line, sanitize_single_line_preserve_spaces, sanitize_snippet_body,
+    MAX_TEXT_CHARS, MAX_WORD_CHARS,
+};
 use crate::fillers::{FillerRemover, DEFAULT_FILLERS};
+use crate::http_util::{is_disallowed_windows_network_or_device_path, read_file_string_limited};
 use crate::kana::{is_hiragana, is_kana_only, replace_katakana_word, to_katakana};
+use crate::llm_refine::is_invisible_format_char;
 use crate::normalize::TextNormalizer;
 
 pub const MAX_HOTWORDS: usize = 40;
 const MAX_EXTERNAL_TSV_ENTRIES: usize = 10_000;
+const MAX_EXTERNAL_TSV_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DICT_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 /// 外部 TSV 辞書ファイルの読み込み状態。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -42,11 +50,21 @@ pub fn parse_tsv_entries(raw: &str) -> Vec<(String, String)> {
         }
         let src = c0.trim();
         let dst = c1.trim();
+        let has_bad_char = |s: &str| {
+            s.chars().any(|c| {
+                c.is_control()
+                    || (is_invisible_format_char(c) && c != '\u{200D}')
+                    || c == '\u{2028}'
+                    || c == '\u{2029}'
+            })
+        };
         if src.is_empty()
             || dst.is_empty()
             || src == dst
-            || src.chars().any(char::is_control)
-            || dst.chars().any(char::is_control)
+            || src.chars().count() > MAX_WORD_CHARS
+            || dst.chars().count() > MAX_WORD_CHARS
+            || has_bad_char(src)
+            || has_bad_char(dst)
         {
             continue;
         }
@@ -84,6 +102,8 @@ impl ReplaceRule {
 pub struct CustomDictionary {
     pub path: Option<PathBuf>,
     hotwords: Vec<String>,
+    external_hotwords: Vec<String>,
+    external_keys: HashSet<String>,
     replacements: Vec<(String, String)>,
     snippets: Vec<(String, String)>,
     rules: Vec<ReplaceRule>,
@@ -99,7 +119,7 @@ impl Default for CustomDictionary {
 
 impl CustomDictionary {
     pub fn load(path: &Path) -> Self {
-        let mut dict = if let Ok(raw) = fs::read_to_string(path) {
+        let mut dict = if let Ok(raw) = read_file_string_limited(path, MAX_DICT_JSON_BYTES) {
             let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             let val: Value =
                 serde_json::from_str(trimmed).unwrap_or_else(|_| Value::Object(Map::new()));
@@ -112,15 +132,17 @@ impl CustomDictionary {
     }
 
     /// `dict.json` に加えて外部 TSV 辞書（読み取り専用・非破壊）を統合して読み込む。
-    /// ユーザー本体の `dict.json` に既に登録されている読みは外部 TSV で上書きしない。
+    /// ユーザー本体の `dict.json` に既に登録されている読み・優先語は外部 TSV で上書き・押し出ししない。
     pub fn load_with_external_tsvs(
         path: &Path,
         external_paths: &[String],
     ) -> (Self, Vec<ExternalDictStatus>) {
         let mut dict = Self::load(path);
         let mut statuses = Vec::new();
-        let mut existing_keys: std::collections::HashSet<String> =
+        let mut existing_keys: HashSet<String> =
             dict.replacements.iter().map(|(k, _)| k.clone()).collect();
+        let mut existing_hotwords: HashSet<String> = dict.hotwords.iter().cloned().collect();
+        let mut ext_hotwords: Vec<String> = Vec::new();
         let mut added_any = false;
 
         for raw_p in external_paths.iter().take(32) {
@@ -128,16 +150,26 @@ impl CustomDictionary {
             if p_str.is_empty() {
                 continue;
             }
+            if is_disallowed_windows_network_or_device_path(p_str) {
+                statuses.push(ExternalDictStatus {
+                    path: p_str.to_string(),
+                    ok: false,
+                    entries: 0,
+                    error: "ネットワークパスやデバイスパスは読み込めません".to_string(),
+                });
+                continue;
+            }
             let p = Path::new(p_str);
-            match fs::read_to_string(p) {
+            match read_file_string_limited(p, MAX_EXTERNAL_TSV_BYTES) {
                 Ok(content) => {
                     let entries = parse_tsv_entries(&content);
                     let count = entries.len();
                     for (src, dst) in entries {
-                        if !dict.hotwords.iter().any(|h| h == &dst) {
-                            dict.hotwords.push(dst.clone());
+                        if existing_hotwords.insert(dst.clone()) {
+                            ext_hotwords.push(dst.clone());
                         }
                         if existing_keys.insert(src.clone()) {
+                            dict.external_keys.insert(src.clone());
                             dict.replacements.push((src, dst));
                             added_any = true;
                         }
@@ -150,14 +182,26 @@ impl CustomDictionary {
                     });
                 }
                 Err(e) => {
+                    let msg = match e.kind() {
+                        io::ErrorKind::NotFound => "ファイルが見つかりません",
+                        io::ErrorKind::PermissionDenied => "ファイルの読み取り権限がありません",
+                        io::ErrorKind::InvalidData => {
+                            "ファイルサイズ上限（2MB）超過または UTF-8 形式ではありません"
+                        }
+                        _ => "ファイルを読み込めませんでした",
+                    };
                     statuses.push(ExternalDictStatus {
                         path: p_str.to_string(),
                         ok: false,
                         entries: 0,
-                        error: e.to_string(),
+                        error: msg.to_string(),
                     });
                 }
             }
+        }
+        if !ext_hotwords.is_empty() {
+            // 外部 TSV の優先語は別枠に保持し、ユーザー dict.json の優先度・並び順を乱さない
+            dict.external_hotwords = ext_hotwords;
         }
         if added_any {
             dict.replacements
@@ -176,8 +220,8 @@ impl CustomDictionary {
                 a.iter()
                     .filter_map(|v| match v {
                         Value::String(s) => {
-                            let t = s.trim();
-                            (!t.is_empty()).then(|| t.to_string())
+                            let t = sanitize_single_line(s, MAX_WORD_CHARS);
+                            (!t.is_empty()).then_some(t)
                         }
                         _ => None,
                     })
@@ -190,8 +234,14 @@ impl CustomDictionary {
             .and_then(Value::as_object)
             .map(|m| {
                 m.iter()
-                    .filter(|(k, _)| !k.is_empty())
-                    .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                    .filter_map(|(k, v)| {
+                        let ck = sanitize_single_line(k, MAX_WORD_CHARS);
+                        let cv = sanitize_single_line_preserve_spaces(
+                            v.as_str().unwrap_or(""),
+                            MAX_TEXT_CHARS,
+                        );
+                        (!ck.is_empty()).then_some((ck, cv))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -203,16 +253,24 @@ impl CustomDictionary {
             .map(|m| {
                 m.iter()
                     .filter_map(|(k, v)| {
-                        let tk = k.trim();
-                        let tv = v.as_str().unwrap_or("");
-                        (!tk.is_empty() && !tv.is_empty()).then(|| (tk.to_string(), tv.to_string()))
+                        let tk = sanitize_single_line(k, MAX_WORD_CHARS);
+                        let tv = sanitize_snippet_body(v.as_str().unwrap_or(""), MAX_TEXT_CHARS);
+                        (!tk.is_empty() && !tv.trim().is_empty()).then_some((tk, tv))
                     })
                     .collect()
             })
             .unwrap_or_default();
 
         let filler_remover = match obj.and_then(|m| m.get("fillers")).and_then(Value::as_array) {
-            Some(arr) => FillerRemover::new(arr.iter().filter_map(Value::as_str)),
+            Some(arr) => {
+                let cleaned: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| sanitize_single_line(s, MAX_WORD_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                FillerRemover::new(cleaned)
+            }
             None => FillerRemover::new(DEFAULT_FILLERS.iter().copied()),
         };
 
@@ -232,6 +290,8 @@ impl CustomDictionary {
         Self {
             path: None,
             hotwords,
+            external_hotwords: Vec::new(),
+            external_keys: HashSet::new(),
             replacements,
             snippets,
             rules,
@@ -251,23 +311,46 @@ impl CustomDictionary {
     /// 音声認識へ渡す優先語（新しく登録したものから上限 `MAX_HOTWORDS` 件）。
     /// ひらがなだけ・1 文字の言葉は枠を使わない。
     pub fn active_hotwords(&self) -> Vec<String> {
-        let mut words: Vec<String> = Vec::new();
-        let iter = self
-            .hotwords
-            .iter()
-            .map(String::as_str)
-            .chain(self.replacements.iter().map(|(_, dst)| dst.as_str()));
-        for w in iter {
-            let w = w.trim();
+        let valid_hw = |raw: &str| -> Option<String> {
+            let w = raw.trim();
             if w.chars().count() < 2 || w.chars().all(|c| ('\u{3041}'..='\u{309F}').contains(&c)) {
-                continue;
+                return None;
             }
-            if !words.iter().any(|x| x == w) {
-                words.push(w.to_string());
+            Some(w.to_string())
+        };
+        // 元の優先順位（ユーザー hotwords < ユーザー replacements）を保ちつつ、外部 TSV でユーザー語が押し出されないようにする
+        let mut user_words: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for w in self.hotwords.iter().map(String::as_str).chain(
+            self.replacements
+                .iter()
+                .filter(|(k, _)| !self.external_keys.contains(k))
+                .map(|(_, dst)| dst.as_str()),
+        ) {
+            if let Some(clean) = valid_hw(w) {
+                if seen.insert(clean.clone()) {
+                    user_words.push(clean);
+                }
             }
         }
-        let start = words.len().saturating_sub(MAX_HOTWORDS);
-        words.split_off(start)
+        let user_start = user_words.len().saturating_sub(MAX_HOTWORDS);
+        let mut user_tail = user_words.split_off(user_start);
+        if user_tail.len() >= MAX_HOTWORDS || self.external_hotwords.is_empty() {
+            return user_tail;
+        }
+        let need_ext = MAX_HOTWORDS - user_tail.len();
+        let mut ext_words: Vec<String> = Vec::new();
+        for w in self.external_hotwords.iter().map(String::as_str) {
+            if let Some(clean) = valid_hw(w) {
+                if seen.insert(clean.clone()) {
+                    ext_words.push(clean);
+                }
+            }
+        }
+        let ext_start = ext_words.len().saturating_sub(need_ext);
+        let mut combined = ext_words.split_off(ext_start);
+        combined.append(&mut user_tail);
+        combined
     }
 
     pub fn hotwords_csv(&self) -> String {
@@ -425,13 +508,13 @@ mod tests {
     fn external_tsv_parses_and_respects_user_dict_priority() {
         let dir = tempfile::tempdir().unwrap();
         let dict_path = dir.path().join("dict.json");
-        fs::write(
+        std::fs::write(
             &dict_path,
             r#"{"replacements":{"おんせいまん":"OnseiMan-User"},"hotwords":["OnseiMan-User"]}"#,
         )
         .unwrap();
         let tsv_path = dir.path().join("team.tsv");
-        fs::write(
+        std::fs::write(
             &tsv_path,
             "\u{feff}# コメント行\nおんせいまん\tOnseiMan-TSV\nもずきー\tMozkey\n不正行\na\tb\tc\n",
         )
@@ -448,5 +531,47 @@ mod tests {
         assert_eq!(dict.apply_replacements("おんせいまん"), "OnseiMan-User");
         assert_eq!(dict.apply_replacements("モズキーを使う"), "Mozkeyを使う");
         assert!(dict.active_hotwords().iter().any(|w| w == "Mozkey"));
+    }
+
+    #[test]
+    fn active_hotwords_keeps_user_priority_with_many_external_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let dict_path = dir.path().join("dict.json");
+        std::fs::write(
+            &dict_path,
+            r#"{"replacements":{"ゆーざーおきかえ":"UserRep"},"hotwords":["UserHot"]}"#,
+        )
+        .unwrap();
+        let tsv_path = dir.path().join("many.tsv");
+        let tsv_body: String = (0..60)
+            .map(|i| format!("よみ{i}\tExtTerm{i}\n"))
+            .collect();
+        std::fs::write(&tsv_path, tsv_body).unwrap();
+
+        let (dict, _) = CustomDictionary::load_with_external_tsvs(
+            &dict_path,
+            &[tsv_path.to_string_lossy().into_owned()],
+        );
+        let hws = dict.active_hotwords();
+        assert_eq!(hws.len(), MAX_HOTWORDS);
+        assert!(hws.iter().any(|w| w == "UserHot"));
+        assert!(hws.iter().any(|w| w == "UserRep"));
+    }
+
+    #[test]
+    fn active_hotwords_without_external_tsv_prefers_replacements_over_oldest_hotwords() {
+        let mut hws = Vec::new();
+        for i in 0..45 {
+            hws.push(format!("Hot{i}"));
+        }
+        let val = serde_json::json!({
+            "hotwords": hws,
+            "replacements": { "おんせい": "RepTail" }
+        });
+        let dict = CustomDictionary::from_value(&val);
+        let active = dict.active_hotwords();
+        assert_eq!(active.len(), MAX_HOTWORDS);
+        assert_eq!(active.last().map(String::as_str), Some("RepTail"));
+        assert!(!active.iter().any(|w| w == "Hot0"));
     }
 }

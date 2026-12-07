@@ -130,6 +130,7 @@ pub struct PasteResult {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::mem::{size_of, zeroed};
     use std::ptr;
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -145,8 +146,8 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
         GetMessageW, GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
         RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage,
-        GWLP_USERDATA, HWND_MESSAGE, MSG, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
-        WM_RENDERFORMAT, WM_TIMER, WM_USER, WNDCLASSEXW,
+        GWLP_USERDATA, HWND_MESSAGE, MSG, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD,
+        WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER, WM_USER, WNDCLASSEXW,
     };
 
     const MENU_MASK_VK: u16 = 0xE8;
@@ -219,16 +220,15 @@ mod imp {
     struct WorkerCtx {
         text: String,
         restore_clipboard: bool,
-        snapshot: Option<clipboard::ClipboardSnapshot>,
+        snapshot: RefCell<Option<clipboard::ClipboardSnapshot>>,
         state: Arc<Mutex<tx::TxState>>,
-        finished: bool,
+        finished: Cell<bool>,
     }
 
-    unsafe fn finish_and_quit(hwnd: HWND, ctx: &mut WorkerCtx, reason: &'static str) {
-        if ctx.finished {
+    unsafe fn finish_and_quit(hwnd: HWND, ctx: &WorkerCtx, reason: &'static str) {
+        if ctx.finished.replace(true) {
             return;
         }
-        ctx.finished = true;
         KillTimer(hwnd, TIMER_ID);
 
         let (ownership_lost, pre_rendered) = ctx
@@ -238,9 +238,11 @@ mod imp {
             .unwrap_or((false, false));
         let still_owner = !ownership_lost && GetClipboardOwner() == hwnd;
 
+        // Win32 再入（EmptyClipboard -> WM_DESTROYCLIPBOARD 等）で RefCell を借用したままにしない
+        let snap_opt = ctx.snapshot.borrow_mut().take();
         if still_owner {
             if ctx.restore_clipboard {
-                if let Some(snap) = ctx.snapshot.take() {
+                if let Some(snap) = snap_opt {
                     let restored = snap.restore_with_hwnd(hwnd, None, None);
                     if !restored {
                         let cleared = clipboard::clear_with_hwnd(hwnd);
@@ -267,6 +269,7 @@ mod imp {
             ));
         }
 
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
         PostQuitMessage(0);
     }
@@ -277,11 +280,16 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WorkerCtx;
+        if msg == WM_DESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
+            return 0;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WorkerCtx;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let ctx = &mut *ptr;
+        let ctx = &*ptr;
         match msg {
             WM_RENDERFORMAT => {
                 if (wparam as u32) == CF_UNICODETEXT {
@@ -297,18 +305,22 @@ mod imp {
                 0
             }
             WM_RENDERALLFORMATS => {
-                if !ctx.finished && !ctx.restore_clipboard {
+                if !ctx.finished.get() && !ctx.restore_clipboard {
                     let _ = clipboard::render_all_formats_for(hwnd, &ctx.text);
                 }
                 0
             }
             WM_DESTROYCLIPBOARD => {
-                if !ctx.finished {
+                if !ctx.finished.get() {
                     if let Ok(mut st) = ctx.state.lock() {
                         st.ownership_lost = true;
                     }
                     finish_and_quit(hwnd, ctx, "destroy_clipboard");
                 }
+                0
+            }
+            WM_CLOSE => {
+                finish_and_quit(hwnd, ctx, "close");
                 0
             }
             WM_FLUSH_TX => {
@@ -410,9 +422,9 @@ mod imp {
                 let ctx = Box::new(WorkerCtx {
                     text: text_owned,
                     restore_clipboard,
-                    snapshot,
+                    snapshot: RefCell::new(snapshot),
                     state: state_worker,
-                    finished: false,
+                    finished: Cell::new(false),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 // WM_RENDERFORMAT / WM_DESTROYCLIPBOARD を取りこぼさないよう、クリップボード登録前に設定する
@@ -436,17 +448,16 @@ mod imp {
                 }
 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let mut boxed = Box::from_raw(ctx_ptr);
-                if !boxed.finished {
-                    boxed.finished = true;
-                    if restore_clipboard && GetClipboardOwner() == hwnd {
-                        if let Some(snap) = boxed.snapshot.take() {
-                            if !snap.restore_with_hwnd(hwnd, None, None) {
-                                let _ = clipboard::clear_with_hwnd(hwnd);
-                            }
-                        } else {
+                let boxed = Box::from_raw(ctx_ptr);
+                if !boxed.finished.replace(true) && restore_clipboard && GetClipboardOwner() == hwnd
+                {
+                    let snap_opt = boxed.snapshot.borrow_mut().take();
+                    if let Some(snap) = snap_opt {
+                        if !snap.restore_with_hwnd(hwnd, None, None) {
                             let _ = clipboard::clear_with_hwnd(hwnd);
                         }
+                    } else {
+                        let _ = clipboard::clear_with_hwnd(hwnd);
                     }
                 }
             })

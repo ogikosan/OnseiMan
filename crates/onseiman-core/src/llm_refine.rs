@@ -172,7 +172,7 @@ pub fn strip_ansi_sequences(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn is_invisible_format_char(c: char) -> bool {
+pub fn is_invisible_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -502,8 +502,7 @@ impl LlmRefiner {
             req = req.set(k, v);
         }
         match req.call() {
-            Ok(resp) => resp
-                .into_json::<Value>()
+            Ok(resp) => crate::http_util::read_json_limited::<Value>(resp, 4 * 1024 * 1024)
                 .map_err(|e| format!("AI の返事を読めませんでした: {e}")),
             Err(ureq::Error::Status(code, resp)) => Err(http_error(code, resp, &self.api_key)),
             Err(ureq::Error::Transport(e)) => Err(format!(
@@ -527,8 +526,7 @@ impl LlmRefiner {
             req = req.set(k, v);
         }
         match req.send_json(payload) {
-            Ok(resp) => resp
-                .into_json::<Value>()
+            Ok(resp) => crate::http_util::read_json_limited::<Value>(resp, 4 * 1024 * 1024)
                 .map_err(|e| format!("AI の返事を読めませんでした: {e}")),
             Err(ureq::Error::Status(code, resp)) => Err(http_error(code, resp, &self.api_key)),
             Err(ureq::Error::Transport(e)) => Err(format!(
@@ -848,7 +846,7 @@ impl LlmRefiner {
 }
 
 fn http_error(code: u16, resp: ureq::Response, api_key: &str) -> String {
-    let raw = resp.into_string().unwrap_or_default();
+    let raw = crate::http_util::read_string_limited(resp, 64 * 1024).unwrap_or_default();
     let mut detail = serde_json::from_str::<Value>(&raw)
         .ok()
         .and_then(|v| {

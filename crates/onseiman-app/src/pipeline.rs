@@ -1,7 +1,9 @@
 //! 認識後のテキスト整形パイプライン（言いよどみ・辞書・正規化・スニペット・音声コマンド・AI 仕上げ）。
 
 use onseiman_core::config::ClientConfig;
+use onseiman_core::dict_format::sanitize_single_line;
 use onseiman_core::dictionary::{strip_trailing_period, CustomDictionary};
+use onseiman_core::http_util::{read_json_limited, read_string_limited};
 use onseiman_core::llm_refine::{
     build_left_context_instruction, guard_llm_output, LlmGuardOptions, LlmRefiner,
 };
@@ -45,13 +47,55 @@ fn is_chat_app(app: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
+const TERMINAL_APPS: &[&str] = &[
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "wt.exe",
+    "wezterm-gui.exe",
+    "alacritty.exe",
+    "mintty.exe",
+    "hyper.exe",
+    "tabby.exe",
+    "kitty.exe",
+    "terminal",
+    "iterm2",
+];
+
+fn is_terminal_app(app: Option<&str>) -> bool {
+    app.map(|a| {
+        let lower = a.to_ascii_lowercase();
+        TERMINAL_APPS.iter().any(|&t| t == lower)
+    })
+    .unwrap_or(false)
+}
+
+fn flatten_newlines_for_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for ch in s.replace("\r\n", "\n").chars() {
+        if ch == '\n' || ch == '\r' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = ch == ' ';
+        }
+    }
+    out.trim_end().to_string()
+}
+
 /// 辞書から AI 整形時に優先したい固有名詞・用語の一覧を集める。
 pub fn collect_llm_hint_terms(dict: &CustomDictionary) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for w in dict.active_hotwords() {
-        let clean: String = w.chars().filter(|c| !c.is_control()).collect();
-        let t = clean.trim().to_string();
-        if !t.is_empty() && !terms.contains(&t) {
+        let t = sanitize_single_line(&w, 60);
+        if !t.is_empty() && seen.insert(t.clone()) {
             terms.push(t);
         }
         if terms.len() >= 40 {
@@ -59,9 +103,8 @@ pub fn collect_llm_hint_terms(dict: &CustomDictionary) -> Vec<String> {
         }
     }
     for (_, v) in dict.replacements() {
-        let clean: String = v.chars().filter(|c| !c.is_control()).collect();
-        let t = clean.trim().to_string();
-        if !t.is_empty() && !terms.contains(&t) {
+        let t = sanitize_single_line(v, 60);
+        if !t.is_empty() && seen.insert(t.clone()) {
             terms.push(t);
         }
         if terms.len() >= 60 {
@@ -179,8 +222,7 @@ pub fn refine_via_server(
     }
     match agent.post(&url).send_json(payload) {
         Ok(resp) => {
-            let data: serde_json::Value = resp
-                .into_json()
+            let data: serde_json::Value = read_json_limited(resp, 1024 * 1024)
                 .map_err(|e| format!("認識サーバー AI の返事を読めませんでした: {e}"))?;
             let out = data["text"].as_str().unwrap_or("").trim().to_string();
             let model = data["model"].as_str().unwrap_or("").to_string();
@@ -200,7 +242,7 @@ pub fn refine_via_server(
                 .into(),
         ),
         Err(ureq::Error::Status(code, resp)) => {
-            let raw = resp.into_string().unwrap_or_default();
+            let raw = read_string_limited(resp, 64 * 1024).unwrap_or_default();
             let detail = serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
                 .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(String::from))
@@ -264,8 +306,7 @@ pub fn suggest_vocabulary_via_server_list(
             .send_json(serde_json::json!({ "input": input }))
         {
             Ok(resp) => {
-                let data: serde_json::Value = resp
-                    .into_json()
+                let data: serde_json::Value = read_json_limited(resp, 2 * 1024 * 1024)
                     .map_err(|e| format!("認識サーバーの返事を読めませんでした: {e}"))?;
                 let content = data["content"].as_str().unwrap_or("").to_string();
                 if !content.trim().is_empty() {
@@ -383,7 +424,7 @@ pub fn format_utterance_with_hooks(
         text = strip_trailing_period(&text);
     }
 
-    let pre_llm_text = text.clone();
+    let mut pre_llm_text = text.clone();
     let effective_provider = if cfg.llm_provider == "ollama" {
         if cfg.uses_servers() {
             "server"
@@ -516,6 +557,15 @@ pub fn format_utterance_with_hooks(
         }
     }
 
+    if is_terminal_app(target_app) {
+        if pre_llm_text.contains(['\n', '\r']) {
+            pre_llm_text = flatten_newlines_for_terminal(&pre_llm_text);
+        }
+        if text.contains(['\n', '\r']) {
+            text = flatten_newlines_for_terminal(&text);
+        }
+    }
+
     FormatOutput {
         text,
         pre_llm_text,
@@ -543,6 +593,27 @@ mod tests {
         let out = format_utterance("えーとおんせいまんです。", &cfg, &dict, false);
         assert_eq!(out.text, "OnseiManです");
         assert!(!out.used_llm);
+    }
+
+    #[test]
+    fn snippet_newlines_are_flattened_only_for_terminal_apps() {
+        let cfg = ClientConfig::default();
+        let dict = CustomDictionary::from_value(&json!({
+            "snippets": { "テスト": "echo first\necho second" }
+        }));
+        let notepad = format_utterance_full("テスト", &cfg, &dict, false, None, Some("notepad.exe"));
+        assert_eq!(notepad.text, "echo first\necho second");
+
+        let wt = format_utterance_full(
+            "テスト",
+            &cfg,
+            &dict,
+            false,
+            None,
+            Some("WindowsTerminal.exe"),
+        );
+        assert_eq!(wt.text, "echo first echo second");
+        assert_eq!(wt.pre_llm_text, "echo first echo second");
     }
 
     #[test]

@@ -9,17 +9,24 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use onseiman_core::config::ClientConfig;
-use onseiman_core::dict_format::valid_name;
+use onseiman_core::dict_format::{
+    sanitize_single_line, sanitize_single_line_preserve_spaces, sanitize_snippet_body, valid_name,
+    MAX_TEXT_CHARS, MAX_WORD_CHARS,
+};
 use onseiman_core::dictionary::{CustomDictionary, ExternalDictStatus};
 use onseiman_core::fillers::DEFAULT_FILLERS;
 use onseiman_core::history::HistoryStore;
+use onseiman_core::http_util::{
+    is_disallowed_windows_device_path, is_disallowed_windows_network_or_device_path,
+    read_file_string_limited, read_json_limited,
+};
 use onseiman_core::learner::{CandidateStore, LearningCandidate};
 use onseiman_core::llm_refine::{LlmRefiner, TEST_TEXT};
 use onseiman_core::normalize::BUILTIN_TERMS;
@@ -30,7 +37,7 @@ use onseiman_core::vocab_suggest::{
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
-use onseiman_platform::paste::{paste_text, send_undo_shortcut};
+use onseiman_platform::paste::{capture_paste_target, paste_text, send_undo_shortcut};
 use onseiman_platform::recorder::{
     close_warm_mic, list_input_devices, set_mic_gain_db, warm_mic_with_preroll,
 };
@@ -59,12 +66,27 @@ fn write_json_obj(path: &FsPath, obj: &Map<String, Value>) -> Result<(), String>
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd).expect("CSPRNG failed");
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dict.json");
+    let tmp = path.with_file_name(format!("{fname}.{hex}.tmp"));
     let text = serde_json::to_string_pretty(&Value::Object(obj.clone()))
         .map_err(|e| e.to_string())?
         + "\n";
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 use crate::chatgpt_auth;
@@ -143,15 +165,63 @@ impl LastPasteRecord {
     }
 }
 
+const AUTH_TOKEN_HEADER: &str = "x-onseiman-token";
+
+fn session_cookie_name(port: u16) -> String {
+    format!("onseiman_session_{port}")
+}
+
+fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("CSPRNG failed");
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn has_valid_session_cookie(req: &Request, port: u16, expected_token: &str) -> bool {
+    let want_name = session_cookie_name(port);
+    for val in req.headers().get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == want_name && ct_eq(v.trim(), expected_token) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub struct AppContext {
     pub root_dir: PathBuf,
     pub web_dir: PathBuf,
     pub config_path: PathBuf,
     pub dict_path: PathBuf,
     pub audio_dir: PathBuf,
+    pub auth_token: String,
     pub port: Mutex<u16>,
     pub config: Mutex<ClientConfig>,
     pub dict: Mutex<CustomDictionary>,
+    pub dict_io: Mutex<()>,
     pub external_dict_statuses: Mutex<Vec<ExternalDictStatus>>,
     pub history: Mutex<HistoryStore>,
     pub candidates: Mutex<CandidateStore>,
@@ -184,9 +254,11 @@ impl AppContext {
             config_path,
             dict_path,
             audio_dir,
+            auth_token: generate_auth_token(),
             port: Mutex::new(18765),
             config: Mutex::new(cfg),
             dict: Mutex::new(dict),
+            dict_io: Mutex::new(()),
             external_dict_statuses: Mutex::new(ext_statuses),
             history: Mutex::new(history),
             candidates: Mutex::new(candidates),
@@ -230,6 +302,14 @@ impl AppContext {
 
 /// 直前の AI 整形結果を 1 アクションで「AI 整形前の文」に差し戻す（Ctrl+Z → 原文再貼り付け＋学習ロールバック）。
 pub fn revert_last_ai_paste(ctx: &AppContext) -> Result<String, String> {
+    revert_last_ai_paste_checked(ctx, true)
+}
+
+pub fn revert_last_ai_paste_checked(
+    ctx: &AppContext,
+    require_same_foreground: bool,
+) -> Result<String, String> {
+    let current_fg = capture_paste_target();
     let rec = {
         let mut guard = ctx
             .last_paste
@@ -241,6 +321,16 @@ pub fn revert_last_ai_paste(ctx: &AppContext) -> Result<String, String> {
         if !r.can_revert_ai() {
             return Err(
                 "差し戻せる直前の AI 整形結果がありません（2 分以内かつ AI 整形時のみ有効）".into(),
+            );
+        }
+        if require_same_foreground
+            && r.target_hwnd != 0
+            && current_fg != 0
+            && current_fg != r.target_hwnd
+        {
+            return Err(
+                "貼り付け先のウィンドウが変わったため、誤入力防止のため差し戻しを中止しました"
+                    .into(),
             );
         }
         r.used_llm = false;
@@ -340,11 +430,41 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/chatgpt/status", get(get_chatgpt_status))
         .route("/api/chatgpt/signin", post(post_chatgpt_signin))
         .route("/api/chatgpt/signout", post(post_chatgpt_signout))
+        .route("/auth", get(get_auth_bootstrap))
         .route("/", get(get_index))
         .route("/{*path}", get(get_static))
         .layer(DefaultBodyLimit::max(2_000_000))
         .layer(middleware::from_fn_with_state(ctx.clone(), security_guard))
         .with_state(ctx)
+}
+
+async fn get_auth_bootstrap(
+    State(ctx): State<Arc<AppContext>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let token = params.get("token").map(String::as_str).unwrap_or("");
+    if !ct_eq(token, &ctx.auth_token) {
+        return with_security_headers(StatusCode::FORBIDDEN.into_response());
+    }
+    let tab = match params.get("tab").map(String::as_str).unwrap_or("") {
+        "history" => "/#history",
+        "dict" => "/#dict",
+        "settings" => "/#settings",
+        "help" => "/#help",
+        _ => "/",
+    };
+    let mut resp = Redirect::to(tab).into_response();
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/",
+        session_cookie_name(ctx.port()),
+        ctx.auth_token
+    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 fn host_allowed(host: &str, port: u16) -> bool {
@@ -391,6 +511,19 @@ async fn security_guard(State(ctx): State<Arc<AppContext>>, req: Request, next: 
 
     if !host_allowed(host, port) || !fetch_site_allowed(site) {
         return with_security_headers(StatusCode::FORBIDDEN.into_response());
+    }
+
+    // すべての /api/* は起動時シークレット（HttpOnly Cookie または X-OnseiMan-Token）を必須にする
+    if req.uri().path().starts_with("/api/") {
+        let hdr_ok = req
+            .headers()
+            .get(AUTH_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| ct_eq(v.trim(), &ctx.auth_token));
+        let cookie_ok = has_valid_session_cookie(&req, port, &ctx.auth_token);
+        if !hdr_ok && !cookie_ok {
+            return with_security_headers(StatusCode::UNAUTHORIZED.into_response());
+        }
     }
 
     if req.method() == Method::POST {
@@ -1053,18 +1186,14 @@ async fn post_copy(Json(body): Json<Value>) -> Response {
 }
 
 async fn post_quick_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
-    let src = body
-        .get("src")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let dst = body
-        .get("dst")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let src = sanitize_single_line(
+        body.get("src").and_then(|v| v.as_str()).unwrap_or(""),
+        MAX_WORD_CHARS,
+    );
+    let dst = sanitize_single_line(
+        body.get("dst").and_then(|v| v.as_str()).unwrap_or(""),
+        MAX_TEXT_CHARS,
+    );
     let also_hw = body
         .get("also_hotword")
         .and_then(|v| v.as_bool())
@@ -1075,24 +1204,28 @@ async fn post_quick_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Va
             json!({ "ok": false, "error": "誤認識語と正しい言葉を入力してください" }),
         );
     }
-    let mut data = read_json_obj(&ctx.dict_path);
-    let reps = data
-        .entry("replacements".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Some(m) = reps.as_object_mut() {
-        m.insert(src, Value::String(dst.clone()));
-    }
-    if also_hw {
-        let hws = data
-            .entry("hotwords".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(a) = hws.as_array_mut() {
-            if !a.iter().any(|v| v.as_str() == Some(dst.as_str())) {
-                a.push(Value::String(dst));
+    let write_res = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = read_json_obj(&ctx.dict_path);
+        let reps = data
+            .entry("replacements".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(m) = reps.as_object_mut() {
+            m.insert(src, Value::String(dst.clone()));
+        }
+        if also_hw {
+            let hws = data
+                .entry("hotwords".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(a) = hws.as_array_mut() {
+                if !a.iter().any(|v| v.as_str() == Some(dst.as_str())) {
+                    a.push(Value::String(dst));
+                }
             }
         }
-    }
-    if let Err(e) = write_json_obj(&ctx.dict_path, &data) {
+        write_json_obj(&ctx.dict_path, &data)
+    };
+    if let Err(e) = write_res {
         return json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": e }),
@@ -1103,43 +1236,49 @@ async fn post_quick_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Va
 }
 
 async fn post_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
-    let mut data = read_json_obj(&ctx.dict_path);
-    if let Some(obj) = body.get("replacements").and_then(|v| v.as_object()) {
-        let mut clean = Map::new();
-        for (k, v) in obj {
-            let k = k.trim();
-            if !k.is_empty() {
-                clean.insert(
-                    k.to_string(),
-                    Value::String(v.as_str().unwrap_or("").to_string()),
-                );
+    let write_res = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = read_json_obj(&ctx.dict_path);
+        if let Some(obj) = body.get("replacements").and_then(|v| v.as_object()) {
+            let mut clean = Map::new();
+            for (k, v) in obj {
+                let ck = sanitize_single_line(k, MAX_WORD_CHARS);
+                if !ck.is_empty() {
+                    let cv = sanitize_single_line_preserve_spaces(
+                        v.as_str().unwrap_or(""),
+                        MAX_TEXT_CHARS,
+                    );
+                    clean.insert(ck, Value::String(cv));
+                }
+            }
+            data.insert("replacements".to_string(), Value::Object(clean));
+        }
+        if let Some(obj) = body.get("snippets").and_then(|v| v.as_object()) {
+            let mut clean = Map::new();
+            for (k, v) in obj {
+                let ck = sanitize_single_line(k, MAX_WORD_CHARS);
+                let cv = sanitize_snippet_body(v.as_str().unwrap_or(""), MAX_TEXT_CHARS);
+                if !ck.is_empty() && !cv.trim().is_empty() {
+                    clean.insert(ck, Value::String(cv));
+                }
+            }
+            data.insert("snippets".to_string(), Value::Object(clean));
+        }
+        for key in ["hotwords", "fillers", "builtin_off"] {
+            if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+                let clean: Vec<Value> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| sanitize_single_line(s, MAX_WORD_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .map(Value::String)
+                    .collect();
+                data.insert(key.to_string(), Value::Array(clean));
             }
         }
-        data.insert("replacements".to_string(), Value::Object(clean));
-    }
-    if let Some(obj) = body.get("snippets").and_then(|v| v.as_object()) {
-        let mut clean = Map::new();
-        for (k, v) in obj {
-            let k = k.trim();
-            let vs = v.as_str().unwrap_or("");
-            if !k.is_empty() && !vs.is_empty() {
-                clean.insert(k.to_string(), Value::String(vs.to_string()));
-            }
-        }
-        data.insert("snippets".to_string(), Value::Object(clean));
-    }
-    for key in ["hotwords", "fillers", "builtin_off"] {
-        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
-            let clean: Vec<Value> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .collect();
-            data.insert(key.to_string(), Value::Array(clean));
-        }
-    }
-    if let Err(e) = write_json_obj(&ctx.dict_path, &data) {
+        write_json_obj(&ctx.dict_path, &data)
+    };
+    if let Err(e) = write_res {
         return json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": e }),
@@ -1424,6 +1563,12 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
                 json!({ "ok": false, "error": "辞書の名前は、英数字と - _ で 32 文字までにしてください" }),
             );
         }
+        if !folder.is_empty() && is_disallowed_windows_device_path(&folder) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "共有フォルダにデバイスパスは指定できません" }),
+            );
+        }
         cfg.dict_share = share;
         cfg.dict_share_folder = folder;
         cfg.dict_share_name = name;
@@ -1466,6 +1611,15 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
                 .collect(),
             _ => Vec::new(),
         };
+        if paths
+            .iter()
+            .any(|p| is_disallowed_windows_network_or_device_path(p))
+        {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "外部辞書にネットワークパスやデバイスパスは指定できません" }),
+            );
+        }
         cfg.external_dict_paths = paths;
     }
     cfg.llm_model = body
@@ -1499,7 +1653,10 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            cfg.llm_api_keys.remove(&llm_provider);
+            if let Some(prev) = cfg.llm_api_keys.remove(&llm_provider) {
+                secret_store::delete(&prev);
+            }
+            secret_store::delete_for(&llm_provider);
         }
     }
 
@@ -1910,25 +2067,34 @@ async fn post_retry(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>)
 
 /// 自動学習で昇格した `(src, dst)` を `dict.json` の `replacements` / `hotwords` に登録して再読込する。
 pub fn add_replacement_to_dict(ctx: &AppContext, src: &str, dst: &str) {
-    if src.is_empty() || dst.is_empty() {
+    let clean_src = sanitize_single_line(src, MAX_WORD_CHARS);
+    let clean_dst = sanitize_single_line_preserve_spaces(dst, MAX_TEXT_CHARS);
+    if clean_src.is_empty() || clean_dst.is_empty() {
         return;
     }
-    let mut data = read_json_obj(&ctx.dict_path);
-    let rep = data
-        .entry("replacements".to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if let Some(m) = rep.as_object_mut() {
-        m.insert(src.to_string(), Value::String(dst.to_string()));
-    }
-    let hw = data
-        .entry("hotwords".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(arr) = hw.as_array_mut() {
-        if !arr.iter().any(|v| v.as_str() == Some(dst)) {
-            arr.push(Value::String(dst.to_string()));
+    let hw_word = sanitize_single_line(&clean_dst, MAX_WORD_CHARS);
+    let wrote = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = read_json_obj(&ctx.dict_path);
+        let rep = data
+            .entry("replacements".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(m) = rep.as_object_mut() {
+            m.insert(clean_src, Value::String(clean_dst));
         }
-    }
-    if write_json_obj(&ctx.dict_path, &data).is_ok() {
+        if !hw_word.is_empty() {
+            let hw = data
+                .entry("hotwords".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = hw.as_array_mut() {
+                if !arr.iter().any(|v| v.as_str() == Some(hw_word.as_str())) {
+                    arr.push(Value::String(hw_word));
+                }
+            }
+        }
+        write_json_obj(&ctx.dict_path, &data).is_ok()
+    };
+    if wrote {
         ctx.reload_dict();
     }
 }
@@ -2105,54 +2271,63 @@ async fn post_suggest_vocabulary_apply(
         }
     };
 
-    let mut data = read_json_obj(&ctx.dict_path);
-    let mut applied = 0usize;
-    for item in items {
-        let written = item.written.trim().to_string();
-        if written.is_empty() {
-            continue;
-        }
-        if let Some(old) = item
-            .replaces
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != written)
-        {
-            if let Some(arr) = data.get_mut("hotwords").and_then(Value::as_array_mut) {
-                arr.retain(|v| v.as_str() != Some(old));
+    let (applied, write_res) = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = read_json_obj(&ctx.dict_path);
+        let mut applied = 0usize;
+        for item in items {
+            let written = sanitize_single_line(&item.written, MAX_WORD_CHARS);
+            if written.is_empty() {
+                continue;
             }
-            if let Some(reps) = data.get_mut("replacements").and_then(Value::as_object_mut) {
-                for v in reps.values_mut() {
-                    if v.as_str() == Some(old) {
-                        *v = Value::String(written.clone());
+            if let Some(old) = item
+                .replaces
+                .as_deref()
+                .map(|s| sanitize_single_line(s, MAX_WORD_CHARS))
+                .filter(|s| !s.is_empty() && *s != written)
+            {
+                if let Some(arr) = data.get_mut("hotwords").and_then(Value::as_array_mut) {
+                    arr.retain(|v| v.as_str() != Some(old.as_str()));
+                }
+                if let Some(reps) = data.get_mut("replacements").and_then(Value::as_object_mut) {
+                    for v in reps.values_mut() {
+                        if v.as_str() == Some(old.as_str()) {
+                            *v = Value::String(written.clone());
+                        }
                     }
                 }
             }
-        }
-        let hws = data
-            .entry("hotwords".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(arr) = hws.as_array_mut() {
-            if !arr.iter().any(|v| v.as_str() == Some(written.as_str())) {
-                arr.push(Value::String(written.clone()));
-            }
-        }
-        let reps = data
-            .entry("replacements".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(m) = reps.as_object_mut() {
-            for src in item.readings.iter().chain(item.heard.iter()) {
-                let s = src.trim();
-                if !s.is_empty() && s != written {
-                    m.insert(s.to_string(), Value::String(written.clone()));
+            let hws = data
+                .entry("hotwords".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = hws.as_array_mut() {
+                if !arr.iter().any(|v| v.as_str() == Some(written.as_str())) {
+                    arr.push(Value::String(written.clone()));
                 }
             }
+            let reps = data
+                .entry("replacements".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(m) = reps.as_object_mut() {
+                for src in item.readings.iter().chain(item.heard.iter()) {
+                    let s = sanitize_single_line(src, MAX_WORD_CHARS);
+                    if !s.is_empty() && s != written {
+                        m.insert(s, Value::String(written.clone()));
+                    }
+                }
+            }
+            applied += 1;
         }
-        applied += 1;
-    }
+        let res = if applied > 0 {
+            write_json_obj(&ctx.dict_path, &data)
+        } else {
+            Ok(())
+        };
+        (applied, res)
+    };
 
     if applied > 0 {
-        if let Err(e) = write_json_obj(&ctx.dict_path, &data) {
+        if let Err(e) = write_res {
             return json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "ok": false, "error": e }),
@@ -2165,7 +2340,7 @@ async fn post_suggest_vocabulary_apply(
 
 async fn post_revert_last_ai(State(ctx): State<Arc<AppContext>>) -> Response {
     let c = Arc::clone(&ctx);
-    match tokio::task::spawn_blocking(move || revert_last_ai_paste(&c)).await {
+    match tokio::task::spawn_blocking(move || revert_last_ai_paste_checked(&c, false)).await {
         Ok(Ok(text)) => json_no_store(StatusCode::OK, json!({ "ok": true, "text": text })),
         Ok(Err(e)) => json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
         Err(e) => json_no_store(
@@ -2189,37 +2364,32 @@ async fn post_candidates_approve(
     State(ctx): State<Arc<AppContext>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let src = body
-        .get("src")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let dst = body
-        .get("dst")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let raw_src = body.get("src").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let raw_dst = body.get("dst").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let src = sanitize_single_line(&raw_src, MAX_WORD_CHARS);
+    let dst = sanitize_single_line(&raw_dst, MAX_WORD_CHARS);
     if !src.is_empty() && !dst.is_empty() {
-        let mut data = read_json_obj(&ctx.dict_path);
-        let reps = data
-            .entry("replacements".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(m) = reps.as_object_mut() {
-            m.insert(src.clone(), Value::String(dst.clone()));
-        }
-        let hws = data
-            .entry("hotwords".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(a) = hws.as_array_mut() {
-            if !a.iter().any(|v| v.as_str() == Some(dst.as_str())) {
-                a.push(Value::String(dst.clone()));
+        {
+            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+            let mut data = read_json_obj(&ctx.dict_path);
+            let reps = data
+                .entry("replacements".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(m) = reps.as_object_mut() {
+                m.insert(src.clone(), Value::String(dst.clone()));
             }
+            let hws = data
+                .entry("hotwords".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(a) = hws.as_array_mut() {
+                if !a.iter().any(|v| v.as_str() == Some(dst.as_str())) {
+                    a.push(Value::String(dst.clone()));
+                }
+            }
+            let _ = write_json_obj(&ctx.dict_path, &data);
         }
-        let _ = write_json_obj(&ctx.dict_path, &data);
         ctx.reload_dict();
-        ctx.candidates.lock().unwrap().approve(&src, &dst);
+        ctx.candidates.lock().unwrap().approve(&raw_src, &raw_dst);
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
@@ -2382,8 +2552,11 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
     } else {
         "shared".to_string()
     };
-    let local_val = Value::Object(read_json_obj(&ctx.dict_path));
-    let local_clean = clean_data(&local_val, None);
+    let local_snapshot = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let local_val = Value::Object(read_json_obj(&ctx.dict_path));
+        clean_data(&local_val, None)
+    };
 
     let base_path = dict_sync_base_path(ctx);
     let base_val = std::fs::read_to_string(&base_path)
@@ -2413,54 +2586,69 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
                 .timeout(std::time::Duration::from_secs(10))
                 .redirects(0)
                 .build();
-            let get_resp: Value = agent
+            let get_http = agent
                 .get(&url)
                 .call()
-                .map_err(|e| format!("認識役につながりませんでした: {e}"))?
-                .into_json()
+                .map_err(|e| format!("認識役につながりませんでした: {e}"))?;
+            let get_resp: Value = read_json_limited(get_http, 4 * 1024 * 1024)
                 .map_err(|e| format!("辞書の読み取りに失敗しました: {e}"))?;
             let remote_ver = get_resp.get("version").and_then(Value::as_i64).unwrap_or(0);
             let remote_data = get_resp
                 .get("data")
                 .map(|v| clean_data(v, None))
                 .unwrap_or_default();
-            let merged = merge3(base_map.as_ref(), &local_clean, &remote_data);
-            let merged_clean = clean_data(&Value::Object(merged), None);
+            let merged = merge3(base_map.as_ref(), &local_snapshot, &remote_data);
+            let candidate_merged = clean_data(&Value::Object(merged), None);
             agent
                 .put(&url)
-                .send_json(json!({ "version": remote_ver, "data": merged_clean }))
+                .send_json(json!({ "version": remote_ver, "data": candidate_merged }))
                 .map_err(|e| format!("認識役への保存に失敗しました: {e}"))?;
-            merged_clean
+            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
+            let final_local = if local_now == local_snapshot {
+                candidate_merged
+            } else {
+                let reconciled = merge3(Some(&local_snapshot), &local_now, &candidate_merged);
+                clean_data(&Value::Object(reconciled), None)
+            };
+            write_json_obj(&ctx.dict_path, &final_local)
+                .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
+            final_local
         }
         "folder" => {
             let folder = cfg.dict_share_folder.trim();
             if folder.is_empty() {
                 return Err("共有フォルダが指定されていません".into());
             }
+            if is_disallowed_windows_device_path(folder) {
+                return Err("共有フォルダにデバイスパスは指定できません".into());
+            }
             let dir = PathBuf::from(folder);
             if !dir.is_dir() {
                 return Err("共有フォルダが見つかりません".into());
             }
             let file_path = dir.join(format!("{name}.json"));
+            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
             let remote_data = if file_path.is_file() {
-                let raw = std::fs::read_to_string(&file_path)
-                    .map_err(|e| format!("共有辞書を読めません: {e}"))?;
+                let raw = read_file_string_limited(&file_path, 4 * 1024 * 1024)
+                    .map_err(|_| "共有辞書を読めません（サイズ上限超過または読み取り失敗）".to_string())?;
                 let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
                 clean_data(&v, None)
             } else {
                 Map::new()
             };
-            let merged = merge3(base_map.as_ref(), &local_clean, &remote_data);
+            let merged = merge3(base_map.as_ref(), &local_now, &remote_data);
             let merged_clean = clean_data(&Value::Object(merged), None);
             write_json_obj(&file_path, &merged_clean)
                 .map_err(|e| format!("共有辞書を書き込めません: {e}"))?;
+            write_json_obj(&ctx.dict_path, &merged_clean)
+                .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
             merged_clean
         }
         _ => return Ok("off"),
     };
 
-    write_json_obj(&ctx.dict_path, &merged)
-        .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
     ctx.reload_dict();
     let _ = std::fs::create_dir_all(ctx.root_dir.join("logs"));
     let snap = json!({ "target": base_target_key, "data": merged });
@@ -2516,6 +2704,19 @@ fn parse_semver(s: &str) -> Vec<u32> {
         .collect()
 }
 
+fn is_valid_release_tag(tag: &str) -> bool {
+    let s = tag.trim();
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    let rest = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    let parts: Vec<&str> = rest.split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn check_github_release(is_dev: bool) -> Result<Option<Value>, String> {
     let current = env!("CARGO_PKG_VERSION");
     let agent = ureq::AgentBuilder::new()
@@ -2527,14 +2728,16 @@ fn check_github_release(is_dev: bool) -> Result<Option<Value>, String> {
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("更新の確認に失敗しました: {e}"))?;
-    let data: Value = resp
-        .into_json()
+    let data: Value = read_json_limited(resp, 256 * 1024)
         .map_err(|e| format!("更新情報の解析に失敗しました: {e}"))?;
     let tag = data
         .get("tag_name")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
+    if !is_valid_release_tag(tag) {
+        return Ok(None);
+    }
     let latest = tag.trim_start_matches(['v', 'V']);
     if latest.is_empty() || parse_semver(latest) <= parse_semver(current) {
         return Ok(None);
@@ -2549,6 +2752,7 @@ fn check_github_release(is_dev: bool) -> Result<Option<Value>, String> {
     Ok(Some(json!({
         "current": current,
         "version": latest,
+        "tag": tag,
         "notes": notes,
         "dev": is_dev,
         "can_run": !is_dev && cfg!(windows),
@@ -2584,23 +2788,122 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
     }
     #[cfg(windows)]
     {
+        use onseiman_core::http_util::{read_bytes_limited, read_string_limited};
+        use sha2::{Digest, Sha256};
+
+        let tag_opt = ctx
+            .latest_update
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|v| {
+                let tag = v.get("tag").and_then(Value::as_str)?.trim().to_string();
+                let ver = v.get("version").and_then(Value::as_str)?.trim().to_string();
+                if is_valid_release_tag(&tag)
+                    && parse_semver(&ver) > parse_semver(env!("CARGO_PKG_VERSION"))
+                {
+                    Some(tag)
+                } else {
+                    None
+                }
+            });
+        let Some(tag) = tag_opt else {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "先に「更新を確認」で新しいバージョンを確認してください" }),
+            );
+        };
+
+        let root = ctx.root_dir.clone();
+        let stage_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), String> {
+            let base = format!("https://github.com/ogikosan/OnseiMan/releases/download/{tag}");
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(60))
+                .build();
+            let sums_resp = agent
+                .get(&format!("{base}/SHA256SUMS-windows-x64.txt"))
+                .set("User-Agent", &format!("OnseiMan/{}", env!("CARGO_PKG_VERSION")))
+                .call()
+                .map_err(|e| format!("チェックサムの取得に失敗しました: {e}"))?;
+            let sums_txt = read_string_limited(sums_resp, 64 * 1024)?;
+            let expected_hash = sums_txt
+                .lines()
+                .find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let h = parts.next()?;
+                    let f = parts.next()?.trim_start_matches('*');
+                    if f == "onseiman-windows-x64.exe"
+                        && h.len() == 64
+                        && h.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        Some(h.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| "SHA256SUMS に有効なハッシュが見つかりません".to_string())?;
+
+            let exe_resp = agent
+                .get(&format!("{base}/onseiman-windows-x64.exe"))
+                .set("User-Agent", &format!("OnseiMan/{}", env!("CARGO_PKG_VERSION")))
+                .call()
+                .map_err(|e| format!("更新ファイルのダウンロードに失敗しました: {e}"))?;
+            let exe_bytes = read_bytes_limited(exe_resp, 128 * 1024 * 1024)?;
+            let digest = Sha256::digest(&exe_bytes);
+            let mut actual_hash = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut actual_hash, "{b:02x}");
+            }
+            if !ct_eq(&actual_hash, &expected_hash) {
+                return Err("更新ファイルの SHA-256 検証に失敗しました".into());
+            }
+
+            let logs_dir = root.join("logs");
+            let _ = std::fs::create_dir_all(&logs_dir);
+            let mut rnd = [0u8; 8];
+            getrandom::getrandom(&mut rnd).expect("CSPRNG failed");
+            let mut suffix = String::with_capacity(16);
+            for b in rnd {
+                use std::fmt::Write as _;
+                let _ = write!(&mut suffix, "{b:02x}");
+            }
+            let staged = logs_dir.join(format!("onseiman-update-{suffix}.exe.new"));
+            std::fs::write(&staged, &exe_bytes)
+                .map_err(|e| format!("更新ファイルの一時保存に失敗しました: {e}"))?;
+            Ok((staged, expected_hash))
+        })
+        .await;
+
+        let (staged, expected_hash) = match stage_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                return json_no_store(StatusCode::BAD_GATEWAY, json!({ "ok": false, "error": e }));
+            }
+            Err(e) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                );
+            }
+        };
+
         let root = ctx.root_dir.clone();
         let pid = std::process::id().to_string();
-        let script = "$root=$env:ONSEIMAN_ROOT; $exe=Join-Path $root 'onseiman.exe'; \
-             $base='https://github.com/ogikosan/OnseiMan/releases/latest/download'; \
-             [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-             Invoke-WebRequest -Uri \"$base/onseiman-windows-x64.exe\" -OutFile \"$exe.new\" -UseBasicParsing; \
-             Invoke-WebRequest -Uri \"$base/SHA256SUMS-windows-x64.txt\" -OutFile \"$exe.sha256\" -UseBasicParsing; \
-             $m=Select-String -Path \"$exe.sha256\" -Pattern '^([0-9a-fA-F]{64})\\s+\\*?onseiman-windows-x64\\.exe$' | Select-Object -First 1; \
-             $exp=if ($m) { $m.Matches[0].Groups[1].Value.ToLower() } else { '' }; \
-             $act=(Get-FileHash -LiteralPath \"$exe.new\" -Algorithm SHA256).Hash.ToLower(); \
-             Remove-Item -LiteralPath \"$exe.sha256\" -Force -ErrorAction SilentlyContinue; \
-             if ($exp -and $exp -eq $act) { \
+        let script = "$ErrorActionPreference='Stop'; \
+             $root=$env:ONSEIMAN_ROOT; $exe=Join-Path $root 'onseiman.exe'; \
+             $staged=$env:ONSEIMAN_STAGED; $exp=$env:ONSEIMAN_EXPECTED_SHA256.ToLower(); \
+             try { \
                Stop-Process -Id ([int]$env:ONSEIMAN_PID) -Force -ErrorAction SilentlyContinue; \
-               Start-Sleep -Milliseconds 600; \
-               Move-Item -LiteralPath \"$exe.new\" -Destination $exe -Force; \
+               Wait-Process -Id ([int]$env:ONSEIMAN_PID) -Timeout 10 -ErrorAction SilentlyContinue; \
+               Start-Sleep -Milliseconds 200; \
+               $act=(Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower(); \
+               if ($act -ne $exp) { throw 'hash mismatch' }; \
+               Move-Item -LiteralPath $staged -Destination $exe -Force; \
                Start-Process -FilePath $exe -WorkingDirectory $root; \
-             } else { Remove-Item -LiteralPath \"$exe.new\" -Force -ErrorAction SilentlyContinue }";
+             } finally { \
+               if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue } \
+             }";
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let ps_exe = PathBuf::from(sys_root)
             .join("System32")
@@ -2610,6 +2913,8 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
         let _ = Command::new(ps_exe)
             .env("ONSEIMAN_ROOT", &root)
             .env("ONSEIMAN_PID", &pid)
+            .env("ONSEIMAN_STAGED", &staged)
+            .env("ONSEIMAN_EXPECTED_SHA256", &expected_hash)
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -2668,9 +2973,9 @@ pub fn open_or_focus_browser(
         return;
     }
     let target = if tab.is_empty() {
-        base_url.to_string()
+        format!("{base_url}/auth?token={}", ctx.auth_token)
     } else {
-        format!("{base_url}/#{tab}")
+        format!("{base_url}/auth?token={}&tab={tab}", ctx.auth_token)
     };
     open_browser(&target, profile_dir);
 }
@@ -2684,7 +2989,7 @@ pub fn open_browser(url: &str, profile_dir: Option<&FsPath>) {
                 || c.is_whitespace()
                 || matches!(
                     c,
-                    '&' | '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '`' | ';'
+                    '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '`' | ';'
                 )
         });
     if !valid_local {
@@ -2716,7 +3021,9 @@ pub fn open_browser(url: &str, profile_dir: Option<&FsPath>) {
             let _ = cmd.spawn();
             return;
         }
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let explorer = PathBuf::from(sys_root).join("explorer.exe");
+        let _ = Command::new(explorer).arg(url).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -2739,10 +3046,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
         ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
         let app = router(ctx);
 
-        // 正常な GET /api/state
-        let ok = app
+        // 未認証の GET /api/state は 401 Unauthorized になること
+        let unauth = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -2753,8 +3061,82 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 未認証の POST /api/settings も 401 Unauthorized になること
+        let unauth_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+        // /auth?token=... が HttpOnly Cookie を発行してリダイレクトすること
+        let auth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth?token={token}&tab=settings"))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::SEE_OTHER);
+        let set_cookie = auth_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+
+        let cookie_name = session_cookie_name(18765);
+        assert!(set_cookie.contains(&format!("{cookie_name}={token}")));
+
+        // 正常な認証付き GET /api/state
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(header::COOKIE, format!("{cookie_name}={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+
+        // 同名 Cookie が複数送られた場合（他ポート等のシャドウイング耐性）も正しいトークンを認識すること
+        let shadowed_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(
+                        header::COOKIE,
+                        format!("{cookie_name}=wrong; {cookie_name}={token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shadowed_ok.status(), StatusCode::OK);
 
         // DNS リバインディング拒否
         let bad_host = app
@@ -2763,6 +3145,7 @@ mod tests {
                 Request::builder()
                     .uri("/api/state")
                     .header(header::HOST, "evil.example:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2779,6 +3162,7 @@ mod tests {
                     .uri("/api/copy")
                     .header(header::HOST, "127.0.0.1:18765")
                     .header(header::ORIGIN, "https://evil.example")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"text":"hi"}"#))
                     .unwrap(),
@@ -2795,6 +3179,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/copy")
                     .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from("text=hi"))
                     .unwrap(),
@@ -2811,6 +3196,7 @@ mod tests {
                     .uri("/api/find_servers")
                     .header(header::HOST, "127.0.0.1:18765")
                     .header(header::ORIGIN, "https://evil.example")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -2849,6 +3235,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
         ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
         let app = router(ctx.clone());
 
         let resp = app
@@ -2858,6 +3245,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/settings")
                     .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
@@ -2882,6 +3270,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/settings")
                     .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({

@@ -8,6 +8,7 @@ pub mod dict_sync;
 pub mod dictionary;
 pub mod fillers;
 pub mod history;
+pub mod http_util;
 pub mod kana;
 pub mod learner;
 pub mod llm_refine;

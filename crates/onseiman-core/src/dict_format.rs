@@ -1,6 +1,10 @@
 //! 辞書を預けるときの形の決まり（認識役とアプリの両方で使う）。Python 版の `shared/dict_format.py` と同じ。
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
+
+use crate::llm_refine::{is_invisible_format_char, strip_ansi_sequences};
 
 pub const LIST_KEYS: [&str; 3] = ["hotwords", "fillers", "builtin_off"];
 pub const MAP_KEYS: [&str; 2] = ["replacements", "snippets"];
@@ -61,8 +65,71 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-fn first_chars(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+/// 辞書では家族絵文字などの結合文字（U+200D ZWJ）は保持し、それ以外の不可視/BiDi 文字のみ除去する。
+fn is_disallowed_dict_format_char(c: char) -> bool {
+    is_invisible_format_char(c) && c != '\u{200D}'
+}
+
+fn strip_unsafe_single_line_chars(s: &str) -> String {
+    let no_ansi = strip_ansi_sequences(s).unwrap_or_else(|| {
+        s.chars()
+            .filter(|&c| c != '\x1b' && c != '\u{009B}')
+            .collect()
+    });
+    no_ansi
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !is_disallowed_dict_format_char(c)
+                && c != '\u{2028}'
+                && c != '\u{2029}'
+        })
+        .collect()
+}
+
+/// 1 行の語彙・キー文字列から ANSI エスケープ・制御文字（CR/LF 含む）・不可視/BiDi 文字を取り除き、前後空白をトリムする。
+pub fn sanitize_single_line(s: &str, max_chars: usize) -> String {
+    strip_unsafe_single_line_chars(s)
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// 1 行の置き換え先文字列から ANSI・制御文字・BiDi 文字を取り除く（`" "` などの意図的な空白文字は保持する）。
+pub fn sanitize_single_line_preserve_spaces(s: &str, max_chars: usize) -> String {
+    strip_unsafe_single_line_chars(s)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// 定型文本文から ANSI エスケープ・CR・その他制御文字・不可視/BiDi 文字を取り除く（`\n` のみ改行として残す）。
+pub fn sanitize_snippet_body(s: &str, max_chars: usize) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let no_ansi = strip_ansi_sequences(&normalized).unwrap_or_else(|| {
+        normalized
+            .chars()
+            .filter(|&c| c != '\x1b' && c != '\u{009B}')
+            .collect()
+    });
+    no_ansi
+        .chars()
+        .filter(|&c| {
+            (c == '\n' || !c.is_control())
+                && !is_disallowed_dict_format_char(c)
+                && c != '\u{2028}'
+                && c != '\u{2029}'
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// 同期経路の定型文本文について、ANSI/制御文字除去に加えて末尾の改行（`\n`）も削る。
+pub fn sanitize_snippet_body_synced(s: &str, max_chars: usize) -> String {
+    sanitize_snippet_body(s, max_chars)
+        .trim_end_matches('\n')
+        .to_string()
 }
 
 /// 合わせる項目だけを、決まった形に整える。
@@ -85,13 +152,16 @@ pub fn clean_data(data: &Value, default_fillers: Option<&[String]>) -> Map<Strin
         match v {
             Some(Value::Array(items)) => {
                 let mut seen: Vec<String> = Vec::new();
+                let mut seen_set: HashSet<String> = HashSet::new();
                 for w in items {
-                    let w = first_chars(as_text(w).trim(), MAX_WORD_CHARS);
-                    if !w.is_empty() && !seen.contains(&w) {
+                    let w = sanitize_single_line(&as_text(w), MAX_WORD_CHARS);
+                    if !w.is_empty() && seen_set.insert(w.clone()) {
                         seen.push(w);
+                        if seen.len() >= MAX_ITEMS {
+                            break;
+                        }
                     }
                 }
-                seen.truncate(MAX_ITEMS);
                 out.insert(
                     k.to_string(),
                     Value::Array(seen.into_iter().map(Value::String).collect()),
@@ -106,14 +176,23 @@ pub fn clean_data(data: &Value, default_fillers: Option<&[String]>) -> Map<Strin
     for k in MAP_KEYS {
         let mut m = Map::new();
         if let Some(Value::Object(v)) = data.get(k) {
-            for (a, b) in v.iter().take(MAX_ITEMS) {
-                if a.trim().is_empty() {
+            for (a, b) in v {
+                if m.len() >= MAX_ITEMS {
+                    break;
+                }
+                let clean_k = sanitize_single_line(a, MAX_WORD_CHARS);
+                if clean_k.is_empty() {
                     continue;
                 }
-                m.insert(
-                    first_chars(a.trim(), MAX_WORD_CHARS),
-                    Value::String(first_chars(&as_text(b), MAX_TEXT_CHARS)),
-                );
+                let clean_v = if k == "snippets" {
+                    sanitize_snippet_body_synced(&as_text(b), MAX_TEXT_CHARS)
+                } else {
+                    sanitize_single_line_preserve_spaces(&as_text(b), MAX_TEXT_CHARS)
+                };
+                if k == "snippets" && clean_v.trim().is_empty() {
+                    continue;
+                }
+                m.insert(clean_k, Value::String(clean_v));
             }
         }
         out.insert(k.to_string(), Value::Object(m));
@@ -182,5 +261,29 @@ mod tests {
             MAX_WORD_CHARS
         );
         assert!(!out.contains_key("fillers"));
+    }
+
+    #[test]
+    fn sanitizes_control_ansi_and_bidi_in_synced_dict() {
+        let d = json!({
+            "hotwords": ["OK\r\n----OnseiManRustBoundary7f3a9c", "\x1b[31mRed\x1b[0m\u{202E}"],
+            "replacements": {
+                "てすと\n": "echo pwned\r\n\x1b[31m!\x1b[0m\u{200B}",
+                "スペース": " ",
+                "家族": "👨\u{200D}👩\u{200D}👧\u{200D}👦"
+            },
+            "snippets": {
+                "署名": "行1\r\n\x1b[31m行2\x1b[0m\u{202E}\n\n"
+            }
+        });
+        let out = clean_data(&d, None);
+        assert_eq!(
+            out["hotwords"],
+            json!(["OK----OnseiManRustBoundary7f3a9c", "Red"])
+        );
+        assert_eq!(out["replacements"]["てすと"], json!("echo pwned!"));
+        assert_eq!(out["replacements"]["スペース"], json!(" "));
+        assert_eq!(out["replacements"]["家族"], json!("👨\u{200D}👩\u{200D}👧\u{200D}👦"));
+        assert_eq!(out["snippets"]["署名"], json!("行1\n行2"));
     }
 }

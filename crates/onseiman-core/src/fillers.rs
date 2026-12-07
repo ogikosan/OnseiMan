@@ -63,33 +63,49 @@ fn is_punct_after(c: char) -> bool {
 }
 
 /// `word` の各文字のあとに `is_stretch` が 0 個以上続いた最長一致の終了位置（バイト長）を返す。
-/// Python の `"".join(re.escape(ch) + "[ーぁぃぅぇぉっ〜~]*" for ch in word)` の欲張り一致（バックトラックあり）と同じ。
+/// `O(|word| * span)` の動的計画法で、バックトラック爆発なしに Python 版と同一の最長一致を計算する。
 fn match_token(s: &str, word: &[char]) -> Option<usize> {
-    let (&wch, rest) = match word.split_first() {
-        Some(x) => x,
-        None => return Some(0),
-    };
-    let c = s.chars().next()?;
-    if c != wch {
+    if word.is_empty() {
+        return Some(0);
+    }
+    // 高速パス: 先頭文字が一致しなければ即座に抜ける
+    if !s.starts_with(word[0]) {
         return None;
     }
-    let after_ch = c.len_utf8();
-    let mut ends = vec![after_ch];
-    let mut p = after_ch;
-    for sc in s[after_ch..].chars() {
-        if is_stretch(sc) {
-            p += sc.len_utf8();
-            ends.push(p);
-        } else {
-            break;
+    let mut positions: Vec<usize> = vec![0];
+    let mut next_positions: Vec<usize> = Vec::new();
+    for &wch in word {
+        next_positions.clear();
+        let mut max_reached = 0usize;
+        for &p in &positions {
+            let Some(c) = s[p..].chars().next() else {
+                continue;
+            };
+            if c != wch {
+                continue;
+            }
+            let mut cur = p + c.len_utf8();
+            // positions は単調増加なので cur <= max_reached なら cur..=stretch_end(cur) はすでに登録済み
+            if cur <= max_reached {
+                continue;
+            }
+            next_positions.push(cur);
+            for sc in s[cur..].chars() {
+                if is_stretch(sc) {
+                    cur += sc.len_utf8();
+                    next_positions.push(cur);
+                } else {
+                    break;
+                }
+            }
+            max_reached = cur;
         }
-    }
-    for end in ends.into_iter().rev() {
-        if let Some(sub) = match_token(&s[end..], rest) {
-            return Some(end + sub);
+        if next_positions.is_empty() {
+            return None;
         }
+        std::mem::swap(&mut positions, &mut next_positions);
     }
-    None
+    positions.last().copied()
 }
 
 fn consume_punct_after(s: &str, mut pos: usize) -> usize {
@@ -135,9 +151,10 @@ impl FillerRemover {
         S: AsRef<str>,
     {
         let mut uniq: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for w in fillers {
             let t = w.as_ref().trim().to_string();
-            if !t.is_empty() && !uniq.contains(&t) {
+            if !t.is_empty() && seen.insert(t.clone()) {
                 uniq.push(t);
             }
         }
@@ -328,4 +345,26 @@ fn tidy_punctuation(text: &str) -> String {
         }
     }
     s4.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_token_avoids_superlinear_and_exponential_backtracking() {
+        // 既定フィラー "えーっと" に対する最悪入力（末尾に 'と' なし、'えー' が先頭一致して 'x' が残る）
+        let default_r = FillerRemover::default();
+        let long_stretch = format!("え{}x", "ー".repeat(2000));
+        assert_eq!(default_r.remove(&long_stretch), "x");
+
+        // カスタムフィラーに対する指数的バックトラック誘発入力（末尾 'と' が無く不一致）
+        let evil_filler = format!("え{}と", "ー".repeat(30));
+        let evil_input = format!("え{}x", "ー".repeat(60));
+        let custom_r = FillerRemover::new([evil_filler.as_str()]);
+        assert_eq!(custom_r.remove(&evil_input), evil_input);
+
+        // 正常一致は引き続き除去されること
+        assert_eq!(default_r.remove("えーーっと、こんにちは"), "こんにちは");
+    }
 }

@@ -7,12 +7,36 @@ use std::time::{Duration, Instant};
 
 use onseiman_core::audio::decode_wav;
 use onseiman_core::config::ClientConfig;
+use onseiman_core::dict_format::sanitize_single_line;
+use onseiman_core::http_util::read_json_limited;
 use onseiman_core::segmenter::{join_segments, split_on_pauses_tagged, SegmentOptions};
 use onseiman_speech::{SpeechEngine, MAX_SEGMENT_SEC};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ASR_CHARS: usize = 5000;
+const MAX_HEALTH_JSON_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIBE_JSON_BYTES: usize = 2 * 1024 * 1024;
 const DOWN_RETRY_SEC: u64 = 60;
+
+fn sanitize_remote_label(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let cleaned = sanitize_single_line(raw, max_chars);
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn random_multipart_boundary() -> String {
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd).expect("CSPRNG failed");
+    let mut hex = String::with_capacity(32);
+    for b in rnd {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("----OnseiManBoundary{hex}")
+}
 
 /// 聞き取り結果から制御文字と特殊トークン（`<|...|>`・`/sil`）を除去する。
 pub fn clean_asr_text(text: &str) -> String {
@@ -60,12 +84,11 @@ pub fn clean_asr_text(text: &str) -> String {
 }
 
 fn strip_sil_token(s: &str) -> String {
-    let lower = s.to_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
-        if lower[i..].starts_with("/sil") {
+    while i < bytes.len() {
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"/sil") {
             let after = i + 4;
             let boundary_ok = after >= bytes.len()
                 || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
@@ -251,7 +274,7 @@ impl HybridTranscriber {
         if resp.status() != 200 {
             return None;
         }
-        let data: serde_json::Value = resp.into_json().ok()?;
+        let data: serde_json::Value = read_json_limited(resp, MAX_HEALTH_JSON_BYTES).ok()?;
         if data.get("status").and_then(|v| v.as_str()) != Some("ok") {
             return None;
         }
@@ -260,58 +283,50 @@ impl HybridTranscriber {
             .and_then(|v| v.as_f64())
             .filter(|&f| (1.0..=120.0).contains(&f));
         let info = ServerInfo {
-            version: data
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(20)
-                .collect(),
-            fingerprint: data
-                .get("fingerprint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(64)
-                .collect(),
-            name: data
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(64)
-                .collect(),
-            id: data
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(64)
-                .collect(),
-            engine: data
-                .get("engine")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(16)
-                .collect(),
+            version: sanitize_remote_label(
+                data.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+                20,
+                "",
+            ),
+            fingerprint: sanitize_remote_label(
+                data.get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                64,
+                "",
+            ),
+            name: sanitize_remote_label(
+                data.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                64,
+                "",
+            ),
+            id: sanitize_remote_label(
+                data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                64,
+                "",
+            ),
+            engine: sanitize_remote_label(
+                data.get("engine").and_then(|v| v.as_str()).unwrap_or(""),
+                16,
+                "",
+            ),
             max_segment_sec: max_seg,
-            provider: data
-                .get("provider")
-                .and_then(|v| v.as_str())
-                .unwrap_or("lan")
-                .to_string(),
+            provider: sanitize_remote_label(
+                data.get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lan"),
+                48,
+                "lan",
+            ),
             ai_available: data
                 .get("ai_available")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
-            ai_model: data
-                .get("ai_model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(128)
-                .collect(),
+            ai_model: sanitize_remote_label(
+                data.get("ai_model").and_then(|v| v.as_str()).unwrap_or(""),
+                128,
+                "",
+            ),
         };
         if let Ok(mut st) = self.state.lock() {
             st.server_info.insert(base_url.to_string(), info.clone());
@@ -452,7 +467,7 @@ impl HybridTranscriber {
         keywords_alpha: Option<f32>,
         timeout_sec: f64,
     ) -> Result<(String, String), String> {
-        let boundary = "----OnseiManRustBoundary7f3a9c";
+        let boundary = random_multipart_boundary();
         let mut body = Vec::with_capacity(wav_bytes.len() + 1024);
 
         // audio part（onseiman-server はフィールド名 "audio" を受け付ける）
@@ -466,11 +481,20 @@ impl HybridTranscriber {
 
         // hotwords part
         if !hotwords.is_empty() {
-            let hw = hotwords.join(",");
-            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            body.extend_from_slice(b"Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n");
-            body.extend_from_slice(hw.as_bytes());
-            body.extend_from_slice(b"\r\n");
+            let hw = hotwords
+                .iter()
+                .map(|w| sanitize_single_line(w, 200))
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !hw.is_empty() {
+                body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                body.extend_from_slice(
+                    b"Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n",
+                );
+                body.extend_from_slice(hw.as_bytes());
+                body.extend_from_slice(b"\r\n");
+            }
         }
 
         // keywords part（onseiman-server は読みヒントを "keywords" で受け付ける）
@@ -508,19 +532,18 @@ impl HybridTranscriber {
             .send_bytes(&body)
             .map_err(|e| format!("LAN サーバー送信エラー: {e}"))?;
 
-        let val: serde_json::Value = resp
-            .into_json()
+        let val: serde_json::Value = read_json_limited(resp, MAX_TRANSCRIBE_JSON_BYTES)
             .map_err(|e| format!("LAN サーバー応答の解析エラー: {e}"))?;
         let text = val
             .get("text")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let provider = val
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .unwrap_or("lan")
-            .to_string();
+        let provider = sanitize_remote_label(
+            val.get("provider").and_then(|v| v.as_str()).unwrap_or("lan"),
+            48,
+            "lan",
+        );
         Ok((text, provider))
     }
 
@@ -581,6 +604,10 @@ mod tests {
             "こんにちは 世界"
         );
         assert_eq!(clean_asr_text("  /SIL テスト <|endoftext|> "), "テスト");
+        // Unicode lowercase でバイト長が変わる文字でも UTF-8 境界パニックしないこと
+        assert_eq!(clean_asr_text("İa"), "İa");
+        assert_eq!(clean_asr_text("Ka"), "Ka");
+        assert_eq!(clean_asr_text("İ/SIL"), "İ");
     }
 
     #[test]

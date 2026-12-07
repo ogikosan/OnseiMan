@@ -62,8 +62,8 @@
 
   async function api(path, body = null) {
     const opt = body === null
-      ? { method: "GET" }
-      : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+      ? { method: "GET", credentials: "same-origin" }
+      : { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
     const res = await fetch(path, opt);
     const data = await res.json();
     if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
@@ -94,8 +94,7 @@
   $$('input[name="rec_place"]').forEach((r) => r.addEventListener("change", () => {
     $("#server-fields").hidden = r.value !== "server" || !r.checked;
     syncLlmServerUi();
-    // 「別のパソコン」を選んだら、ボタンを押さなくても探し始める
-    if (r.value === "server" && r.checked && !foundServers.length) findServers();
+    if (r.value === "server" && r.checked && !foundServers.length) renderFound(savedAsFound());
   }));
 
   // ---- 辞書をほかのパソコンと合わせる ----
@@ -226,7 +225,11 @@
       });
       row.querySelector("input").addEventListener("change", (e) => {
         let lines = serverLines().filter((u) => u !== s.url);
-        if (e.target.checked) lines = [...lines, s.url];
+        if (e.target.checked) {
+          lines = [...lines, s.url];
+          if (!serverNames[s.url] && s.name) serverNames[s.url] = s.name;
+          if (!preferredServer) preferredServer = s.url;
+        }
         $("#set-servers").value = lines.join("\n");
         if (!e.target.checked && preferredServer === s.url) preferredServer = "";
         renderFound(foundServers);
@@ -246,24 +249,22 @@
     try {
       const r = await api("/api/find_servers", {});
       const list = r.servers || [];
-      // 同じパソコンが 2 つの行き方（Tailscale と家のネットワーク）で登録されていたら、1 つにまとめる
-      let lines = serverLines();
-      let mergedCount = 0;
-      for (const s of list) {
-        const dup = (s.aliases || []).filter((a) => lines.includes(a));
-        if (!dup.length) continue;
-        mergedCount += dup.length;
-        lines = lines.map((u) => (dup.includes(u) ? s.url : u));
-        for (const a of dup) {
-          if (preferredServer === a) preferredServer = s.url;
-          if (serverNames[a] && !serverNames[s.url]) serverNames[s.url] = serverNames[a];
-          if (userNamed.has(a)) userNamed.add(s.url);
+      // 見つかったサーバーを候補として表示するだけにし、ユーザーの確認（チェック）なしに自動登録・保存はしない
+      const existing = serverLines();
+      const using = new Set(existing);
+      const displayList = [...list];
+      const seenUrls = new Set(list.map((s) => s.url));
+      for (const u of existing) {
+        if (!seenUrls.has(u)) {
+          displayList.push({
+            url: u,
+            name: serverNames[u] || (serverInfo[u] && serverInfo[u].name) || ipOf(u),
+            via: "",
+            ready: true,
+            saved: true,
+          });
         }
       }
-      lines = lines.filter((u, i) => lines.indexOf(u) === i);
-      // 見つかったもの（準備できているもの）は自動で使う
-      for (const s of list) if (s.ready && !lines.includes(s.url)) lines.push(s.url);
-      for (const s of list) if (!serverNames[s.url]) serverNames[s.url] = s.name;
       for (const s of list) {
         serverInfo[s.url] = {
           ...(serverInfo[s.url] || {}),
@@ -274,26 +275,19 @@
           ai_model: s.ai_model || "",
         };
       }
-      if (!preferredServer || !lines.includes(preferredServer)) {
-        // GPU で聞き取るパソコン（聞き間違いが少ない）を先に。同じなら返事の速いほう
-        const fastest = list.filter((s) => s.ready)
-          .sort((a, b) => ((a.engine === "haas") ? 0 : 1) - ((b.engine === "haas") ? 0 : 1) || (a.ms || 0) - (b.ms || 0))[0];
-        preferredServer = fastest ? fastest.url : "";
-      }
-      $("#set-servers").value = lines.join("\n");
-      renderFound(list);
+      renderFound(displayList);
       syncLlmServerUi();
+      const readyList = list.filter((s) => s.ready);
+      const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
         st.textContent = "見つかりませんでした。相手のパソコンの準備がまだなら、下の「準備のしかた」を見てください";
         $("#server-guide").open = true;
-      } else if (!list.some((s) => s.ready)) {
+      } else if (!readyList.length) {
         st.textContent = "見つかりましたが、まだ準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
+      } else if (newReady.length) {
+        st.textContent = `${readyList.length} 台見つかりました。使うパソコンにチェックを入れてください（確認なしで自動追加はしません）`;
       } else {
-        const names = list.filter((s) => s.ready).map((s) => serverNames[s.url] || s.name).join("、");
-        const main = serverNames[preferredServer] || "";
-        st.textContent = `${names} を見つけて、使うように設定しました` + (main && list.length > 1 ? `。いつもは「${main}」を使います` : "") +
-          (mergedCount ? "（同じパソコンが 2 つの行き方で登録されていたので、1 つにまとめました）" : "");
-        await autoSaveServers("");
+        st.textContent = "登録済みのパソコンが見つかりました";
       }
     } catch (e) {
       st.textContent = "さがせませんでした: " + e.message;

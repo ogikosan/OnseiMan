@@ -55,6 +55,7 @@ fn default_root() -> PathBuf {
 }
 use onseiman_core::audio::{encode_wav, has_speech_energy, normalize_voice_dynamics};
 use onseiman_core::history::HistoryStore;
+use onseiman_core::http_util::is_disallowed_windows_network_or_device_path;
 use onseiman_core::learner::can_auto_promote;
 use onseiman_core::segmenter::{AdaptiveSegmenter, CutKind};
 use onseiman_core::voice_commands::{is_revert_ai_command, is_undo_command};
@@ -73,9 +74,10 @@ use onseiman_platform::recorder::{
 };
 use onseiman_platform::tray::{TrayEvent, TrayIcon};
 use onseiman_platform::uia_watcher::{
-    spawn_target_context_probe, EditCorrectionWatcher, TargetContext,
+    spawn_target_context_probe, EditCorrectionWatcher, TargetContextProbe,
 };
 use onseiman_platform::watchdog::HookWatchdog;
+use onseiman_platform::window::{bring_existing_app_window_to_front, SingleInstanceGuard};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -96,7 +98,8 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut root = default_root();
-    let mut port: u16 = 18765;
+    // デフォルトは 0（エフェメラルポート）で、他ユーザーによる固定ポート先取りを防ぐ
+    let mut port: u16 = 0;
     let mut open_ui = true;
     let mut check_only = false;
 
@@ -134,6 +137,27 @@ fn parse_args() -> Args {
     }
 }
 
+fn runtime_info_path(root_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            use sha2::{Digest, Sha256};
+            let norm = root_dir.to_string_lossy().to_ascii_lowercase();
+            let digest = Sha256::digest(norm.as_bytes());
+            let mut short_hash = String::with_capacity(16);
+            for &b in digest.iter().take(8) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut short_hash, "{b:02x}");
+            }
+            let dir = PathBuf::from(local_app).join("OnseiMan");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir.join(format!("runtime-{short_hash}.json"));
+            }
+        }
+    }
+    root_dir.join("logs").join("runtime.json")
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -169,22 +193,75 @@ async fn main() {
         return;
     }
 
-    // Web UI サーバーを 127.0.0.1:<port> で起動。すでに別プロセスが占有していれば二重起動を防ぐ
+    // 同一ユーザーセッション内の二重起動を OS プリミティブ（Windows Mutex / Unix flock）で防ぐ
+    let runtime_path = runtime_info_path(&ctx.root_dir);
+    let _instance_guard =
+        match SingleInstanceGuard::acquire("OnseiManSingleInstanceMutex", &ctx.root_dir.join("logs"))
+        {
+            Some(g) => g,
+            None => {
+                if args.open_ui && !bring_existing_app_window_to_front("OnseiMan") {
+                    if let Ok(raw) = std::fs::read_to_string(&runtime_path) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            let p = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+                            let tok = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
+                            if p > 0 && tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                let url =
+                                    format!("http://127.0.0.1:{p}/auth?token={tok}&tab=history");
+                                let profile = ctx.root_dir.join("logs").join("browser_profile");
+                                open_browser(&url, Some(&profile));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        };
+
+    // Web UI サーバーを 127.0.0.1:<port>（既定はエフェメラルポート）で起動
     let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port))).await {
         Ok(l) => l,
-        Err(_) => {
-            // すでに OnseiMan が起動中ならその管理画面を開いて終了（二重起動によるフック競合を防ぐ）
-            let url = format!("http://127.0.0.1:{}", args.port);
-            if args.open_ui {
-                let profile = ctx.root_dir.join("logs").join("browser_profile");
-                open_browser(&url, Some(&profile));
+        Err(_) => match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Web UI サーバーを起動できませんでした: {e}");
+                return;
             }
-            return;
-        }
+        },
     };
     let actual_port = listener.local_addr().unwrap().port();
     ctx.set_port(actual_port);
     let url = format!("http://127.0.0.1:{actual_port}");
+    {
+        if let Some(parent) = runtime_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let info = serde_json::json!({
+            "port": actual_port,
+            "token": ctx.auth_token,
+            "pid": std::process::id(),
+        });
+        if let Ok(text) = serde_json::to_string(&info) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&runtime_path)
+                {
+                    let _ = f.write_all(text.as_bytes());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(&runtime_path, text);
+            }
+        }
+    }
     append_log(
         &ctx.root_dir,
         &format!(
@@ -213,7 +290,10 @@ async fn main() {
             let open_path = |p: &Path| {
                 #[cfg(windows)]
                 {
-                    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                    let sys_root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    let explorer = PathBuf::from(sys_root).join("explorer.exe");
+                    let _ = std::process::Command::new(explorer).arg(p).spawn();
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -444,6 +524,7 @@ async fn main() {
                 }
                 let sig: Vec<(String, Option<SystemTime>, u64)> = paths
                     .iter()
+                    .filter(|p| !is_disallowed_windows_network_or_device_path(p))
                     .map(|p| {
                         let meta = std::fs::metadata(p).ok();
                         let mtime = meta.as_ref().and_then(|m| m.modified().ok());
@@ -500,6 +581,7 @@ async fn main() {
         })
         .await
         .expect("Web UI サーバーでエラーが起きました");
+    let _ = std::fs::remove_file(&runtime_path);
 }
 
 struct ActiveSession {
@@ -507,7 +589,7 @@ struct ActiveSession {
     _mute_guard: Option<AudioMuteGuard>,
     target: isize,
     target_app: Option<String>,
-    target_ctx: Arc<Mutex<TargetContext>>,
+    target_ctx: TargetContextProbe,
     privacy_logged: bool,
     use_ai: bool,
     handsfree: bool,
@@ -597,8 +679,7 @@ fn start_hotkey_loop(
             // 録音開始・オーバーレイ・ビープを 0ms 待ちで即時実行する。
             let target_ctx = spawn_target_context_probe(target, cfg.use_left_context);
             let privacy_guard = cfg.privacy_guard;
-            let initial_private =
-                privacy_guard && target_ctx.lock().map(|g| g.is_private).unwrap_or(false);
+            let initial_private = privacy_guard && target_ctx.snapshot().is_private;
             let mic_name = cfg.microphone.as_ref().and_then(|v| v.as_str());
             let show_ov = cfg.show_overlay;
             let overlay_place = cfg.overlay_place.clone();
@@ -607,7 +688,7 @@ fn start_hotkey_loop(
             let silence_rms = cfg.silence_rms_threshold as f32;
             let live_text = Arc::new(Mutex::new(String::new()));
             let live_text_cb = Arc::clone(&live_text);
-            let target_ctx_cb = Arc::clone(&target_ctx);
+            let target_ctx_cb = target_ctx.clone();
             let ov_cb = Arc::clone(ov);
             let tx_cb = tx_auto.clone();
             let heard_speech = Arc::new(AtomicBool::new(false));
@@ -621,9 +702,15 @@ fn start_hotkey_loop(
                     if let Ok(mut lp) = last_paint.lock() {
                         if lp.elapsed() >= Duration::from_millis(60) {
                             *lp = Instant::now();
-                            let lt = live_text_cb.lock().map(|g| g.clone()).unwrap_or_default();
-                            let priv_now = privacy_guard
-                                && target_ctx_cb.lock().map(|g| g.is_private).unwrap_or(false);
+                            let (snap, done) = target_ctx_cb.snapshot_with_status();
+                            let priv_now = privacy_guard && snap.is_private;
+                            let hide_live =
+                                privacy_guard && (!done || snap.is_private || snap.probe_failed);
+                            let lt = if hide_live {
+                                String::new()
+                            } else {
+                                live_text_cb.lock().map(|g| g.clone()).unwrap_or_default()
+                            };
                             ov_cb.set_state(OverlayState::Recording {
                                 ai: use_ai,
                                 handsfree,
@@ -693,7 +780,7 @@ fn start_hotkey_loop(
                         let hw = dict_live.active_hotwords();
                         let rd = dict_live.readings();
                         let lt_prog = Arc::clone(&live_text);
-                        let target_ctx_prog = Arc::clone(&target_ctx);
+                        let target_ctx_prog = target_ctx.clone();
                         let ov_prog = Arc::clone(ov);
                         let rec_fn = Arc::new(move |seg: &[f32]| {
                             let norm = normalize_voice_dynamics(seg, 16_000);
@@ -709,21 +796,28 @@ fn start_hotkey_loop(
                         });
                         let on_prog: Arc<dyn Fn(&str) + Send + Sync> =
                             Arc::new(move |so_far: &str| {
+                                let (snap, done) = target_ctx_prog.snapshot_with_status();
+                                let priv_now = privacy_guard && snap.is_private;
+                                let hide_live =
+                                    privacy_guard && (!done || snap.is_private || snap.probe_failed);
                                 if let Ok(mut g) = lt_prog.lock() {
-                                    *g = so_far.to_string();
+                                    *g = if hide_live {
+                                        String::new()
+                                    } else {
+                                        so_far.to_string()
+                                    };
                                 }
                                 if show_ov {
-                                    let priv_now = privacy_guard
-                                        && target_ctx_prog
-                                            .lock()
-                                            .map(|g| g.is_private)
-                                            .unwrap_or(false);
                                     ov_prog.set_state(OverlayState::Recording {
                                         ai: use_ai,
                                         handsfree,
                                         private: priv_now,
                                         level: 0.0,
-                                        live_text: so_far.to_string(),
+                                        live_text: if hide_live {
+                                            String::new()
+                                        } else {
+                                            so_far.to_string()
+                                        },
                                     });
                                 }
                             });
@@ -844,13 +938,25 @@ fn start_hotkey_loop(
                 let dict = ctx_job.dict.lock().unwrap().clone();
                 let hotwords = dict.active_hotwords();
                 let readings = dict.readings();
-                let probed = target_ctx.lock().map(|g| g.clone()).unwrap_or_default();
-                let private_session = cfg.privacy_guard && probed.is_private;
+                // UIA パスワード欄プローブの完了を上限付きで待機（未完了・失敗時は安全側で保護扱い）
+                let (probed, probe_completed) = if cfg.privacy_guard {
+                    target_ctx.wait_timeout(Duration::from_millis(1500))
+                } else {
+                    (target_ctx.snapshot(), true)
+                };
+                let private_session =
+                    cfg.privacy_guard && (probed.is_private || !probe_completed || probed.probe_failed);
                 if private_session && !privacy_logged {
-                    append_log(
-                        &ctx_job.root_dir,
-                        "プライバシー保護発動（パスワード欄またはシークレット画面のため履歴・学習を停止）",
-                    );
+                    let reason = if !probe_completed {
+                        "プライバシー保護発動（入力欄の確認がタイムアウトしたため安全側で履歴・学習・AI送信を停止）"
+                    } else if probed.probe_failed {
+                        "プライバシー保護発動（入力欄を確認できなかったため安全側で履歴・学習・AI送信を停止）"
+                    } else if probed.is_password {
+                        "プライバシー保護発動（パスワード欄のため履歴・学習・AI送信を停止）"
+                    } else {
+                        "プライバシー保護発動（シークレット/パスワード管理画面のため履歴・学習・AI送信を停止）"
+                    };
+                    append_log(&ctx_job.root_dir, reason);
                 }
                 let left_context = if !private_session
                     && cfg.use_left_context
@@ -932,7 +1038,7 @@ fn start_hotkey_loop(
                                 &ctx_job.root_dir,
                                 &format!("音声コマンド: 取り消し (Ctrl+Z ok={ok})"),
                             );
-                        } else if is_revert_ai_command(&raw_text) {
+                        } else if !private_session && is_revert_ai_command(&raw_text) {
                             watcher_job.cancel();
                             match revert_last_ai_paste(&ctx_job) {
                                 Ok(_) => {
@@ -974,11 +1080,17 @@ fn start_hotkey_loop(
                                 tray_job
                                     .set_state((0x93, 0x33, 0xea), "OnseiMan | AI で整えています…");
                             };
+                            // プライバシー保護中は外部 AI（クラウド・LAN）へ一切送信しない
+                            let mut eff_cfg = cfg.clone();
+                            if private_session {
+                                eff_cfg.llm_auto_refine = false;
+                            }
+                            let eff_use_ai = use_ai && !private_session;
                             let formatted = format_utterance_with_hooks(
                                 &raw_text,
-                                &cfg,
+                                &eff_cfg,
                                 &dict,
-                                use_ai,
+                                eff_use_ai,
                                 Some(&ctx_job.root_dir),
                                 target_app.as_deref(),
                                 left_context.as_deref(),
@@ -1109,7 +1221,11 @@ fn start_hotkey_loop(
                                         && formatted.used_llm
                                         && !formatted.pre_llm_text.is_empty()
                                         && formatted.text != formatted.pre_llm_text;
-                                    let snippet: String = formatted.text.chars().take(16).collect();
+                                    let snippet: String = if private_session {
+                                        "保護入力しました".into()
+                                    } else {
+                                        formatted.text.chars().take(16).collect()
+                                    };
                                     ov_job.set_state(OverlayState::Done {
                                         text: snippet,
                                         can_revert_ai: can_revert,

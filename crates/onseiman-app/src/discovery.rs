@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use onseiman_core::http_util::read_json_limited;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_SERVER_PORT: u16 = 8765;
+const MAX_DISCOVERY_HEALTH_BYTES: usize = 64 * 1024;
 
 const ASR_TCP_TIMEOUT_MS: u64 = 250;
 const HTTP_PROBE_TIMEOUT_MS: u64 = 900;
@@ -186,7 +188,8 @@ fn run_tailscale_status_cmd(exe: &str) -> Option<String> {
 
 /// Tailscale CLI が利用可能ならオンラインのピア一覧を返す。
 pub fn tailscale_peers() -> Vec<TailscalePeer> {
-    let mut candidates: Vec<&str> = vec!["tailscale"];
+    let mut candidates: Vec<&str> = Vec::new();
+    // Windows ではカレント/起動フォルダのバイナリ誤実行を防ぐため固定の絶対パスのみを探索する
     #[cfg(windows)]
     candidates.extend([
         r"C:\Program Files\Tailscale\tailscale.exe",
@@ -198,9 +201,11 @@ pub fn tailscale_peers() -> Vec<TailscalePeer> {
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
     ]);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    candidates.extend(["/usr/bin/tailscale", "/usr/local/bin/tailscale"]);
 
-    for (idx, exe) in candidates.iter().enumerate() {
-        if idx > 0 && !Path::new(exe).is_file() {
+    for exe in candidates {
+        if !Path::new(exe).is_file() {
             continue;
         }
         if let Some(out) = run_tailscale_status_cmd(exe) {
@@ -237,7 +242,7 @@ pub fn probe_candidate(ip: Ipv4Addr, port: u16, fallback_name: &str) -> Option<D
     if resp.status() != 200 {
         return None;
     }
-    let v: Value = resp.into_json().ok()?;
+    let v: Value = read_json_limited(resp, MAX_DISCOVERY_HEALTH_BYTES).ok()?;
     let ready = match v.get("status").and_then(Value::as_str) {
         Some("ok") => true,
         Some("loading" | "starting") => false,
