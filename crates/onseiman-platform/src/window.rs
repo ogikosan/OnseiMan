@@ -1,17 +1,15 @@
-//! 既存の OnseiMan 管理画面ウィンドウ（Edge / Chrome `--app` モード）を探して前面に出す。
+//! 既存の OnseiMan 管理画面ウィンドウ（Edge / Chrome `--app` モード）を探して前面に出す・閉じる。
 
-/// タイトルが一致する Chromium 系アプリウィンドウがすでに開いていれば前面に出し `true` を返す。
 #[cfg(windows)]
-pub fn bring_existing_app_window_to_front(title: &str) -> bool {
+fn find_matching_app_windows(title: &str) -> Vec<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
     };
 
     struct Search<'a> {
         want_title: &'a str,
-        found: HWND,
+        found: Vec<HWND>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -35,32 +33,65 @@ pub fn bring_existing_app_window_to_front(title: &str) -> bool {
         }
         let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
         if cls.starts_with("Chrome_WidgetWin") {
-            search.found = hwnd;
-            return 0; // stop
+            search.found.push(hwnd);
         }
         1
     }
 
     let mut search = Search {
         want_title: title,
-        found: std::ptr::null_mut(),
+        found: Vec::new(),
     };
     unsafe {
         EnumWindows(Some(enum_cb), (&mut search as *mut Search<'_>) as LPARAM);
-        if search.found.is_null() {
-            return false;
-        }
-        if IsIconic(search.found) != 0 {
-            ShowWindow(search.found, SW_RESTORE);
-        }
-        SetForegroundWindow(search.found);
-        true
     }
+    search.found
+}
+
+/// タイトルが一致する Chromium 系アプリウィンドウがすでに開いていれば前面に出し `true` を返す。
+#[cfg(windows)]
+pub fn bring_existing_app_window_to_front(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let Some(&hwnd) = find_matching_app_windows(title).first() else {
+        return false;
+    };
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+    true
 }
 
 #[cfg(not(windows))]
 pub fn bring_existing_app_window_to_front(_title: &str) -> bool {
     false
+}
+
+/// タイトルが完全一致する既存の OnseiMan アプリウィンドウへ `WM_CLOSE` を送って閉じる（閉じた枚数を返す）。
+#[cfg(windows)]
+pub fn close_existing_app_windows(title: &str) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let matches = find_matching_app_windows(title);
+    let mut closed = 0usize;
+    for hwnd in matches {
+        unsafe {
+            if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                closed += 1;
+            }
+        }
+    }
+    closed
+}
+
+#[cfg(not(windows))]
+pub fn close_existing_app_windows(_title: &str) -> usize {
+    0
 }
 
 /// 同一ユーザーセッション内での二重起動を防ぐガード。

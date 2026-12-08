@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -264,6 +265,8 @@ pub struct AppContext {
     pub dict_sync_status: Mutex<Value>,
     pub local_setup: Mutex<LocalSetupState>,
     pub last_paste: Mutex<Option<LastPasteRecord>>,
+    pub ui_ever_connected: AtomicBool,
+    pub just_updated_from: Mutex<Option<String>>,
 }
 
 impl AppContext {
@@ -302,6 +305,22 @@ impl AppContext {
             dict_sync_status: Mutex::new(json!({})),
             local_setup: Mutex::new(LocalSetupState::default()),
             last_paste: Mutex::new(None),
+            ui_ever_connected: AtomicBool::new(false),
+            just_updated_from: Mutex::new(None),
+        }
+    }
+
+    pub fn mark_ui_connected(&self) {
+        self.ui_ever_connected.store(true, Ordering::Release);
+    }
+
+    pub fn has_ever_connected_ui(&self) -> bool {
+        self.ui_ever_connected.load(Ordering::Acquire)
+    }
+
+    pub fn set_just_updated_from(&self, prev: String) {
+        if let Ok(mut g) = self.just_updated_from.lock() {
+            *g = Some(prev);
         }
     }
 
@@ -459,6 +478,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/dict-sync/now", post(post_dict_sync_now))
         .route("/api/update/check", post(post_update_check))
         .route("/api/update/run", post(post_update_run))
+        .route("/api/update/ack", post(post_update_ack))
         .route("/api/theme", post(post_theme))
         .route("/api/mic_test/start", post(post_mic_test_start))
         .route("/api/chatgpt/status", get(get_chatgpt_status))
@@ -480,10 +500,12 @@ async fn get_auth_bootstrap(
     if !ct_eq(token, &ctx.auth_token) {
         return with_security_headers(StatusCode::FORBIDDEN.into_response());
     }
+    ctx.mark_ui_connected();
     let tab = match params.get("tab").map(String::as_str).unwrap_or("") {
         "history" => "/#history",
         "dict" => "/#dict",
         "settings" => "/#settings",
+        "update" => "/#update",
         "help" => "/#help",
         _ => "/",
     };
@@ -626,6 +648,7 @@ fn json_no_store(status: StatusCode, val: Value) -> Response {
 // -------------------- GET Handlers --------------------
 
 async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
+    ctx.mark_ui_connected();
     let cfg = ctx.config.lock().unwrap().clone();
     let backend = ctx.transcriber.last_backend_status();
     let server_name = ctx.transcriber.preferred_server_name(&cfg);
@@ -698,6 +721,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
             "can_revert_ai": can_revert_ai,
             "last_ai_preview": last_ai_preview,
             "update": ctx.latest_update.lock().ok().and_then(|g| g.clone()).unwrap_or(Value::Null),
+            "just_updated_from": ctx.just_updated_from.lock().ok().and_then(|g| g.clone()).unwrap_or_default(),
             "version": env!("CARGO_PKG_VERSION"),
             "ui_theme": cfg.ui_theme,
             "server_outdated": [],
@@ -2953,24 +2977,35 @@ fn check_github_release(is_dev: bool) -> Result<Option<Value>, String> {
     })))
 }
 
-async fn post_update_check(State(ctx): State<Arc<AppContext>>) -> Response {
+pub fn refresh_latest_update(ctx: &AppContext) -> Result<Option<Value>, String> {
     let is_dev = ctx.root_dir.join(".git").exists();
-    match tokio::task::spawn_blocking(move || check_github_release(is_dev)).await {
-        Ok(Ok(upd)) => {
-            if let Ok(mut g) = ctx.latest_update.lock() {
-                *g = upd.clone();
-            }
-            json_no_store(
-                StatusCode::OK,
-                json!({ "ok": true, "update": upd.unwrap_or(Value::Null) }),
-            )
-        }
+    let upd = check_github_release(is_dev)?;
+    if let Ok(mut g) = ctx.latest_update.lock() {
+        *g = upd.clone();
+    }
+    Ok(upd)
+}
+
+async fn post_update_check(State(ctx): State<Arc<AppContext>>) -> Response {
+    let ctx_bg = Arc::clone(&ctx);
+    match tokio::task::spawn_blocking(move || refresh_latest_update(&ctx_bg)).await {
+        Ok(Ok(upd)) => json_no_store(
+            StatusCode::OK,
+            json!({ "ok": true, "update": upd.unwrap_or(Value::Null) }),
+        ),
         Ok(Err(e)) => json_no_store(StatusCode::BAD_GATEWAY, json!({ "ok": false, "error": e })),
         Err(e) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": e.to_string() }),
         ),
     }
+}
+
+async fn post_update_ack(State(ctx): State<Arc<AppContext>>) -> Response {
+    if let Ok(mut g) = ctx.just_updated_from.lock() {
+        *g = None;
+    }
+    json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
 async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -2985,7 +3020,7 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
         use onseiman_core::http_util::{read_bytes_limited, read_string_limited};
         use sha2::{Digest, Sha256};
 
-        let tag_opt = ctx
+        let update_opt = ctx
             .latest_update
             .lock()
             .ok()
@@ -2996,12 +3031,12 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
                 if is_valid_release_tag(&tag)
                     && parse_semver(&ver) > parse_semver(env!("CARGO_PKG_VERSION"))
                 {
-                    Some(tag)
+                    Some((tag, ver))
                 } else {
                     None
                 }
             });
-        let Some(tag) = tag_opt else {
+        let Some((tag, latest_ver)) = update_opt else {
             return json_no_store(
                 StatusCode::BAD_REQUEST,
                 json!({ "ok": false, "error": "先に「更新を確認」で新しいバージョンを確認してください" }),
@@ -3084,17 +3119,23 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
 
         let root = ctx.root_dir.clone();
         let pid = std::process::id().to_string();
+        let old_ver = env!("CARGO_PKG_VERSION").to_string();
         let script = "$ErrorActionPreference='Stop'; \
              $root=$env:ONSEIMAN_ROOT; $exe=Join-Path $root 'onseiman.exe'; \
              $staged=$env:ONSEIMAN_STAGED; $exp=$env:ONSEIMAN_EXPECTED_SHA256.ToLower(); \
+             $oldVer=$env:ONSEIMAN_OLD_VER; \
              try { \
+               Start-Sleep -Milliseconds 600; \
                Stop-Process -Id ([int]$env:ONSEIMAN_PID) -Force -ErrorAction SilentlyContinue; \
                Wait-Process -Id ([int]$env:ONSEIMAN_PID) -Timeout 10 -ErrorAction SilentlyContinue; \
-               Start-Sleep -Milliseconds 200; \
+               Start-Sleep -Milliseconds 250; \
                $act=(Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower(); \
                if ($act -ne $exp) { throw 'hash mismatch' }; \
+               $bakDir=Join-Path $root 'backup'; \
+               New-Item -ItemType Directory -Force -Path $bakDir | Out-Null; \
+               if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination (Join-Path $bakDir ('onseiman-v' + $oldVer + '.exe')) -Force }; \
                Move-Item -LiteralPath $staged -Destination $exe -Force; \
-               Start-Process -FilePath $exe -WorkingDirectory $root; \
+               Start-Process -FilePath $exe -ArgumentList '--updated-from',$oldVer -WorkingDirectory $root; \
              } finally { \
                if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue } \
              }";
@@ -3109,6 +3150,7 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
             .env("ONSEIMAN_PID", &pid)
             .env("ONSEIMAN_STAGED", &staged)
             .env("ONSEIMAN_EXPECTED_SHA256", &expected_hash)
+            .env("ONSEIMAN_OLD_VER", &old_ver)
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -3119,7 +3161,10 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
                 script,
             ])
             .spawn();
-        json_no_store(StatusCode::OK, json!({ "ok": true }))
+        json_no_store(
+            StatusCode::OK,
+            json!({ "ok": true, "version": latest_ver, "current": old_ver }),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -3152,19 +3197,28 @@ async fn post_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>)
 }
 
 /// すでに OnseiMan 画面が開いていれば前面に出し、無ければブラウザで開く。
+/// 起動後まだ一度もこのプロセスの UI が開いていない場合は、以前の死んだポートの画面を閉じてから新しく開く。
 pub fn open_or_focus_browser(
     ctx: &AppContext,
     base_url: &str,
     tab: &str,
     profile_dir: Option<&FsPath>,
 ) {
-    if onseiman_platform::window::bring_existing_app_window_to_front("OnseiMan") {
+    if ctx.has_ever_connected_ui()
+        && onseiman_platform::window::bring_existing_app_window_to_front("OnseiMan")
+    {
         if !tab.is_empty() {
             if let Ok(mut p) = ctx.pending_tab.lock() {
                 *p = tab.to_string();
             }
         }
         return;
+    }
+    if !ctx.has_ever_connected_ui() {
+        let closed = onseiman_platform::window::close_existing_app_windows("OnseiMan");
+        if closed > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
     }
     let target = if tab.is_empty() {
         format!("{base_url}/auth?token={}", ctx.auth_token)
@@ -3584,5 +3638,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn auth_bootstrap_marks_ui_connected_and_routes_update_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        assert!(!ctx.has_ever_connected_ui());
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/auth?token={token}&tab=update"))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/#update")
+        );
+        assert!(ctx.has_ever_connected_ui());
+    }
+
+    #[tokio::test]
+    async fn update_ack_clears_just_updated_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        ctx.set_just_updated_from("2.3.7".into());
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/state")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_bytes = axum::body::to_bytes(st_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let st_json: Value = serde_json::from_slice(&st_bytes).unwrap();
+        assert_eq!(st_json["just_updated_from"], json!("2.3.7"));
+
+        let ack_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/update/ack")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack_resp.status(), StatusCode::OK);
+        assert_eq!(*ctx.just_updated_from.lock().unwrap(), None);
     }
 }

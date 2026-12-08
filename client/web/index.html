@@ -56,8 +56,8 @@
         <div class="ub-notes">
           <p><b>Mac のとき</b>：GitHub の Releases から Mac 用の zip（OnseiMan-…-Mac.zip）を取ってきて、
           中身を Mac の OnseiMan フォルダに上書きし、<code>server_mac.command</code> をダブルクリック。認識用のデータは取り直しません。</p>
-          <p><b>Windows のとき</b>：そのパソコンの OnseiMan で <code>update.bat</code> を実行してから、
-          <code>server_windows.bat</code> を起動し直す。</p>
+          <p><b>Windows のとき</b>：GitHub の Releases から Windows 用の zip（OnseiMan-…-Windows.zip）を取ってきて、
+          中身を Windows の OnseiMan フォルダに上書きし、<code>server_windows.bat</code> を起動し直してください。</p>
           <p><a href="https://github.com/ogikosan/OnseiMan/releases" target="_blank" rel="noopener noreferrer">GitHub の Releases を開く</a></p>
         </div>
       </details>
@@ -65,6 +65,24 @@
     </div>
     <div class="btn-row">
       <button type="button" class="btn sm" id="btn-server-old-later">あとで</button>
+    </div>
+  </div>
+  <div class="update-banner updated-done-banner glass" id="updated-done-banner" hidden>
+    <div class="ub-text">
+      <b id="udb-title">新しい版に更新しました</b>
+      <span class="muted">設定・辞書・履歴はそのまま引き継がれています。このまま普段通り使えます。</span>
+    </div>
+    <div class="btn-row">
+      <button type="button" class="btn primary sm" id="btn-updated-done-ok">確認しました</button>
+    </div>
+  </div>
+  <div class="update-banner disconnected-banner glass" id="disconnected-banner" hidden>
+    <div class="ub-text">
+      <b>OnseiMan 本体との接続が切れました</b>
+      <span class="muted">更新直後や再起動のあと、古い画面が開いたままのときに表示されます。新しく開いた画面を使うか、この画面を閉じてタスクバーのアイコンから開き直してください。</span>
+    </div>
+    <div class="btn-row">
+      <button type="button" class="btn sm" id="btn-disc-close">この画面を閉じる</button>
     </div>
   </div>
   <div class="update-banner glass" id="update-banner" hidden>
@@ -754,6 +772,22 @@
     </div>
   </div>
 </dialog>
+
+<div class="upd-overlay" id="update-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="upd-ov-title">
+  <div class="upd-card glass">
+    <h3 id="upd-ov-title">新しい版に更新しています</h3>
+    <p class="muted" id="upd-ov-sub">そのまま少しお待ちください。完了すると新しい OnseiMan の画面が自動で開きます。</p>
+    <ol class="upd-steps">
+      <li class="upd-step pending" id="upd-step-1"><span class="upd-dot" aria-hidden="true"></span><span>新しいファイルをダウンロードして確認しています</span></li>
+      <li class="upd-step pending" id="upd-step-2"><span class="upd-dot" aria-hidden="true"></span><span>OnseiMan を入れ替えて起動し直しています</span></li>
+      <li class="upd-step pending" id="upd-step-3"><span class="upd-dot" aria-hidden="true"></span><span>新しい OnseiMan の画面を開いています</span></li>
+    </ol>
+    <p class="upd-err err-text" id="upd-ov-err" hidden></p>
+    <div class="btn-row upd-ov-actions" id="upd-ov-actions" hidden>
+      <button type="button" class="btn primary" id="btn-upd-ov-close">この画面を閉じる</button>
+    </div>
+  </div>
+</div>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <script src="/app.js"></script>

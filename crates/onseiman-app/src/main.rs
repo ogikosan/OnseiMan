@@ -85,8 +85,9 @@ use onseiman_app::chatgpt_auth;
 use onseiman_app::live_session::{LiveTranscription, SegmentRecognition};
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::web_ui::{
-    open_browser, open_or_focus_browser, retranscribe_latest, revert_last_ai_paste, router,
-    sync_hotkey_from_config, undo_last_paste, AppContext, LastPasteRecord,
+    open_browser, open_or_focus_browser, refresh_latest_update, retranscribe_latest,
+    revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste, AppContext,
+    LastPasteRecord,
 };
 
 struct Args {
@@ -94,6 +95,7 @@ struct Args {
     port: u16,
     open_ui: bool,
     check_only: bool,
+    updated_from: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -102,6 +104,7 @@ fn parse_args() -> Args {
     let mut port: u16 = 0;
     let mut open_ui = true;
     let mut check_only = false;
+    let mut updated_from: Option<String> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -121,6 +124,19 @@ fn parse_args() -> Args {
             "--no-browser" => open_ui = false,
             "--open" => open_ui = true,
             "--check" => check_only = true,
+            "--updated-from" => {
+                if let Some(v) = it.next() {
+                    let clean: String = v
+                        .trim()
+                        .chars()
+                        .take(24)
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                        .collect();
+                    if !clean.is_empty() {
+                        updated_from = Some(clean);
+                    }
+                }
+            }
             "--version" | "-V" => {
                 println!("onseiman {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -134,6 +150,7 @@ fn parse_args() -> Args {
         port,
         open_ui,
         check_only,
+        updated_from,
     }
 }
 
@@ -162,6 +179,17 @@ fn runtime_info_path(root_dir: &Path) -> PathBuf {
 async fn main() {
     let args = parse_args();
     let ctx = Arc::new(AppContext::new(args.root.clone()));
+
+    if let Some(ref prev) = args.updated_from {
+        ctx.set_just_updated_from(prev.clone());
+        append_log(
+            &ctx.root_dir,
+            &format!(
+                "v{prev} から v{} へ更新して起動しました",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+    }
 
     {
         let init_cfg = ctx.config.lock().unwrap().clone();
@@ -308,8 +336,15 @@ async fn main() {
                     TrayEvent::OpenDict => {
                         open_or_focus_browser(&ctx_tray, &url_tray, "dict", Some(&profile))
                     }
-                    TrayEvent::OpenSettings | TrayEvent::CheckUpdate => {
+                    TrayEvent::OpenSettings => {
                         open_or_focus_browser(&ctx_tray, &url_tray, "settings", Some(&profile))
+                    }
+                    TrayEvent::CheckUpdate => {
+                        let c = ctx_tray.clone();
+                        thread::spawn(move || {
+                            let _ = refresh_latest_update(&c);
+                        });
+                        open_or_focus_browser(&ctx_tray, &url_tray, "update", Some(&profile));
                     }
                     TrayEvent::OpenHelp => {
                         open_or_focus_browser(&ctx_tray, &url_tray, "help", Some(&profile))
@@ -478,6 +513,26 @@ async fn main() {
         });
     }
 
+    if args.updated_from.is_some() {
+        let init_cfg = ctx.config.lock().unwrap().clone();
+        play_beep(init_cfg.beep_enabled, 1040, 70);
+        if init_cfg.show_overlay {
+            let my_gen = overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            overlay.set_state(OverlayState::Done {
+                text: format!("v{} に更新しました", env!("CARGO_PKG_VERSION")),
+                can_revert_ai: false,
+            });
+            let ov_hide = Arc::clone(&overlay);
+            let gen_check = Arc::clone(&overlay_gen);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(3200));
+                if gen_check.load(Ordering::SeqCst) == my_gen {
+                    ov_hide.set_state(OverlayState::Hidden);
+                }
+            });
+        }
+    }
+
     // バックグラウンドでサーバーの生死確認＋トレイ色を状態に合わせる＋マイク待機（keep_mic_open）
     // マイク待機より先にサーバー確認を済ませ、管理画面を開いた直後から ai_available 等を参照できるようにする
     {
@@ -499,6 +554,18 @@ async fn main() {
                     ),
                     Err(e) => append_log(&ctx_health.root_dir, &format!("マイク待機失敗: {e}")),
                 }
+            }
+        });
+    }
+
+    // 起動時と 24 時間ごとに新しい版の有無をバックグラウンドで確認する
+    {
+        let ctx_upd = ctx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            loop {
+                let _ = refresh_latest_update(&ctx_upd);
+                thread::sleep(Duration::from_secs(24 * 3600));
             }
         });
     }

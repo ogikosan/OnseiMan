@@ -501,17 +501,88 @@
     showSettingsSection(sec);
   })();
 
+  function openUpdateSection() {
+    switchTab("settings");
+    showSettingsSection("update");
+    const card = $("#ver-card");
+    if (card) {
+      setTimeout(() => {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        card.classList.remove("flash");
+        void card.offsetWidth;
+        card.classList.add("flash");
+      }, 50);
+    }
+  }
+
   // トレイのメニューから押されて、窓が前に出たとき: 頼まれたタブに切り替える
   async function checkUiRequest() {
     try {
       const r = await api("/api/ui-request");
-      if (r.tab) switchTab(r.tab);
+      if (r.tab === "update") {
+        openUpdateSection();
+        loadHeader();
+      } else if (r.tab) {
+        switchTab(r.tab);
+      }
     } catch {}
   }
   window.addEventListener("focus", checkUiRequest);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) checkUiRequest(); });
 
-  // ---- 新しい版のお知らせ ----
+  // ---- 新しい版のお知らせ・更新進行表示 ----
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const verTag = (v) => (String(v || "").startsWith("v") ? String(v) : `v${v}`);
+  let updateInProgress = false;
+  let pollFailCount = 0;
+
+  function markPollOk() {
+    pollFailCount = 0;
+    const disc = $("#disconnected-banner");
+    if (disc) disc.hidden = true;
+  }
+
+  function markPollFail() {
+    if (updateInProgress) return;
+    pollFailCount += 1;
+    if (pollFailCount >= 2) {
+      const disc = $("#disconnected-banner");
+      if (disc) disc.hidden = false;
+    }
+  }
+
+  $("#btn-disc-close").addEventListener("click", () => {
+    try { window.close(); } catch {}
+    toast("自動で閉じない場合は、右上の × でこの画面を閉じてください");
+  });
+
+  function renderJustUpdated(prev, cur) {
+    const box = $("#updated-done-banner");
+    if (!box) return;
+    if (prev) {
+      box.hidden = false;
+      $("#udb-title").textContent = `OnseiMan を ${verTag(prev)} → ${verTag(cur)} に更新しました`;
+    } else {
+      box.hidden = true;
+    }
+  }
+
+  $("#btn-updated-done-ok").addEventListener("click", () => {
+    $("#updated-done-banner").hidden = true;
+    api("/api/update/ack", {}).catch(() => {});
+  });
+
+  function setUpdateStep(stepNum, stepState) {
+    const el = $(`#upd-step-${stepNum}`);
+    if (el) el.className = `upd-step ${stepState}`;
+  }
+
+  function resetUpdateButtons() {
+    $("#btn-update-run").disabled = false;
+    $("#btn-ver-run").disabled = false;
+    $("#btn-ver-check").disabled = false;
+  }
+
   function renderUpdate(u) {
     const box = $("#update-banner");
     let later = "";
@@ -529,20 +600,121 @@
     try { sessionStorage.setItem("onseiman.updateLater", $("#update-banner").dataset.version || ""); } catch {}
     $("#update-banner").hidden = true;
   });
+
   // 「今すぐ更新」（お知らせの帯と、設定の「新しい版にする」の両方から）
   async function runUpdate(v) {
+    const targetVer = v || $("#ver-current").textContent || "";
     const ok = await askConfirm(
-      `${v} に更新します`,
-      "OnseiMan をいったん終了して新しくし、起動し直します。\n設定・辞書・履歴はそのまま残ります。前の版は backup フォルダに残ります。",
-      "更新する", "やめる");
+      `${verTag(targetVer)} に更新します`,
+      "更新の流れ：\n"
+        + "1. 新しい版をダウンロードして安全確認します\n"
+        + "2. OnseiMan を自動で入れ替えて起動し直します\n"
+        + "3. 新しい OnseiMan の画面が自動で開きます\n\n"
+        + "設定・辞書・履歴はそのまま残り、前の版は backup フォルダに保管されます。",
+      "更新を始める", "やめる");
     if (!ok) return;
+
+    updateInProgress = true;
+    $("#disconnected-banner").hidden = true;
+    $("#btn-update-run").disabled = true;
+    $("#btn-ver-run").disabled = true;
+    $("#btn-ver-check").disabled = true;
+
+    const ov = $("#update-overlay");
+    ov.hidden = false;
+    $("#upd-ov-title").textContent = `${verTag(targetVer)} に更新しています`;
+    $("#upd-ov-sub").textContent = "そのまま少しお待ちください。完了すると新しい OnseiMan の画面が自動で開きます。";
+    $("#upd-ov-err").hidden = true;
+    $("#upd-ov-err").textContent = "";
+    $("#upd-ov-actions").hidden = true;
+    setUpdateStep(1, "active");
+    setUpdateStep(2, "pending");
+    setUpdateStep(3, "pending");
+    $("#ver-status").textContent = "更新ファイルをダウンロードして確認しています…";
+
+    async function waitForRestartAndFinish(doneVer) {
+      setUpdateStep(1, "done");
+      setUpdateStep(2, "active");
+      setUpdateStep(3, "pending");
+      $("#upd-ov-sub").textContent = "OnseiMan を入れ替えて起動し直しています（数秒お待ちください）";
+      $("#ver-status").textContent = "入れ替えて起動し直しています…";
+
+      let restarted = false;
+      for (let i = 0; i < 25; i++) {
+        await sleep(600);
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 1200);
+        try {
+          const r = await fetch("/api/state", { credentials: "same-origin", signal: ctrl.signal });
+          clearTimeout(tid);
+          if (!r.ok) { restarted = true; break; }
+          const st = await r.json().catch(() => null);
+          if (st && st.version && pageVersion && st.version !== pageVersion) {
+            restarted = true;
+            break;
+          }
+        } catch {
+          clearTimeout(tid);
+          restarted = true;
+          break;
+        }
+      }
+
+      if (!restarted) {
+        $("#upd-ov-title").textContent = "再起動の確認がタイムアウトしました";
+        $("#upd-ov-err").textContent = "自動で開き直らない場合は、OnseiMan を起動し直してください。";
+        $("#upd-ov-err").hidden = false;
+        $("#btn-upd-ov-close").textContent = "閉じる";
+        $("#upd-ov-actions").hidden = false;
+        $("#btn-upd-ov-close").onclick = () => {
+          ov.hidden = true;
+          updateInProgress = false;
+          resetUpdateButtons();
+        };
+        return;
+      }
+
+      setUpdateStep(2, "done");
+      setUpdateStep(3, "active");
+      $("#upd-ov-sub").textContent = "新しい OnseiMan を起動しています。まもなく新しい画面が自動で開きます…";
+      await sleep(3500);
+
+      setUpdateStep(3, "done");
+      $("#upd-ov-title").textContent = `${verTag(doneVer)} への更新が完了しました`;
+      $("#upd-ov-sub").textContent = "新しく開いた OnseiMan の画面をお使いください。この古い画面は閉じて大丈夫です。";
+      $("#btn-upd-ov-close").textContent = "この画面を閉じる";
+      $("#upd-ov-actions").hidden = false;
+      $("#btn-upd-ov-close").onclick = () => {
+        try { window.close(); } catch {}
+        ov.hidden = true;
+        $("#disconnected-banner").hidden = false;
+        toast("ブラウザの制限で閉じない場合は、右上の × でこの画面を閉じてください");
+      };
+      try { window.close(); } catch {}
+    }
+
     try {
-      await api("/api/update/run", {});
-      $("#btn-update-run").disabled = true;
-      $("#btn-ver-run").disabled = true;
-      $("#ver-status").textContent = "更新しています。まもなく起動し直します…";
-      toast("更新を始めました。まもなく OnseiMan が起動し直します");
-    } catch (e) { toast(e.message, "err"); }
+      const res = await api("/api/update/run", {});
+      await waitForRestartAndFinish(res.version || targetVer);
+    } catch (e) {
+      if (e instanceof TypeError) {
+        await waitForRestartAndFinish(targetVer);
+        return;
+      }
+      const msg = (e && e.message) ? e.message : "更新に失敗しました";
+      $("#upd-ov-title").textContent = "更新できませんでした";
+      $("#upd-ov-sub").textContent = "前の版のまま動き続けています。通信状況を確認して、もう一度お試しください。";
+      $("#upd-ov-err").textContent = msg;
+      $("#upd-ov-err").hidden = false;
+      $("#ver-status").textContent = `更新できませんでした: ${msg}`;
+      $("#btn-upd-ov-close").textContent = "閉じる";
+      $("#upd-ov-actions").hidden = false;
+      $("#btn-upd-ov-close").onclick = () => {
+        ov.hidden = true;
+        updateInProgress = false;
+        resetUpdateButtons();
+      };
+    }
   }
   $("#btn-update-run").addEventListener("click", () => runUpdate($("#update-banner").dataset.version || ""));
 
@@ -578,17 +750,7 @@
   });
   $("#btn-ver-run").addEventListener("click", () => runUpdate($("#btn-ver-run").dataset.version || ""));
   // 右上の版のボタン → 設定の「新しい版にする」へ
-  $("#ver-btn").addEventListener("click", () => {
-    switchTab("settings");
-    showSettingsSection("update");
-    const card = $("#ver-card");
-    setTimeout(() => {
-      card.scrollIntoView({ behavior: "smooth", block: "center" });
-      card.classList.remove("flash");
-      void card.offsetWidth;
-      card.classList.add("flash");
-    }, 50);
-  });
+  $("#ver-btn").addEventListener("click", openUpdateSection);
 
   // ---- 認識役のパソコンが古い版のとき ----
   function renderServerOutdated(list) {
@@ -675,6 +837,7 @@
     const cc = $("#cand-count");
     cc.textContent = String((st.candidates || []).length);
     cc.classList.toggle("has-items", (st.candidates || []).length > 0);
+    renderJustUpdated(st.just_updated_from, st.version);
     renderUpdate(st.update);
     renderServerOutdated(st.server_outdated);
     renderVersionCard(st);
@@ -685,7 +848,13 @@
     pill.title = st.update ? "新しい版があります。押すと「新しい版にする」を開きます" : "押すと「新しい版にする」を開きます（更新を確認できます）";
   }
   async function loadHeader() {
-    try { renderHeader(await api("/api/state")); } catch (e) { console.error(e); }
+    try {
+      renderHeader(await api("/api/state"));
+      markPollOk();
+    } catch (e) {
+      markPollFail();
+      console.error(e);
+    }
   }
   // 3 秒ごとに取りに行くが、中身が前回と同じなら描き直さない（大きな画面だと、描き直しが重い）
   let lastListSig = "";
@@ -699,6 +868,7 @@
         applyHelpImages();
       }
       renderHeader(state);
+      markPollOk();
       renderStats(state.stats || {});
       const revBtn = $("#btn-revert-ai");
       if (revBtn) {
@@ -714,6 +884,7 @@
         renderCandidates();
       }
     } catch (e) {
+      markPollFail();
       console.error(e);
     }
   }
@@ -1974,8 +2145,13 @@
 
   // Initial load + live polling every 3s for history/candidates
   const initialTab = (location.hash || "#history").replace("#", "");
-  switchTab(["history", "candidates", "dict", "settings", "help"].includes(initialTab) ? initialTab : "history");
-  if (!["history", "candidates", "help"].includes(initialTab)) loadState();   // 上の表示（接続・候補の数）
+  if (initialTab === "update") {
+    openUpdateSection();
+    loadState();
+  } else {
+    switchTab(["history", "candidates", "dict", "settings", "help"].includes(initialTab) ? initialTab : "history");
+    if (!["history", "candidates", "help"].includes(initialTab)) loadState();   // 上の表示（接続・候補の数）
+  }
   setInterval(() => {
     if (document.hidden) return;
     if (!$("#view-history").hidden || !$("#view-candidates").hidden) {

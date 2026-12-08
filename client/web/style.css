@@ -545,3 +545,43 @@ details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); fon
 .mt-verdict.ok { color: #1f9d55; } .mt-verdict.warn { color: var(--warn); } .mt-verdict.ng { color: var(--danger); }
 .mt-text { overflow-wrap: anywhere; }
 @media (max-width: 640px) { .mic-test { margin-left: 0; } }
+
+/* ---- 自動更新の進行・完了・切断バナー ---- */
+.updated-done-banner { border-left-color: var(--good); }
+.disconnected-banner { border-left-color: var(--warn); }
+
+.upd-overlay {
+  position: fixed; inset: 0; z-index: 200;
+  display: grid; place-items: center; padding: 20px;
+  background: rgba(10, 14, 24, .64);
+  backdrop-filter: blur(8px);
+}
+.upd-overlay[hidden] { display: none; }
+.upd-card {
+  width: min(460px, 100%); padding: 24px 26px; border-radius: 18px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.upd-card h3 { margin: 0; font-size: 18px; }
+.upd-card p { margin: 0; font-size: 13.5px; line-height: 1.65; }
+.upd-steps { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.upd-step { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: var(--muted); }
+.upd-step.active { color: var(--text); font-weight: 600; }
+.upd-step.done { color: var(--text); }
+.upd-dot {
+  width: 18px; height: 18px; flex: none; border-radius: 50%;
+  border: 2px solid var(--line); display: grid; place-items: center;
+  font-size: 11px; font-weight: 700;
+}
+.upd-step.active .upd-dot {
+  border-color: var(--accent-soft); border-top-color: var(--accent);
+  animation: upd-spin .8s linear infinite;
+}
+.upd-step.done .upd-dot { border-color: var(--good); background: var(--good); color: #fff; }
+.upd-step.done .upd-dot::after { content: "✓"; }
+@keyframes upd-spin { to { transform: rotate(360deg); } }
+.upd-err {
+  font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: rgba(239, 68, 68, .12); border: 1px solid rgba(239, 68, 68, .35);
+  border-radius: 10px; padding: 10px 12px;
+}
+.upd-ov-actions { justify-content: flex-end; margin-top: 4px; }
