@@ -5,7 +5,7 @@
 //! JWKS で ID トークン RS256 署名検証 → OS 暗号化保存（Windows DPAPI / macOS Keychain）→
 //! `POST https://api.openai.com/v1/responses`（`store: false`, `stream: true`）で文章整形を行う。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -80,7 +80,18 @@ fn now_sec() -> u64 {
 
 fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .max_idle_connections_per_host(4)
+            .build()
+    })
+}
+
+fn unsupported_minimal_reasoning_models() -> &'static Mutex<HashSet<String>> {
+    static MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    MODELS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn load_registration(root: &Path) -> Registration {
@@ -405,28 +416,53 @@ fn call_responses_sse(
             .send_json(body)
             .map_err(Box::new)
     };
-    let resp = match send(true) {
-        Ok(r) => r,
-        Err(e) => match *e {
-            ureq::Error::Status(400, _) => match send(false) {
-                Ok(r) => r,
-                Err(e2) => match *e2 {
-                    ureq::Error::Status(code, r) => {
-                        let v: serde_json::Value =
-                            read_json_limited(r, 64 * 1024).unwrap_or_default();
-                        let err_code = v["error"]["code"].as_str().unwrap_or("");
-                        return Err(explain_error(code, err_code));
-                    }
-                    other => return Err(format!("ChatGPT につながりませんでした: {other}")),
-                },
+    let skip_minimal = unsupported_minimal_reasoning_models()
+        .lock()
+        .map(|g| g.contains(resolved_model))
+        .unwrap_or(false);
+    let resp = if skip_minimal {
+        match send(false) {
+            Ok(r) => r,
+            Err(e) => match *e {
+                ureq::Error::Status(code, r) => {
+                    let v: serde_json::Value =
+                        read_json_limited(r, 64 * 1024).unwrap_or_default();
+                    let err_code = v["error"]["code"].as_str().unwrap_or("");
+                    return Err(explain_error(code, err_code));
+                }
+                other => return Err(format!("ChatGPT につながりませんでした: {other}")),
             },
-            ureq::Error::Status(code, r) => {
-                let v: serde_json::Value = read_json_limited(r, 64 * 1024).unwrap_or_default();
-                let err_code = v["error"]["code"].as_str().unwrap_or("");
-                return Err(explain_error(code, err_code));
-            }
-            other => return Err(format!("ChatGPT につながりませんでした: {other}")),
-        },
+        }
+    } else {
+        match send(true) {
+            Ok(r) => r,
+            Err(e) => match *e {
+                ureq::Error::Status(400, _) => match send(false) {
+                    Ok(r) => {
+                        if let Ok(mut g) = unsupported_minimal_reasoning_models().lock() {
+                            g.insert(resolved_model.to_string());
+                        }
+                        r
+                    }
+                    Err(e2) => match *e2 {
+                        ureq::Error::Status(code, r) => {
+                            let v: serde_json::Value =
+                                read_json_limited(r, 64 * 1024).unwrap_or_default();
+                            let err_code = v["error"]["code"].as_str().unwrap_or("");
+                            return Err(explain_error(code, err_code));
+                        }
+                        other => return Err(format!("ChatGPT につながりませんでした: {other}")),
+                    },
+                },
+                ureq::Error::Status(code, r) => {
+                    let v: serde_json::Value =
+                        read_json_limited(r, 64 * 1024).unwrap_or_default();
+                    let err_code = v["error"]["code"].as_str().unwrap_or("");
+                    return Err(explain_error(code, err_code));
+                }
+                other => return Err(format!("ChatGPT につながりませんでした: {other}")),
+            },
+        }
     };
     let text = read_sse_stream(resp.into_reader())?;
     Ok(LlmResult {
@@ -441,9 +477,17 @@ const MAX_SSE_TEXT_BYTES: usize = 512 * 1024;
 
 fn read_sse_stream(reader: impl Read) -> Result<String, String> {
     let mut text = String::new();
-    for line in BufReader::new(reader.take(MAX_SSE_BYTES)).lines() {
-        let line = line.map_err(|e| format!("応答の読み取りに失敗しました: {e}"))?;
-        let Some(data) = line.strip_prefix("data:") else {
+    let mut br = BufReader::new(reader.take(MAX_SSE_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = br
+            .read_line(&mut line)
+            .map_err(|e| format!("応答の読み取りに失敗しました: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:") else {
             continue;
         };
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
@@ -457,7 +501,18 @@ fn read_sse_stream(reader: impl Read) -> Result<String, String> {
                 }
                 text.push_str(delta);
             }
-            "response.completed" => return Ok(text),
+            "response.completed" => {
+                // チャンク終端（0\r\n\r\n）を読み切って TLS ソケットをキープアライブプールへ返却する
+                let mut sink = [0u8; 512];
+                let mut rem = 4096usize;
+                while rem > 0 {
+                    match br.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => rem = rem.saturating_sub(k),
+                    }
+                }
+                return Ok(text);
+            }
             "response.failed" => {
                 let code = event["response"]["error"]["code"].as_str().unwrap_or("");
                 return Err(explain_error(0, code));

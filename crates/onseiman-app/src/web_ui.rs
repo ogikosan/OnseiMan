@@ -3,7 +3,9 @@
 //! Python 版 `client/web_ui.py` と同じセキュリティ防御（Host / Origin / Sec-Fetch-Site /
 //! JSON 限定 POST / CSP / クリックジャッキング防止）と JSON 契約を保つ。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -111,14 +113,13 @@ pub struct LocalSetupState {
 
 fn local_models_json(root: &FsPath) -> Value {
     Value::Array(
-        AsrModel::all()
-            .iter()
-            .copied()
-            .map(|m| {
+        speech_setup::all_models_ready(root)
+            .into_iter()
+            .map(|(m, ready)| {
                 json!({
                     "id": m.id(),
                     "name": m.ui_label(),
-                    "ready": speech_setup::ready_for(root, m),
+                    "ready": ready,
                     "size_label": m.size_label(),
                     "desc": m.short_desc(),
                     "supports_keywords": m.supports_keywords(),
@@ -126,6 +127,21 @@ fn local_models_json(root: &FsPath) -> Value {
             })
             .collect(),
     )
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct StateQuery {
+    header_only: Option<u8>,
+    since_history: Option<u64>,
+    since_candidates: Option<u64>,
+}
+
+struct FlagReset(Arc<AtomicBool>);
+
+impl Drop for FlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -251,7 +267,7 @@ pub struct AppContext {
     pub auth_token: String,
     pub port: Mutex<u16>,
     pub config: Mutex<ClientConfig>,
-    pub dict: Mutex<CustomDictionary>,
+    pub dict: Mutex<Arc<CustomDictionary>>,
     pub dict_io: Mutex<()>,
     pub external_dict_statuses: Mutex<Vec<ExternalDictStatus>>,
     pub history: Mutex<HistoryStore>,
@@ -266,11 +282,14 @@ pub struct AppContext {
     pub local_setup: Mutex<LocalSetupState>,
     pub last_paste: Mutex<Option<LastPasteRecord>>,
     pub ui_ever_connected: AtomicBool,
+    pub is_dev: bool,
+    health_check_in_flight: Arc<AtomicBool>,
     pub just_updated_from: Mutex<Option<String>>,
 }
 
 impl AppContext {
     pub fn new(root_dir: PathBuf) -> Self {
+        let is_dev = root_dir.join(".git").exists();
         let config_path = root_dir.join("config.json");
         let dict_path = root_dir.join("dict.json");
         let logs_dir = root_dir.join("logs");
@@ -291,7 +310,7 @@ impl AppContext {
             auth_token: generate_auth_token(),
             port: Mutex::new(18765),
             config: Mutex::new(cfg),
-            dict: Mutex::new(dict),
+            dict: Mutex::new(Arc::new(dict)),
             dict_io: Mutex::new(()),
             external_dict_statuses: Mutex::new(ext_statuses),
             history: Mutex::new(history),
@@ -306,6 +325,8 @@ impl AppContext {
             local_setup: Mutex::new(LocalSetupState::default()),
             last_paste: Mutex::new(None),
             ui_ever_connected: AtomicBool::new(false),
+            is_dev,
+            health_check_in_flight: Arc::new(AtomicBool::new(false)),
             just_updated_from: Mutex::new(None),
         }
     }
@@ -343,7 +364,7 @@ impl AppContext {
         let (fresh, statuses) =
             CustomDictionary::load_with_external_tsvs(&self.dict_path, &ext_paths);
         if let Ok(mut d) = self.dict.lock() {
-            *d = fresh;
+            *d = Arc::new(fresh);
         }
         if let Ok(mut st) = self.external_dict_statuses.lock() {
             *st = statuses;
@@ -647,39 +668,12 @@ fn json_no_store(status: StatusCode, val: Value) -> Response {
 
 // -------------------- GET Handlers --------------------
 
-async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
+async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<StateQuery>) -> Response {
     ctx.mark_ui_connected();
     let cfg = ctx.config.lock().unwrap().clone();
     let backend = ctx.transcriber.last_backend_status();
     let server_name = ctx.transcriber.preferred_server_name(&cfg);
-    let (history_entries, stats) = {
-        let hist = ctx.history.lock().unwrap();
-        let entries = hist
-            .get_history()
-            .into_iter()
-            .take(200)
-            .map(|e| {
-                let has_audio = !e.audio.is_empty() && ctx.audio_dir.join(&e.audio).is_file();
-                let raw_text = if e.raw_text.is_empty() {
-                    e.text.clone()
-                } else {
-                    e.raw_text.clone()
-                };
-                json!({
-                    "timestamp": e.timestamp,
-                    "backend": e.backend,
-                    "elapsed_ms": (e.elapsed_ms * 10.0).round() / 10.0,
-                    "duration_sec": (e.duration_sec * 100.0).round() / 100.0,
-                    "raw_text": raw_text,
-                    "text": e.text,
-                    "audio": e.audio,
-                    "has_audio": has_audio,
-                    "failed": e.failed,
-                })
-            })
-            .collect::<Vec<_>>();
-        (entries, hist.stats())
-    };
+    let active_model = ctx.transcriber.active_model_label(&cfg);
 
     let mode_label = if cfg.hotkey_mode.eq_ignore_ascii_case("hold") {
         "長押し"
@@ -688,10 +682,6 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
     };
     let hotkey_info = format!("{} ({})", cfg.hotkey, mode_label);
 
-    let (cands, dism) = {
-        let cs = ctx.candidates.lock().unwrap();
-        (cs.candidates().to_vec(), cs.dismissed().to_vec())
-    };
     let (can_revert_ai, last_ai_preview) = ctx
         .last_paste
         .lock()
@@ -703,30 +693,145 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
             })
         })
         .unwrap_or((false, String::new()));
-    let active_model = ctx.transcriber.active_model_label(&cfg);
-    json_no_store(
-        StatusCode::OK,
-        json!({
-            "backend": backend,
-            "server_name": server_name,
-            "active_model": active_model,
-            "hotkey_info": hotkey_info,
-            "hotkey": cfg.hotkey,
-            "ai_hotkey": cfg.ai_hotkey,
-            "hotkey_extra": cfg.hotkey_extra,
-            "history": history_entries,
-            "stats": stats,
-            "candidates": cands,
-            "dismissed": dism,
-            "can_revert_ai": can_revert_ai,
-            "last_ai_preview": last_ai_preview,
-            "update": ctx.latest_update.lock().ok().and_then(|g| g.clone()).unwrap_or(Value::Null),
-            "just_updated_from": ctx.just_updated_from.lock().ok().and_then(|g| g.clone()).unwrap_or_default(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "ui_theme": cfg.ui_theme,
-            "server_outdated": [],
-        }),
-    )
+    let update = ctx
+        .latest_update
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or(Value::Null);
+    let just_updated_from = ctx
+        .just_updated_from
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+
+    if params.header_only == Some(1) {
+        let history_rev = ctx.history.lock().unwrap().revision();
+        let (candidates_count, candidates_rev) = {
+            let cs = ctx.candidates.lock().unwrap();
+            (cs.candidates().len(), cs.revision())
+        };
+        return json_no_store(
+            StatusCode::OK,
+            json!({
+                "backend": backend,
+                "server_name": server_name,
+                "active_model": active_model,
+                "hotkey_info": hotkey_info,
+                "hotkey": cfg.hotkey,
+                "ai_hotkey": cfg.ai_hotkey,
+                "hotkey_extra": cfg.hotkey_extra,
+                "candidates_count": candidates_count,
+                "history_rev": history_rev,
+                "candidates_rev": candidates_rev,
+                "can_revert_ai": can_revert_ai,
+                "last_ai_preview": last_ai_preview,
+                "update": update,
+                "just_updated_from": just_updated_from,
+                "version": env!("CARGO_PKG_VERSION"),
+                "ui_theme": cfg.ui_theme,
+                "server_outdated": [],
+            }),
+        );
+    }
+
+    let (history_rev, stats, raw_entries) = {
+        let hist = ctx.history.lock().unwrap();
+        let rev = hist.revision();
+        let stats = hist.stats();
+        let raw = if params.since_history == Some(rev) {
+            None
+        } else {
+            Some(hist.entries_rev().take(200).cloned().collect::<Vec<_>>())
+        };
+        (rev, stats, raw)
+    };
+    let history_unchanged = raw_entries.is_none();
+
+    let (candidates_rev, candidates_count, cand_payload) = {
+        let cs = ctx.candidates.lock().unwrap();
+        let rev = cs.revision();
+        let cnt = cs.candidates().len();
+        let payload = if params.since_candidates == Some(rev) {
+            None
+        } else {
+            Some((cs.candidates().to_vec(), cs.dismissed().to_vec()))
+        };
+        (rev, cnt, payload)
+    };
+    let candidates_unchanged = cand_payload.is_none();
+
+    let history_entries = if let Some(entries) = raw_entries {
+        let audio_dir = ctx.audio_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let existing_audio: HashSet<OsString> = std::fs::read_dir(&audio_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|de| de.file_type().map(|ft| ft.is_file()).unwrap_or(false))
+                .map(|de| de.file_name())
+                .collect();
+            entries
+                .into_iter()
+                .map(|e| {
+                    let has_audio = !e.audio.is_empty()
+                        && existing_audio.contains(std::ffi::OsStr::new(&e.audio));
+                    let raw_text = if e.raw_text.is_empty() {
+                        e.text.clone()
+                    } else {
+                        e.raw_text
+                    };
+                    json!({
+                        "timestamp": e.timestamp,
+                        "backend": e.backend,
+                        "elapsed_ms": (e.elapsed_ms * 10.0).round() / 10.0,
+                        "duration_sec": (e.duration_sec * 100.0).round() / 100.0,
+                        "raw_text": raw_text,
+                        "text": e.text,
+                        "audio": e.audio,
+                        "has_audio": has_audio,
+                        "failed": e.failed,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut obj = Map::new();
+    obj.insert("backend".into(), json!(backend));
+    obj.insert("server_name".into(), json!(server_name));
+    obj.insert("active_model".into(), json!(active_model));
+    obj.insert("hotkey_info".into(), json!(hotkey_info));
+    obj.insert("hotkey".into(), json!(cfg.hotkey));
+    obj.insert("ai_hotkey".into(), json!(cfg.ai_hotkey));
+    obj.insert("hotkey_extra".into(), json!(cfg.hotkey_extra));
+    obj.insert("candidates_count".into(), json!(candidates_count));
+    obj.insert("history_rev".into(), json!(history_rev));
+    obj.insert("candidates_rev".into(), json!(candidates_rev));
+    obj.insert("history_unchanged".into(), json!(history_unchanged));
+    obj.insert("candidates_unchanged".into(), json!(candidates_unchanged));
+    if !history_unchanged {
+        obj.insert("history".into(), Value::Array(history_entries));
+    }
+    obj.insert("stats".into(), json!(stats));
+    if let Some((cands, dism)) = cand_payload {
+        obj.insert("candidates".into(), json!(cands));
+        obj.insert("dismissed".into(), json!(dism));
+    }
+    obj.insert("can_revert_ai".into(), json!(can_revert_ai));
+    obj.insert("last_ai_preview".into(), json!(last_ai_preview));
+    obj.insert("update".into(), update);
+    obj.insert("just_updated_from".into(), json!(just_updated_from));
+    obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    obj.insert("ui_theme".into(), json!(cfg.ui_theme));
+    obj.insert("server_outdated".into(), json!([]));
+    json_no_store(StatusCode::OK, Value::Object(obj))
 }
 
 async fn get_dict(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -751,9 +856,19 @@ async fn get_dict(State(ctx): State<Arc<AppContext>>) -> Response {
 }
 
 async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
-    let cfg = ClientConfig::load(&ctx.config_path);
+    let cfg = ctx.config.lock().unwrap().clone();
+    let root = ctx.root_dir.clone();
+    let (mics_dev, startup_enabled, local_models) = tokio::task::spawn_blocking(move || {
+        (
+            list_input_devices(),
+            startup::is_enabled("OnseiMan"),
+            local_models_json(&root),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false, json!([])));
     let mut mics = vec![DEFAULT_MIC_LABEL.to_string()];
-    mics.extend(list_input_devices());
+    mics.extend(mics_dev);
     let current_mic = cfg
         .microphone
         .as_ref()
@@ -789,16 +904,24 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
     };
     let mut server_info = ctx.transcriber.server_info_snapshot();
     if cfg.uses_servers() && !cfg.server_urls.is_empty() {
-        let trans = Arc::clone(&ctx.transcriber);
-        let cfg_check = cfg.clone();
         if server_info.is_empty() {
+            let trans = Arc::clone(&ctx.transcriber);
+            let cfg_check = cfg.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = trans.check_server_health(&cfg_check);
             })
             .await;
             server_info = ctx.transcriber.server_info_snapshot();
-        } else {
+        } else if ctx
+            .health_check_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let flag = Arc::clone(&ctx.health_check_in_flight);
+            let trans = Arc::clone(&ctx.transcriber);
+            let cfg_check = cfg.clone();
             tokio::task::spawn_blocking(move || {
+                let _reset = FlagReset(flag);
                 let _ = trans.check_server_health(&cfg_check);
             });
         }
@@ -821,7 +944,7 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "mic_gain_db": cfg.mic_gain_db,
             "keywords_alpha": cfg.keywords_alpha,
             "retention_policy": cfg.retention_policy,
-            "startup_enabled": startup::is_enabled("OnseiMan"),
+            "startup_enabled": startup_enabled,
             "remove_fillers": cfg.remove_fillers,
             "normalize_text": cfg.normalize_text,
             "voice_commands": cfg.voice_commands,
@@ -845,7 +968,7 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "recognition_place": place,
             "local_fallback": cfg.local_fallback,
             "local_model": AsrModel::from_config(&cfg.local_model).id(),
-            "local_models": local_models_json(&ctx.root_dir),
+            "local_models": local_models,
             "local_setup": ctx.local_setup.lock().map(|g| g.clone()).unwrap_or_default(),
             "server_info": server_info,
             "dict_share": if matches!(cfg.dict_share.as_str(), "server" | "folder") { cfg.dict_share.as_str() } else { "" },
@@ -985,12 +1108,12 @@ async fn post_mic_test_start(State(ctx): State<Arc<AppContext>>) -> Response {
         }
         let wav = onseiman_core::audio::encode_wav(&samples, 16_000);
         let dict = ctx_bg.dict.lock().unwrap().clone();
-        let hotwords = dict.active_hotwords();
-        let readings = dict.readings();
-        match ctx_bg
-            .transcriber
-            .transcribe_wav(&cfg, &wav, &hotwords, &readings)
-        {
+        match ctx_bg.transcriber.transcribe_wav(
+            &cfg,
+            &wav,
+            dict.active_hotwords_slice(),
+            dict.active_readings(),
+        ) {
             Ok(res) => {
                 if let Ok(mut st) = ctx_bg.mic_test.lock() {
                     st.state = "done".into();
@@ -1052,62 +1175,115 @@ async fn get_audio(
         Ok(p) => p,
         Err(st) => return st.into_response(),
     };
-    let Ok(data) = std::fs::read(&target) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let total = data.len();
-    if total > 0 {
-        if let Some(rng) = req
-            .headers()
-            .get(header::RANGE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(rest) = rng.strip_prefix("bytes=") {
-                let part = rest.split(',').next().unwrap_or("").trim();
-                if let Some((s_str, e_str)) = part.split_once('-') {
-                    let start = s_str
-                        .parse::<usize>()
-                        .unwrap_or(0)
-                        .min(total.saturating_sub(1));
-                    let end = e_str
-                        .parse::<usize>()
-                        .unwrap_or(total.saturating_sub(1))
-                        .clamp(start, total.saturating_sub(1));
-                    let chunk = data[start..=end].to_vec();
-                    return Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header(header::CONTENT_TYPE, "audio/wav")
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .header(
-                            header::CONTENT_RANGE,
-                            format!("bytes {start}-{end}/{total}"),
-                        )
-                        .header(header::CONTENT_LENGTH, chunk.len())
-                        .body(Body::from(chunk))
-                        .unwrap();
+    let range_hdr = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    enum AudioReadResult {
+        Full(Vec<u8>),
+        Partial {
+            chunk: Vec<u8>,
+            start: usize,
+            end: usize,
+            total: usize,
+        },
+        NotFound,
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let Ok(mut file) = std::fs::File::open(&target) else {
+            return AudioReadResult::NotFound;
+        };
+        let total = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        if total > 0 {
+            if let Some(rng) = range_hdr.as_deref() {
+                if let Some(rest) = rng.strip_prefix("bytes=") {
+                    let part = rest.split(',').next().unwrap_or("").trim();
+                    if let Some((s_str, e_str)) = part.split_once('-') {
+                        let start = s_str
+                            .parse::<usize>()
+                            .unwrap_or(0)
+                            .min(total.saturating_sub(1));
+                        let end = e_str
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .clamp(start, total.saturating_sub(1));
+                        let len = end - start + 1;
+                        if file.seek(SeekFrom::Start(start as u64)).is_ok() {
+                            let mut chunk = Vec::with_capacity(len);
+                            if (&mut file).take(len as u64).read_to_end(&mut chunk).is_ok() {
+                                return AudioReadResult::Partial {
+                                    chunk,
+                                    start,
+                                    end,
+                                    total,
+                                };
+                            }
+                        }
+                        return AudioReadResult::NotFound;
+                    }
                 }
             }
         }
+        let mut data = Vec::with_capacity(total);
+        if file.read_to_end(&mut data).is_err() {
+            return AudioReadResult::NotFound;
+        }
+        AudioReadResult::Full(data)
+    })
+    .await
+    .unwrap_or(AudioReadResult::NotFound);
+
+    match res {
+        AudioReadResult::NotFound => StatusCode::NOT_FOUND.into_response(),
+        AudioReadResult::Partial {
+            chunk,
+            start,
+            end,
+            total,
+        } => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total}"),
+            )
+            .header(header::CONTENT_LENGTH, chunk.len())
+            .body(Body::from(chunk))
+            .unwrap(),
+        AudioReadResult::Full(data) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::CONTENT_LENGTH, data.len())
+            .body(Body::from(data))
+            .unwrap(),
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "audio/wav")
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_LENGTH, total)
-        .body(Body::from(data))
-        .unwrap()
 }
 
-async fn get_index(State(ctx): State<Arc<AppContext>>) -> Response {
-    let prefer_disk = ctx.root_dir.join(".git").exists();
-    serve_static(&ctx.web_dir, "index.html", prefer_disk)
+fn if_none_match(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
 }
 
-async fn get_static(State(ctx): State<Arc<AppContext>>, Path(path): Path<String>) -> Response {
-    let prefer_disk = ctx.root_dir.join(".git").exists();
-    serve_static(&ctx.web_dir, &path, prefer_disk)
+async fn get_index(State(ctx): State<Arc<AppContext>>, headers: HeaderMap) -> Response {
+    serve_static(&ctx.web_dir, "index.html", ctx.is_dev, if_none_match(&headers))
+}
+
+async fn get_static(
+    State(ctx): State<Arc<AppContext>>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_static(&ctx.web_dir, &path, ctx.is_dev, if_none_match(&headers))
 }
 
 fn embedded_web_asset(rel: &str) -> Option<(&'static [u8], &'static str)> {
@@ -1193,7 +1369,50 @@ fn serve_disk_asset(web_dir: &FsPath, rel: &str, cache: &str) -> Option<Response
     )
 }
 
-fn serve_static(web_dir: &FsPath, rel: &str, prefer_disk: bool) -> Response {
+const STATIC_ETAG: &str = concat!("\"v", env!("CARGO_PKG_VERSION"), "\"");
+
+fn etag_matches(if_none_match: &str, expected: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|tok| {
+        let tok = tok.trim();
+        let tok = tok.strip_prefix("W/").unwrap_or(tok);
+        tok == expected
+    })
+}
+
+fn serve_embedded_asset(
+    bytes: &'static [u8],
+    ctype: &'static str,
+    cache: &'static str,
+    if_none_match: Option<&str>,
+) -> Response {
+    if if_none_match.is_some_and(|hdr| etag_matches(hdr, STATIC_ETAG)) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, STATIC_ETAG)
+            .header(header::CACHE_CONTROL, cache)
+            .body(Body::empty())
+            .unwrap();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::ETAG, STATIC_ETAG)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+fn serve_static(
+    web_dir: &FsPath,
+    rel: &str,
+    prefer_disk: bool,
+    if_none_match: Option<&str>,
+) -> Response {
     let rel = rel.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
     if rel.contains('\\')
@@ -1204,20 +1423,14 @@ fn serve_static(web_dir: &FsPath, rel: &str, prefer_disk: bool) -> Response {
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let cache = if rel.ends_with(".jpg") {
+    let cache = if rel.ends_with(".jpg") || rel.ends_with(".png") {
         "public, max-age=86400"
     } else {
         "no-cache"
     };
     if !prefer_disk {
         if let Some((bytes, ctype)) = embedded_web_asset(rel) {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, ctype)
-                .header(header::CACHE_CONTROL, cache)
-                .header(header::CONTENT_LENGTH, bytes.len())
-                .body(Body::from(bytes))
-                .unwrap();
+            return serve_embedded_asset(bytes, ctype, cache, if_none_match);
         }
     }
     if let Some(resp) = serve_disk_asset(web_dir, rel, cache) {
@@ -1225,13 +1438,7 @@ fn serve_static(web_dir: &FsPath, rel: &str, prefer_disk: bool) -> Response {
     }
     if prefer_disk {
         if let Some((bytes, ctype)) = embedded_web_asset(rel) {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, ctype)
-                .header(header::CACHE_CONTROL, cache)
-                .header(header::CONTENT_LENGTH, bytes.len())
-                .body(Body::from(bytes))
-                .unwrap();
+            return serve_embedded_asset(bytes, ctype, cache, if_none_match);
         }
     }
     StatusCode::NOT_FOUND.into_response()
@@ -1240,10 +1447,13 @@ fn serve_static(web_dir: &FsPath, rel: &str, prefer_disk: bool) -> Response {
 // -------------------- POST Handlers --------------------
 
 async fn post_copy(Json(body): Json<Value>) -> Response {
-    if let Some(text) = body.get("text").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            let _ = clipboard::set_text(text);
-        }
+    if let Some(text) = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let _ = tokio::task::spawn_blocking(move || clipboard::set_text(&text)).await;
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
@@ -1737,11 +1947,28 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     }
 
     if let Some(want_startup) = body.get("startup_enabled").and_then(|v| v.as_bool()) {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Err(e) = startup::set_enabled(want_startup, &exe, "OnseiMan") {
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let cur_enabled = startup::is_enabled("OnseiMan");
+            if cur_enabled != want_startup {
+                if let Ok(exe) = std::env::current_exe() {
+                    startup::set_enabled(want_startup, &exe, "OnseiMan")?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
                 return json_no_store(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({ "ok": false, "error": e }),
+                );
+            }
+            Err(e) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
                 );
             }
         }
@@ -1817,7 +2044,15 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             }
         });
     }
-    json_no_store(StatusCode::OK, json!({ "ok": true }))
+    let external_dict_statuses = ctx
+        .external_dict_statuses
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    json_no_store(
+        StatusCode::OK,
+        json!({ "ok": true, "external_dict_statuses": external_dict_statuses }),
+    )
 }
 
 fn refiner_from_body(ctx: &AppContext, body: &Value) -> Result<LlmRefiner, String> {
@@ -1847,7 +2082,13 @@ fn refiner_from_body(ctx: &AppContext, body: &Value) -> Result<LlmRefiner, Strin
 }
 
 async fn get_chatgpt_status(State(ctx): State<Arc<AppContext>>) -> Response {
-    let st = chatgpt_auth::status(&ctx.root_dir);
+    let root = ctx.root_dir.clone();
+    let Ok(st) = tokio::task::spawn_blocking(move || chatgpt_auth::status(&root)).await else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": "状態の取得に失敗しました" }),
+        );
+    };
     let signing_in = *ctx.chatgpt_signing_in.lock().unwrap();
     let error = ctx.chatgpt_error.lock().unwrap().clone();
     json_no_store(
@@ -2136,12 +2377,16 @@ async fn get_local_setup(State(ctx): State<Arc<AppContext>>) -> Response {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let root = ctx.root_dir.clone();
+    let local_models = tokio::task::spawn_blocking(move || local_models_json(&root))
+        .await
+        .unwrap_or_else(|_| json!([]));
     json_no_store(
         StatusCode::OK,
         json!({
             "ok": true,
             "setup": st,
-            "local_models": local_models_json(&ctx.root_dir),
+            "local_models": local_models,
         }),
     )
 }
@@ -2217,11 +2462,12 @@ fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<St
     let wav = std::fs::read(&path).map_err(|_| "音声ファイルが見つかりませんでした".to_string())?;
     let cfg = ctx.config.lock().unwrap().clone();
     let dict = ctx.dict.lock().unwrap().clone();
-    let hotwords = dict.active_hotwords();
-    let readings = dict.readings();
-    let res = ctx
-        .transcriber
-        .transcribe_wav(&cfg, &wav, &hotwords, &readings)?;
+    let res = ctx.transcriber.transcribe_wav(
+        &cfg,
+        &wav,
+        dict.active_hotwords_slice(),
+        dict.active_readings(),
+    )?;
     let formatted = format_utterance_with_root(&res.text, &cfg, &dict, false, Some(&ctx.root_dir));
     if !formatted.text.is_empty() {
         let _ = clipboard::set_text(&formatted.text);
@@ -2846,8 +3092,7 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
                 return Err("共有フォルダが見つかりません".into());
             }
             let file_path = dir.join(format!("{name}.json"));
-            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
-            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
+            // 共有フォルダ側の読取は遅い可能性があるため dict_io ロック前に行う
             let remote_data = if file_path.is_file() {
                 let raw = read_file_string_limited(&file_path, 4 * 1024 * 1024)
                     .map_err(|_| "共有辞書を読めません（サイズ上限超過または読み取り失敗）".to_string())?;
@@ -2856,6 +3101,8 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
             } else {
                 Map::new()
             };
+            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
             let merged = merge3(base_map.as_ref(), &local_now, &remote_data);
             let merged_clean = clean_data(&Value::Object(merged), None);
             write_json_obj(&file_path, &merged_clean)
@@ -3461,7 +3708,7 @@ mod tests {
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), "STALE").unwrap();
 
-        let rel_resp = serve_static(&web_dir, "index.html", false);
+        let rel_resp = serve_static(&web_dir, "index.html", false, None);
         assert_eq!(rel_resp.status(), StatusCode::OK);
         let rel_bytes = axum::body::to_bytes(rel_resp.into_body(), 2 * 1024 * 1024)
             .await
@@ -3470,7 +3717,7 @@ mod tests {
         assert_ne!(rel_body, "STALE");
         assert!(rel_body.contains("OnseiMan"));
 
-        let dev_resp = serve_static(&web_dir, "index.html", true);
+        let dev_resp = serve_static(&web_dir, "index.html", true, None);
         assert_eq!(dev_resp.status(), StatusCode::OK);
         let dev_bytes = axum::body::to_bytes(dev_resp.into_body(), 2 * 1024 * 1024)
             .await
@@ -3714,5 +3961,167 @@ mod tests {
             .unwrap();
         assert_eq!(ack_resp.status(), StatusCode::OK);
         assert_eq!(*ctx.just_updated_from.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn get_state_header_only_and_since_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+
+        // 1. header_only=1 omits history and candidates, returning revisions and counts
+        let hdr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/state?header_only=1")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hdr_resp.status(), StatusCode::OK);
+        let hdr_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(hdr_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(hdr_json.get("history").is_none());
+        assert!(hdr_json.get("candidates").is_none());
+        assert_eq!(hdr_json["candidates_count"], json!(0));
+        let rev0 = hdr_json["history_rev"].as_u64().unwrap();
+        let crev0 = hdr_json["candidates_rev"].as_u64().unwrap();
+
+        // 2. Full /api/state returns matching revisions
+        let full_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/state")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let full_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(full_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full_json["history_unchanged"], json!(false));
+        assert_eq!(full_json["candidates_unchanged"], json!(false));
+        assert!(full_json["history"].is_array());
+
+        // 3. Matching since_history/since_candidates returns unchanged flags
+        let same_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/state?since_history={rev0}&since_candidates={crev0}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let same_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(same_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(same_json["history_unchanged"], json!(true));
+        assert_eq!(same_json["candidates_unchanged"], json!(true));
+        assert!(same_json.get("history").is_none());
+
+        // 4. Recording a transcription bumps history_rev so since_history=rev0 sends updated history
+        ctx.history.lock().unwrap().record_transcription(
+            "Local",
+            120.0,
+            1.2,
+            "テスト",
+            "テスト。",
+            "",
+            "",
+        );
+        let changed_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/state?since_history={rev0}&since_candidates={crev0}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let changed_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(changed_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(changed_json["history_unchanged"], json!(false));
+        assert_eq!(changed_json["candidates_unchanged"], json!(true));
+        assert_ne!(changed_json["history_rev"].as_u64().unwrap(), rev0);
+        assert_eq!(changed_json["history"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn serve_static_returns_etag_and_304_for_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let web_dir = dir.path().join("web");
+
+        let resp = serve_static(&web_dir, "app.js", false, None);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header present")
+            .to_string();
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let not_mod = serve_static(&web_dir, "app.js", false, Some(&etag));
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        let body_bytes = axum::body::to_bytes(not_mod.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(body_bytes.is_empty());
+
+        let weak_not_mod = serve_static(&web_dir, "app.js", false, Some(&format!("W/{etag}")));
+        assert_eq!(weak_not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        let png_resp = serve_static(&web_dir, "img/pill_rec.png", false, None);
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
     }
 }

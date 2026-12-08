@@ -155,6 +155,8 @@ struct Inner {
     verified_models: HashSet<AsrModel>,
 }
 
+type ModelsCacheEntry = (Instant, Vec<(AsrModel, bool)>);
+
 pub struct SpeechEngine {
     root: PathBuf,
     device: String,
@@ -163,6 +165,7 @@ pub struct SpeechEngine {
     /// テスト用: speech.cpp の代わりに動かすもの
     command: Option<Vec<String>>,
     inner: Mutex<Inner>,
+    models_cache: Mutex<Option<ModelsCacheEntry>>,
 }
 
 impl SpeechEngine {
@@ -188,6 +191,7 @@ impl SpeechEngine {
                 seq: 0,
                 verified_models: HashSet::new(),
             }),
+            models_cache: Mutex::new(None),
         }
     }
 
@@ -221,11 +225,29 @@ impl SpeechEngine {
     }
 
     pub fn available_models(&self) -> Vec<(AsrModel, bool)> {
-        AsrModel::all()
+        const TTL: Duration = Duration::from_secs(5);
+        if let Ok(g) = self.models_cache.lock() {
+            if let Some((at, ref list)) = *g {
+                if at.elapsed() < TTL {
+                    return list.clone();
+                }
+            }
+        }
+        let fresh: Vec<(AsrModel, bool)> = AsrModel::all()
             .iter()
             .copied()
             .map(|m| (m, self.is_model_ready(m)))
-            .collect()
+            .collect();
+        if let Ok(mut g) = self.models_cache.lock() {
+            *g = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    fn invalidate_models_cache(&self) {
+        if let Ok(mut g) = self.models_cache.lock() {
+            *g = None;
+        }
     }
 
     /// 動いている worker を終了する（ツール入れ替えでファイルロックを外すとき用）。
@@ -233,6 +255,7 @@ impl SpeechEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.worker = None;
         }
+        self.invalidate_models_cache();
     }
 
     fn start(&self, model: AsrModel) -> Result<Worker, EngineError> {
@@ -379,6 +402,7 @@ impl SpeechEngine {
         self.ensure_model_verified(&mut inner, target)?;
         let prev = inner.model;
         inner.worker = None;
+        self.invalidate_models_cache();
         match self.start(target) {
             Ok(w) => {
                 inner.model = target;
@@ -554,15 +578,21 @@ fn request(
 ) -> Result<RequestOutcome, RequestError> {
     let died = |e: std::io::Error| RequestError::WorkerDied(e.to_string());
     let b64 = base64::engine::general_purpose::STANDARD;
+    let mut b64_buf = String::with_capacity((CHUNK_BYTES / 3 + 1) * 4);
+    let mut line_buf = Vec::with_capacity((CHUNK_BYTES / 3 + 1) * 4 + 128);
     let mut off = 0;
     let mut seq = 0;
     loop {
         let end = (off + CHUNK_BYTES).min(pcm.len());
-        worker
-            .send(
-                &json!({"type": "chunk", "id": rid, "seq": seq, "pcm": b64.encode(&pcm[off..end])}),
-            )
-            .map_err(died)?;
+        b64_buf.clear();
+        b64.encode_string(&pcm[off..end], &mut b64_buf);
+        line_buf.clear();
+        writeln!(
+            &mut line_buf,
+            "{{\"type\":\"chunk\",\"id\":\"{rid}\",\"seq\":{seq},\"pcm\":\"{b64_buf}\"}}"
+        )
+        .map_err(died)?;
+        worker.stdin.write_all(&line_buf).map_err(died)?;
         off = end;
         seq += 1;
         if off >= pcm.len() {

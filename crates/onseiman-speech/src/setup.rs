@@ -315,6 +315,32 @@ pub fn tool_supports(root: &Path, model: AsrModel) -> bool {
     tool_version(root).is_some_and(|v| v >= model.min_speech_cpp_version())
 }
 
+/// 全ローカルモデルの準備状態を 1 回の `find_exe` / `tool_version` 確認でまとめて返す。
+pub fn all_models_ready(root: &Path) -> Vec<(AsrModel, bool)> {
+    let has_exe = find_exe(root).is_some();
+    let mut cached_ver: Option<Option<(u32, u32, u32)>> = None;
+    AsrModel::all()
+        .iter()
+        .copied()
+        .map(|model| {
+            if !has_exe {
+                return (model, false);
+            }
+            let supported = if model == AsrModel::HaasJa {
+                true
+            } else {
+                let ver = *cached_ver.get_or_insert_with(|| tool_version(root));
+                ver.is_some_and(|v| v >= model.min_speech_cpp_version())
+            };
+            let file_ok = supported
+                && fs::metadata(model_path_for(root, model))
+                    .map(|m| m.is_file() && m.len() == model.bytes())
+                    .unwrap_or(false);
+            (model, file_ok)
+        })
+        .collect()
+}
+
 /// 指定モデルを使う部品が揃っているか（大きさだけ確かめる。中身はダウンロード・読込時に確かめる）。
 pub fn ready_for(root: &Path, model: AsrModel) -> bool {
     tool_supports(root, model)

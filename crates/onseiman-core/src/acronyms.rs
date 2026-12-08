@@ -17,28 +17,38 @@ pub const ACRONYMS: &[&str] = &[
 ///
 /// 英字が続くひとかたまりが、略語の小文字とぴったり同じときだけ直す。
 pub fn fix_acronyms(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
     let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.is_empty() {
-            return;
-        }
-        if ACRONYMS.iter().any(|a| a.to_ascii_lowercase() == *run) {
-            out.push_str(&run.to_ascii_uppercase());
+    let mut run_start: Option<usize> = None;
+    let flush = |start: usize, end: usize, out: &mut String| {
+        let run = &text[start..end];
+        if run.bytes().all(|b| b.is_ascii_lowercase())
+            && ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(run))
+        {
+            for b in run.bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
         } else {
             out.push_str(run);
         }
-        run.clear();
     };
-    for c in text.chars() {
+    for (idx, c) in text.char_indices() {
         if c.is_ascii_alphabetic() {
-            run.push(c);
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
         } else {
-            flush(&mut run, &mut out);
+            if let Some(s) = run_start.take() {
+                flush(s, idx, &mut out);
+            }
             out.push(c);
         }
     }
-    flush(&mut run, &mut out);
+    if let Some(s) = run_start {
+        flush(s, text.len(), &mut out);
+    }
     out
 }
 

@@ -40,6 +40,7 @@ struct StoreData {
 pub struct CandidateStore {
     path: PathBuf,
     data: StoreData,
+    revision: u64,
 }
 
 impl CandidateStore {
@@ -52,7 +53,15 @@ impl CandidateStore {
                 serde_json::from_str::<StoreData>(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok()
             })
             .unwrap_or_default();
-        Self { path, data }
+        Self {
+            path,
+            data,
+            revision: 1,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn save(&self) {
@@ -117,6 +126,8 @@ impl CandidateStore {
             self.data
                 .candidates
                 .sort_by_key(|a| std::cmp::Reverse(a.count));
+            self.data.candidates.truncate(500);
+            self.revision = self.revision.wrapping_add(1);
             self.save();
         }
         recorded
@@ -144,15 +155,20 @@ impl CandidateStore {
             }
         }
         if rolled > 0 {
+            self.revision = self.revision.wrapping_add(1);
             self.save();
         }
         rolled
     }
 
     pub fn approve(&mut self, src: &str, dst: &str) {
+        let prev = self.data.candidates.len();
         self.data
             .candidates
             .retain(|c| !(c.src == src && c.dst == dst));
+        if self.data.candidates.len() != prev {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.save();
     }
 
@@ -173,6 +189,7 @@ impl CandidateStore {
                 self.data.dismissed.insert(0, item);
                 self.data.dismissed.truncate(100);
             }
+            self.revision = self.revision.wrapping_add(1);
             self.save();
         }
     }
@@ -191,7 +208,9 @@ impl CandidateStore {
             self.data
                 .candidates
                 .sort_by_key(|a| std::cmp::Reverse(a.count));
+            self.data.candidates.truncate(500);
         }
+        self.revision = self.revision.wrapping_add(1);
         self.save();
     }
 }

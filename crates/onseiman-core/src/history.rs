@@ -1,10 +1,11 @@
 //! 認識履歴（`logs/history.jsonl`・`logs/history.txt`）と使用量の集計。
 //! Python 版 `client/logger.py` と同じ形で読み書きする。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -86,12 +87,95 @@ fn format_history_txt_entry(entry: &HistoryEntry) -> String {
     )
 }
 
+#[derive(Default)]
+struct StatsCache {
+    chars: usize,
+    count: usize,
+    speak_sec: f64,
+    days: HashSet<NaiveDate>,
+    file_len: u64,
+    file_mtime: Option<SystemTime>,
+    initialized: bool,
+}
+
+impl StatsCache {
+    fn reset_empty(&mut self) {
+        self.chars = 0;
+        self.count = 0;
+        self.speak_sec = 0.0;
+        self.days.clear();
+        self.file_len = 0;
+        self.file_mtime = None;
+        self.initialized = true;
+    }
+
+    fn accumulate(&mut self, timestamp: &str, duration_sec: f64, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.count += 1;
+        self.chars += text.chars().filter(|&c| c != '\n').count();
+        self.speak_sec += duration_sec;
+        if let Some(day_str) = timestamp.get(..10) {
+            if let Ok(d) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
+                self.days.insert(d);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StatLine {
+    #[serde(default)]
+    timestamp: String,
+    #[serde(default)]
+    duration_sec: f64,
+    #[serde(default)]
+    text: String,
+}
+
+fn stats_from_parts(
+    chars: usize,
+    count: usize,
+    speak_sec: f64,
+    days: &HashSet<NaiveDate>,
+    today: NaiveDate,
+) -> UsageStats {
+    let typing_sec = chars as f64 / TYPING_CHARS_PER_MIN * 60.0;
+    let saved_sec = (typing_sec - speak_sec).max(0.0);
+    let mut streak = 0usize;
+    let mut day = today;
+    if !days.contains(&day) {
+        day -= Duration::days(1);
+    }
+    while days.contains(&day) {
+        streak += 1;
+        day -= Duration::days(1);
+    }
+    UsageStats {
+        chars,
+        count,
+        speak_min: ((speak_sec / 60.0) * 10.0).round() / 10.0,
+        saved_min: (saved_sec / 60.0).round() as i64,
+        chars_per_min: if speak_sec > 1.0 {
+            (chars as f64 / (speak_sec / 60.0)).round() as i64
+        } else {
+            0
+        },
+        active_days: days.len(),
+        streak,
+    }
+}
+
 pub struct HistoryStore {
     pub log_dir: PathBuf,
     pub history_txt: PathBuf,
     pub history_jsonl: PathBuf,
     max_memory_entries: usize,
-    entries: Vec<HistoryEntry>,
+    entries: VecDeque<HistoryEntry>,
+    revision: u64,
+    last_pruned: Option<(NaiveDate, i64)>,
+    stats_cache: StatsCache,
 }
 
 impl HistoryStore {
@@ -102,22 +186,57 @@ impl HistoryStore {
             history_txt: log_dir.join("history.txt"),
             history_jsonl: log_dir.join("history.jsonl"),
             max_memory_entries,
-            entries: Vec::new(),
+            entries: VecDeque::with_capacity(max_memory_entries.min(256)),
+            revision: 1,
+            last_pruned: None,
+            stats_cache: StatsCache::default(),
         };
         store.load_recent();
         store
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn latest(&self) -> Option<&HistoryEntry> {
+        self.entries.back()
+    }
+
+    pub fn entries_rev(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.entries.iter().rev()
+    }
+
     fn load_recent(&mut self) {
-        let Ok(raw) = fs::read_to_string(&self.history_jsonl) else {
+        self.entries.clear();
+        self.stats_cache.reset_empty();
+        let Ok(f) = fs::File::open(&self.history_jsonl) else {
             return;
         };
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        let start = lines.len().saturating_sub(self.max_memory_entries);
-        for line in &lines[start..] {
-            if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
-                self.entries.push(entry);
+        if let Ok(meta) = f.metadata() {
+            self.stats_cache.file_len = meta.len();
+            self.stats_cache.file_mtime = meta.modified().ok();
+        }
+        let mut reader = BufReader::new(f);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !line.trim().is_empty() {
+                if let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) {
+                    self.stats_cache
+                        .accumulate(&entry.timestamp, entry.duration_sec, &entry.text);
+                    if self.max_memory_entries > 0 {
+                        if self.entries.len() >= self.max_memory_entries {
+                            self.entries.pop_front();
+                        }
+                        self.entries.push_back(entry);
+                    }
+                }
             }
+            line.clear();
         }
     }
 
@@ -142,11 +261,15 @@ impl HistoryStore {
             audio: audio.to_string(),
             failed: failed.to_string(),
         };
-        self.entries.push(entry.clone());
-        if self.entries.len() > self.max_memory_entries {
-            let drop_n = self.entries.len() - self.max_memory_entries;
-            self.entries.drain(0..drop_n);
+        if self.max_memory_entries > 0 {
+            if self.entries.len() >= self.max_memory_entries {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(entry.clone());
         }
+        self.stats_cache
+            .accumulate(&entry.timestamp, entry.duration_sec, &entry.text);
+        self.revision = self.revision.wrapping_add(1);
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -154,6 +277,10 @@ impl HistoryStore {
         {
             if let Ok(line) = serde_json::to_string(&entry) {
                 let _ = writeln!(f, "{line}");
+                if let Ok(meta) = f.metadata() {
+                    self.stats_cache.file_len = meta.len();
+                    self.stats_cache.file_mtime = meta.modified().ok();
+                }
             }
         }
         if let Ok(mut f) = OpenOptions::new()
@@ -197,6 +324,9 @@ impl HistoryStore {
     /// 履歴と録音 WAV ファイルをすべて削除する。
     pub fn clear_all(&mut self, audio_dir: &Path) {
         self.entries.clear();
+        self.stats_cache.reset_empty();
+        self.last_pruned = None;
+        self.revision = self.revision.wrapping_add(1);
         let _ = fs::remove_file(&self.history_jsonl);
         let _ = fs::remove_file(&self.history_txt);
         if let Ok(rd) = fs::read_dir(audio_dir) {
@@ -210,6 +340,15 @@ impl HistoryStore {
                 }
             }
         }
+    }
+
+    /// 1 日 1 回だけ古い履歴の削除を走らせる（発話ごとの全量スキャンを避ける）。
+    pub fn prune_older_than_daily(&mut self, days: i64, audio_dir: &Path) -> usize {
+        let today = Local::now().date_naive();
+        if days > 0 && self.last_pruned == Some((today, days)) {
+            return 0;
+        }
+        self.prune_older_than(days, audio_dir)
     }
 
     /// 指定日数より古い履歴と録音 WAV を削除する（`days <= 0` は全削除）。削除した履歴件数を返す。
@@ -292,50 +431,71 @@ impl HistoryStore {
                 let _ = fs::remove_file(&self.history_txt);
             } else {
                 let txt_tmp = self.history_txt.with_extension("txt.tmp");
-                if let Ok(mut f) = fs::File::create(&txt_tmp) {
+                if let Ok(f) = fs::File::create(&txt_tmp) {
+                    let mut bw = BufWriter::new(f);
                     for e in &kept {
-                        let _ = f.write_all(format_history_txt_entry(e).as_bytes());
+                        let _ = bw.write_all(format_history_txt_entry(e).as_bytes());
                     }
-                    drop(f);
+                    let _ = bw.flush();
+                    drop(bw);
                     let _ = fs::rename(&txt_tmp, &self.history_txt);
                 }
             }
         }
         if removed > 0 {
             let tmp = self.history_jsonl.with_extension("jsonl.tmp");
-            if let Ok(mut f) = fs::File::create(&tmp) {
+            if let Ok(f) = fs::File::create(&tmp) {
+                let mut bw = BufWriter::new(f);
                 for e in &kept {
                     if let Ok(line) = serde_json::to_string(e) {
-                        let _ = writeln!(f, "{line}");
+                        let _ = writeln!(bw, "{line}");
                     }
                 }
-                drop(f);
+                let _ = bw.flush();
+                drop(bw);
                 let _ = fs::rename(&tmp, &self.history_jsonl);
             }
+            self.stats_cache.reset_empty();
+            for e in &kept {
+                self.stats_cache
+                    .accumulate(&e.timestamp, e.duration_sec, &e.text);
+            }
+            if let Ok(meta) = fs::metadata(&self.history_jsonl) {
+                self.stats_cache.file_len = meta.len();
+                self.stats_cache.file_mtime = meta.modified().ok();
+            }
             let start = kept.len().saturating_sub(self.max_memory_entries);
-            self.entries = kept.split_off(start);
+            self.entries = kept.split_off(start).into();
+            self.revision = self.revision.wrapping_add(1);
         }
+        self.last_pruned = Some((Local::now().date_naive(), days));
         removed
     }
 
     /// 語彙提案用に、ファイル全体から最新の `limit` 件（新しい順）を読み出す。
     pub fn recent_entries_for_analysis(&self, limit: usize) -> Vec<HistoryEntry> {
         let cap = limit.clamp(1, 200);
-        let raw = fs::read_to_string(&self.history_jsonl).unwrap_or_default();
-        let mut out = Vec::new();
-        for line in raw.lines().rev() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
-                if !entry.raw_text.trim().is_empty() && !entry.text.trim().is_empty() {
-                    out.push(entry);
-                    if out.len() >= cap {
-                        break;
+        let Ok(f) = fs::File::open(&self.history_jsonl) else {
+            return Vec::new();
+        };
+        let mut reader = BufReader::new(f);
+        let mut ring = VecDeque::with_capacity(cap);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !line.trim().is_empty() {
+                if let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) {
+                    if !entry.raw_text.trim().is_empty() && !entry.text.trim().is_empty() {
+                        if ring.len() >= cap {
+                            ring.pop_front();
+                        }
+                        ring.push_back(entry);
                     }
                 }
             }
+            line.clear();
         }
+        let mut out: Vec<HistoryEntry> = ring.into_iter().collect();
+        out.reverse();
         out
     }
 
@@ -352,54 +512,54 @@ impl HistoryStore {
     }
 
     pub fn stats_as_of(&self, today: NaiveDate) -> UsageStats {
-        let raw = fs::read_to_string(&self.history_jsonl).unwrap_or_default();
+        if self.stats_cache.initialized {
+            let meta_matches = match fs::metadata(&self.history_jsonl) {
+                Ok(m) => {
+                    m.len() == self.stats_cache.file_len
+                        && m.modified().ok() == self.stats_cache.file_mtime
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.stats_cache.count == 0 && self.stats_cache.file_len == 0
+                }
+                Err(_) => false,
+            };
+            if meta_matches {
+                return stats_from_parts(
+                    self.stats_cache.chars,
+                    self.stats_cache.count,
+                    self.stats_cache.speak_sec,
+                    &self.stats_cache.days,
+                    today,
+                );
+            }
+        }
+
         let mut chars = 0usize;
         let mut count = 0usize;
         let mut speak_sec = 0.0f64;
         let mut days: HashSet<NaiveDate> = HashSet::new();
 
-        for line in raw.lines() {
-            let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) else {
-                continue;
-            };
-            if entry.text.is_empty() {
-                continue;
-            }
-            count += 1;
-            chars += entry.text.chars().filter(|&c| c != '\n').count();
-            speak_sec += entry.duration_sec;
-            if let Some(day_str) = entry.timestamp.get(..10) {
-                if let Ok(d) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
-                    days.insert(d);
+        if let Ok(f) = fs::File::open(&self.history_jsonl) {
+            let mut reader = BufReader::new(f);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(entry) = serde_json::from_str::<StatLine>(&line) {
+                    if !entry.text.is_empty() {
+                        count += 1;
+                        chars += entry.text.chars().filter(|&c| c != '\n').count();
+                        speak_sec += entry.duration_sec;
+                        if let Some(day_str) = entry.timestamp.get(..10) {
+                            if let Ok(d) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
+                                days.insert(d);
+                            }
+                        }
+                    }
                 }
+                line.clear();
             }
         }
 
-        let typing_sec = chars as f64 / TYPING_CHARS_PER_MIN * 60.0;
-        let saved_sec = (typing_sec - speak_sec).max(0.0);
-        let mut streak = 0usize;
-        let mut day = today;
-        if !days.contains(&day) {
-            day -= Duration::days(1);
-        }
-        while days.contains(&day) {
-            streak += 1;
-            day -= Duration::days(1);
-        }
-
-        UsageStats {
-            chars,
-            count,
-            speak_min: ((speak_sec / 60.0) * 10.0).round() / 10.0,
-            saved_min: (saved_sec / 60.0).round() as i64,
-            chars_per_min: if speak_sec > 1.0 {
-                (chars as f64 / (speak_sec / 60.0)).round() as i64
-            } else {
-                0
-            },
-            active_days: days.len(),
-            streak,
-        }
+        stats_from_parts(chars, count, speak_sec, &days, today)
     }
 }
 

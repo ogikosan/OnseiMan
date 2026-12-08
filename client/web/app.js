@@ -80,16 +80,18 @@
     applyHelpImages();
   });
 
-  // 使い方ページのカプセルの絵を、ライト／ダークに合わせる
-  function applyHelpImages() {
+  // 使い方ページのカプセルの絵を、ライト／ダークに合わせる（表示時のみ読み込む）
+  function applyHelpImages(forceLoad = false) {
+    const view = $("#view-help");
+    if (!forceLoad && view && view.hidden) return;
     const t = document.documentElement.dataset.theme;
     const dark = t ? t === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
     $$("img[data-dark]").forEach((im) => {
-      if (!im.dataset.light) im.dataset.light = im.getAttribute("src");
-      im.src = dark ? im.dataset.dark : im.dataset.light;
+      if (!im.dataset.light && im.getAttribute("src")) im.dataset.light = im.getAttribute("src");
+      const next = dark ? im.dataset.dark : im.dataset.light;
+      if (next && im.getAttribute("src") !== next) im.src = next;
     });
   }
-  applyHelpImages();
 
   $$('input[name="rec_place"]').forEach((r) => r.addEventListener("change", () => {
     const isServer = r.value === "server" && r.checked;
@@ -645,7 +647,7 @@
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 1200);
         try {
-          const r = await fetch("/api/state", { credentials: "same-origin", signal: ctrl.signal });
+          const r = await fetch("/api/state?header_only=1", { credentials: "same-origin", signal: ctrl.signal });
           clearTimeout(tid);
           if (!r.ok) { restarted = true; break; }
           const st = await r.json().catch(() => null);
@@ -808,7 +810,18 @@
     $$(".view").forEach((v) => { v.hidden = v.id !== `view-${tab}`; });
     if (tab === "dict") loadDict();
     if (tab === "settings") loadSettings();
-    if (tab === "history" || tab === "candidates" || tab === "help") loadState();
+    if (tab === "help") {
+      applyHelpImages(true);
+      loadHeader();
+    }
+    if (tab === "history") {
+      if (historyDirty) { historyDirty = false; renderHistory(); }
+      loadState();
+    }
+    if (tab === "candidates") {
+      if (candidatesDirty) { candidatesDirty = false; renderCandidates(); }
+      loadState();
+    }
     history.replaceState(null, "", `#${tab}`);
   }
   $$("nav .seg-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -818,10 +831,25 @@
   // この画面を読み込んだときの OnseiMan の版。起動し直して版が変わっていたら、画面を読み直す
   // （開きっぱなしの古い画面のままだと、新しい版の仕組みとかみ合わずにボタンが空振りする）
   let pageVersion = "";
+  let pollInFlightCount = 0;
+  let lastHistoryRev = null;
+  let lastCandidatesRev = null;
+  let historyDirty = false;
+  let candidatesDirty = false;
+  let lastStatsKey = "";
+
   function reloadIfVersionChanged(v) {
     if (!v) return;
     if (!pageVersion) { pageVersion = v; return; }
     if (v !== pageVersion) location.reload();
+  }
+  function syncThemeFromState(st) {
+    if (!themeLoadedFromServer && (st.ui_theme === "dark" || st.ui_theme === "light")) {
+      themeLoadedFromServer = true;
+      document.documentElement.dataset.theme = st.ui_theme;
+      try { localStorage.setItem("onseiman.theme", st.ui_theme); } catch {}
+      applyHelpImages();
+    }
   }
   function renderHeader(st) {
     reloadIfVersionChanged(st.version);
@@ -835,8 +863,9 @@
     $("#hdr-hotkey").textContent = friendlyKey(st.hotkey || "ralt") + (st.hotkey_extra ? ` / ${friendlyKey(st.hotkey_extra)}` : "");
     $$(".help-hk").forEach((k) => { k.textContent = friendlyKey(st.hotkey || "ralt"); });
     const cc = $("#cand-count");
-    cc.textContent = String((st.candidates || []).length);
-    cc.classList.toggle("has-items", (st.candidates || []).length > 0);
+    const candCount = typeof st.candidates_count === "number" ? st.candidates_count : (st.candidates || []).length;
+    cc.textContent = String(candCount);
+    cc.classList.toggle("has-items", candCount > 0);
     renderJustUpdated(st.just_updated_from, st.version);
     renderUpdate(st.update);
     renderServerOutdated(st.server_outdated);
@@ -848,24 +877,54 @@
     pill.title = st.update ? "新しい版があります。押すと「新しい版にする」を開きます" : "押すと「新しい版にする」を開きます（更新を確認できます）";
   }
   async function loadHeader() {
+    pollInFlightCount++;
     try {
-      renderHeader(await api("/api/state"));
+      const st = await api("/api/state?header_only=1");
+      syncThemeFromState(st);
+      if (lastHistoryRev !== null && typeof st.history_rev === "number" && st.history_rev !== lastHistoryRev) {
+        historyDirty = true;
+      }
+      if (lastCandidatesRev !== null && typeof st.candidates_rev === "number" && st.candidates_rev !== lastCandidatesRev) {
+        candidatesDirty = true;
+      }
+      renderHeader(st);
       markPollOk();
     } catch (e) {
       markPollFail();
       console.error(e);
+    } finally {
+      pollInFlightCount = Math.max(0, pollInFlightCount - 1);
     }
   }
-  // 3 秒ごとに取りに行くが、中身が前回と同じなら描き直さない（大きな画面だと、描き直しが重い）
-  let lastListSig = "";
+  // 3 秒ごとに取りに行くが、サーバー側のリビジョンが変わっていなければ再描画・配列転送を行わない
   async function loadState(force = false) {
+    pollInFlightCount++;
     try {
-      state = await api("/api/state");
-      if (!themeLoadedFromServer && (state.ui_theme === "dark" || state.ui_theme === "light")) {
-        themeLoadedFromServer = true;
-        document.documentElement.dataset.theme = state.ui_theme;
-        try { localStorage.setItem("onseiman.theme", state.ui_theme); } catch {}
-        applyHelpImages();
+      const qs = (!force && lastHistoryRev !== null && lastCandidatesRev !== null)
+        ? `?since_history=${lastHistoryRev}&since_candidates=${lastCandidatesRev}`
+        : "";
+      const next = await api(`/api/state${qs}`);
+      syncThemeFromState(next);
+      const prevHist = state.history || [];
+      const prevCands = state.candidates || [];
+      const prevDism = state.dismissed || [];
+      state = next;
+      if (next.history_unchanged) {
+        state.history = prevHist;
+      } else {
+        lastHistoryRev = typeof next.history_rev === "number" ? next.history_rev : null;
+        historyDirty = true;
+      }
+      if (next.candidates_unchanged) {
+        state.candidates = prevCands;
+        state.dismissed = prevDism;
+      } else {
+        lastCandidatesRev = typeof next.candidates_rev === "number" ? next.candidates_rev : null;
+        candidatesDirty = true;
+      }
+      if (force) {
+        historyDirty = true;
+        candidatesDirty = true;
       }
       renderHeader(state);
       markPollOk();
@@ -877,15 +936,19 @@
           revBtn.title = `直前の AI 整形を原文「${state.last_ai_preview}」に戻します（音声で「そのままに戻して」でも可）`;
         }
       }
-      const sig = JSON.stringify([state.history, state.candidates, state.dismissed]);
-      if (force || sig !== lastListSig) {
-        lastListSig = sig;
+      if (historyDirty && !$("#view-history").hidden) {
+        historyDirty = false;
         renderHistory();
+      }
+      if (candidatesDirty && !$("#view-candidates").hidden) {
+        candidatesDirty = false;
         renderCandidates();
       }
     } catch (e) {
       markPollFail();
       console.error(e);
+    } finally {
+      pollInFlightCount = Math.max(0, pollInFlightCount - 1);
     }
   }
 
@@ -911,7 +974,13 @@
 
   function renderStats(s) {
     const row = $("#stats-row");
-    if (!s.count) { row.hidden = true; return; }
+    const count = s && s.count ? Number(s.count) : 0;
+    const key = count
+      ? `${count}|${s.chars}|${s.saved_min}|${s.chars_per_min}|${s.active_days}|${s.streak}`
+      : "0";
+    if (key === lastStatsKey) return;
+    lastStatsKey = key;
+    if (!count) { row.hidden = true; row.innerHTML = ""; return; }
     row.hidden = false;
     const n = (v) => Number(v || 0).toLocaleString("ja-JP");
     const saved = s.saved_min >= 60 ? `${Math.floor(s.saved_min / 60)}<small>時間</small>${s.saved_min % 60}<small>分</small>` : `${n(s.saved_min)}<small>分</small>`;
@@ -924,19 +993,31 @@
     row.innerHTML = tiles.map(([v, l]) => `<div class="stat"><div class="stat-v">${v}</div><div class="stat-l">${esc(l)}</div></div>`).join("");
   }
 
+  function bindDebouncedSearch(el, fn, ms = 120) {
+    if (!el) return;
+    let tid = null;
+    const run = () => { clearTimeout(tid); tid = setTimeout(fn, ms); };
+    el.addEventListener("input", (e) => { if (!e.isComposing) run(); });
+    el.addEventListener("compositionend", () => { clearTimeout(tid); fn(); });
+  }
+
   function renderHistory() {
     const q = ($("#hist-search").value || "").trim().toLowerCase();
     const list = $("#hist-list");
-    list.innerHTML = "";
-    const filtered = state.history.map((h, i) => ({ ...h, _idx: i }))
+    const entries = state.history || [];
+    const filtered = entries.map((h, i) => ({ ...h, _idx: i }))
       .filter((h) => !q || h.text.toLowerCase().includes(q) || h.raw_text.toLowerCase().includes(q));
+    if (selectedIdx >= entries.length) selectedIdx = -1;
     if (!filtered.length) {
       list.innerHTML = '<div class="empty">認識履歴はまだありません</div>';
+      syncPlayButtons();
       return;
     }
+    const frag = document.createDocumentFragment();
     for (const h of filtered) {
       const div = document.createElement("div");
       div.className = "hist-item" + (h._idx === selectedIdx ? " selected" : "");
+      div.dataset.idx = String(h._idx);
       div.innerHTML = `
         <div class="hist-meta">
           ${h.has_audio ? `<button type="button" class="play-btn" data-audio="${esc(h.audio)}" title="録音を聞く">▶</button>` : ""}
@@ -946,20 +1027,31 @@
         ${h.failed
           ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? '<button type="button" class="btn sm retry-btn">再試行</button>' : ""}</div>`
           : `<div class="hist-text">${esc(h.text)}</div>`}`;
-      const pb = div.querySelector(".play-btn");
-      if (pb) {
-        pb.addEventListener("click", (ev) => { ev.stopPropagation(); togglePlay(h.audio); });
-        pb.addEventListener("dblclick", (ev) => ev.stopPropagation());
-      }
-      const rb = div.querySelector(".retry-btn");
-      if (rb) rb.addEventListener("click", (ev) => { ev.stopPropagation(); retryEntry(h); });
-      div.addEventListener("click", () => selectHistory(h._idx));
-      div.addEventListener("dblclick", () => { selectHistory(h._idx); copyCurrent(); });
-      list.appendChild(div);
+      frag.appendChild(div);
     }
+    list.replaceChildren(frag);
     if (selectedIdx === -1 && filtered.length) selectHistory(filtered[0]._idx);
     syncPlayButtons();
   }
+  $("#hist-list").addEventListener("click", (ev) => {
+    const pb = ev.target.closest(".play-btn");
+    if (pb) { ev.stopPropagation(); togglePlay(pb.dataset.audio || ""); return; }
+    const rb = ev.target.closest(".retry-btn");
+    if (rb) {
+      ev.stopPropagation();
+      const item = rb.closest(".hist-item");
+      const idx = item ? Number(item.dataset.idx) : -1;
+      if (idx >= 0) retryEntry(state.history[idx]);
+      return;
+    }
+    const item = ev.target.closest(".hist-item");
+    if (item && item.dataset.idx != null) selectHistory(Number(item.dataset.idx));
+  });
+  $("#hist-list").addEventListener("dblclick", (ev) => {
+    if (ev.target.closest(".play-btn, .retry-btn")) { ev.stopPropagation(); return; }
+    const item = ev.target.closest(".hist-item");
+    if (item && item.dataset.idx != null) { selectHistory(Number(item.dataset.idx)); copyCurrent(); }
+  });
 
   // ---- 録音を聞く（録音は音が小さいので、聞きやすい大きさに上げて再生する） ----
   let player = null;   // { name, ctx, src }
@@ -1020,20 +1112,9 @@
     $("#detail-final").value = h.text;
     $("#btn-retry-sel").disabled = !h.has_audio;
     syncPlayButtons();
-    $$(".hist-item").forEach((el, i) => {
-      // re-sync selection highlight simply
-    });
-    renderHistoryHighlight();
-  }
-
-  function renderHistoryHighlight() {
-    const q = ($("#hist-search").value || "").trim().toLowerCase();
-    const filtered = state.history.map((h, i) => ({ ...h, _idx: i }))
-      .filter((h) => !q || h.text.toLowerCase().includes(q) || h.raw_text.toLowerCase().includes(q));
-    const nodes = $$("#hist-list .hist-item");
-    filtered.forEach((h, i) => {
-      if (nodes[i]) nodes[i].classList.toggle("selected", h._idx === selectedIdx);
-    });
+    const list = $("#hist-list");
+    list.querySelector(".hist-item.selected")?.classList.remove("selected");
+    list.querySelector(`.hist-item[data-idx="${idx}"]`)?.classList.add("selected");
   }
 
   async function retryEntry(h) {
@@ -1051,8 +1132,8 @@
     toast("クリップボードにコピーしました");
   }
 
-  $("#hist-search").addEventListener("input", renderHistory);
-  $("#btn-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
+  bindDebouncedSearch($("#hist-search"), renderHistory, 120);
+  $("#btn-refresh").addEventListener("click", () => loadState(true).then(() => toast("更新しました")));
   $("#btn-revert-ai").addEventListener("click", async () => {
     try {
       await api("/api/revert_last_ai", {});
@@ -1060,7 +1141,7 @@
       loadState();
     } catch (e) { toast(e.message, "err"); }
   });
-  $("#btn-cand-refresh").addEventListener("click", () => loadState().then(() => toast("更新しました")));
+  $("#btn-cand-refresh").addEventListener("click", () => loadState(true).then(() => toast("更新しました")));
 
   // ---- AI 語彙提案（履歴分析） ----
   let vocabSuggestions = [];
@@ -1296,6 +1377,7 @@
       list.innerHTML = `<div class="empty">${q ? "見つかりません" : "まだ登録がありません"}</div>`;
       return;
     }
+    const frag = document.createDocumentFragment();
     for (const dst of keys) {
       const row = document.createElement("div");
       row.className = "rep-row";
@@ -1314,7 +1396,7 @@
           if (v === src) return;
           delete dictData.replacements[src];
           if (v) dictData.replacements[v] = dst;
-          changed();
+          changed(false, "rep");
         };
         txt.addEventListener("blur", commitSrc);
         txt.addEventListener("keydown", (e) => {
@@ -1323,7 +1405,7 @@
         });
         chip.querySelector("button").addEventListener("click", () => {
           delete dictData.replacements[src];
-          changed();
+          changed(false, "rep");
         });
         srcBox.appendChild(chip);
       }
@@ -1336,12 +1418,12 @@
         if (!v || !(await okToReplace(v, dst))) return;
         add.value = "";
         dictData.replacements[v] = dst;
-        changed(true);
+        changed(true, "rep");
       });
       add.addEventListener("blur", async () => {
         if (confirmOpen()) return;   // 確認の窓が開いて欄から外れただけ（Enter の側で聞いている）
         const v = add.value.trim();
-        if (v && (await okToReplace(v, dst))) { add.value = ""; dictData.replacements[v] = dst; changed(); }
+        if (v && (await okToReplace(v, dst))) { add.value = ""; dictData.replacements[v] = dst; changed(false, "rep"); }
       });
       srcBox.appendChild(add);
 
@@ -1352,7 +1434,7 @@
         if (!v) { dstIn.value = dst; return; }
         for (const s of groups.get(dst)) dictData.replacements[s] = v;
         dictData.hotwords = (dictData.hotwords || []).map((w) => (w === dst ? v : w));
-        changed();
+        changed(false, "hot");
       };
       dstIn.addEventListener("blur", commitDst);
       dstIn.addEventListener("keydown", (e) => {
@@ -1362,10 +1444,11 @@
       row.querySelector(".icon-x").addEventListener("click", () => {
         for (const s of groups.get(dst)) delete dictData.replacements[s];
         dictData.hotwords = (dictData.hotwords || []).filter((w) => w !== dst);
-        changed();
+        changed(false, "hot");
       });
-      list.appendChild(row);
+      frag.appendChild(row);
     }
+    list.replaceChildren(frag);
   }
 
   // 短い言葉を置き換えると、ふだんの言葉まで変わってしまう。そのときだけ確かめる
@@ -1378,9 +1461,34 @@
   }
 
   let saveTimer = null;
-  function changed(refocusAdd) {
+  function renderHotwordChips() {
+    renderChips("#hot-chips", dictData.hotwords, (w) => {
+      dictData.hotwords = dictData.hotwords.filter((x) => x !== w);
+      changed(false, "hot");
+    });
+  }
+  function renderFillerChips() {
+    renderChips("#fil-chips", dictData.fillers, (w) => {
+      dictData.fillers = dictData.fillers.filter((x) => x !== w);
+      changed(false, "fil");
+    });
+  }
+  function changed(refocusAdd = false, scope = "all") {
     const focusDst = refocusAdd ? document.activeElement?.closest(".rep-row")?.querySelector(".rep-dst")?.value : null;
-    renderDict();
+    if (scope === "rep") {
+      renderReplacements();
+      updatePreview();
+    } else if (scope === "snip") {
+      renderSnippets();
+    } else if (scope === "hot") {
+      renderHotwordChips();
+      renderReplacements();
+      updatePreview();
+    } else if (scope === "fil") {
+      renderFillerChips();
+    } else if (scope !== "std") {
+      renderDict();
+    }
     if (focusDst) {
       const row = [...$$(".rep-row")].find((r) => r.querySelector(".rep-dst").value === focusDst);
       row?.querySelector(".src-add")?.focus();
@@ -1436,14 +1544,14 @@
           if (kk === key) next[nk] = nb; else if (kk !== nk) next[kk] = vv;
         }
         dictData.snippets = next;
-        changed();
+        changed(false, "snip");
       };
       k.addEventListener("blur", commit);
       b.addEventListener("blur", commit);
       k.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) k.blur(); });
       row.querySelector(".icon-x").addEventListener("click", () => {
         delete dictData.snippets[key];
-        changed();
+        changed(false, "snip");
       });
       list.appendChild(row);
     }
@@ -1453,23 +1561,14 @@
     renderReplacements();
     renderSnippets();
     updatePreview();
-
-    // Hotwords
-    renderChips("#hot-chips", dictData.hotwords, (w) => {
-      dictData.hotwords = dictData.hotwords.filter((x) => x !== w);
-      changed();
-    });
-
-    // Fillers
-    renderChips("#fil-chips", dictData.fillers, (w) => {
-      dictData.fillers = dictData.fillers.filter((x) => x !== w);
-      changed();
-    });
+    renderHotwordChips();
+    renderFillerChips();
 
     // Builtin
     const stbody = $("#std-tbody");
     stbody.innerHTML = "";
     const offSet = new Set(dictData.builtin_off || []);
+    const frag = document.createDocumentFragment();
     for (const [src, dst] of Object.entries(dictData.builtin_terms || {})) {
       const tr = document.createElement("tr");
       const checked = !offSet.has(src);
@@ -1479,16 +1578,18 @@
       tr.querySelector("input").addEventListener("change", (e) => {
         if (e.target.checked) offSet.delete(src); else offSet.add(src);
         dictData.builtin_off = Array.from(offSet);
-        changed();
+        changed(false, "std");
       });
-      stbody.appendChild(tr);
+      frag.appendChild(tr);
     }
+    stbody.replaceChildren(frag);
   }
 
   function renderChips(sel, arr, onRemove) {
     const box = $(sel);
+    if (!box) return;
     box.innerHTML = "";
-    for (const w of arr) {
+    for (const w of arr || []) {
       const span = document.createElement("span");
       span.className = "chip";
       span.innerHTML = `${esc(w)} <button type="button" title="削除">×</button>`;
@@ -1514,7 +1615,7 @@
     if (!(dictData.hotwords || []).includes(d)) dictData.hotwords = [...(dictData.hotwords || []), d];
     $("#rep-src").value = "";
     $("#rep-dst").value = "";
-    changed();
+    changed(false, "hot");
     $("#rep-dst").focus();
   });
   $("#btn-hot-add").addEventListener("click", () => {
@@ -1522,18 +1623,18 @@
     if (!w) return;
     if (!dictData.hotwords.includes(w)) dictData.hotwords.push(w);
     $("#hot-in").value = "";
-    changed();
+    changed(false, "hot");
   });
   $("#btn-fil-add").addEventListener("click", () => {
     const w = $("#fil-in").value.trim();
     if (!w) return;
     if (!dictData.fillers.includes(w)) dictData.fillers.push(w);
     $("#fil-in").value = "";
-    changed();
+    changed(false, "fil");
   });
   $("#btn-fil-reset").addEventListener("click", () => {
     dictData.fillers = [...(dictData.default_fillers || [])];
-    changed();
+    changed(false, "fil");
   });
   $("#btn-snip-add").addEventListener("click", () => {
     const k = $("#snip-key").value.trim();
@@ -1542,12 +1643,12 @@
     dictData.snippets = { ...(dictData.snippets || {}), [k]: b };
     $("#snip-key").value = "";
     $("#snip-body").value = "";
-    changed();
+    changed(false, "snip");
     $("#snip-key").focus();
   });
   $("#snip-key").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) $("#snip-body").focus(); });
   $("#rep-test-in").addEventListener("input", updatePreview);
-  $("#rep-filter").addEventListener("input", renderReplacements);
+  bindDebouncedSearch($("#rep-filter"), renderReplacements, 120);
   for (const [inp, btn] of [["#rep-dst", "#btn-rep-add"], ["#rep-src", "#btn-rep-add"], ["#hot-in", "#btn-hot-add"], ["#fil-in", "#btn-fil-add"]]) {
     $(inp).addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.isComposing) $(btn).click();
@@ -1989,13 +2090,13 @@
   async function waitForKeyChange(field, before) {
     for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 500));
-      const s = await api("/api/settings");
-      if ((s[field] || "") !== (before || "")) { loadSettings(); return; }
+      const s = await api("/api/state?header_only=1");
+      if ((s[field] || "") !== (before || "")) { loadSettings(); loadHeader(); return; }
     }
     loadSettings();
   }
   $("#btn-cap-hk2").addEventListener("click", async () => {
-    const before = (await api("/api/settings")).hotkey_extra;
+    const before = (await api("/api/state?header_only=1")).hotkey_extra;
     await api("/api/capture_extra_hotkey", {});
     toast("もう 1 つの録音キーにしたいキーか、マウスのボタンを押してください（Escで中止）");
     waitForKeyChange("hotkey_extra", before);
@@ -2022,7 +2123,7 @@
 
   async function saveSettings(quiet = false, extra = {}) {
     const modeEl = $('input[name="hotkey_mode"]:checked');
-    await api("/api/settings", {
+    const res = await api("/api/settings", {
         hotkey_mode: modeEl ? modeEl.value : "toggle",
         double_tap_handsfree: $("#set-double-tap").checked,
         mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
@@ -2080,12 +2181,16 @@
     const curExt = $("#set-ext-dicts").value;
     if (curExt !== lastExtDictsVal) {
       lastExtDictsVal = curExt;
-      api("/api/external_dict/reload", {})
-        .then((r) => renderExternalDictStatuses(r.statuses || []))
-        .catch(() => {});
+      if (Array.isArray(res.external_dict_statuses)) {
+        renderExternalDictStatuses(res.external_dict_statuses);
+      } else {
+        api("/api/external_dict/reload", {})
+          .then((r) => renderExternalDictStatuses(r.statuses || []))
+          .catch(() => {});
+      }
     }
     if (!quiet) toast("設定を保存しました（すぐに反映されます）");
-    loadState();
+    loadHeader();
   }
   // 設定は、変えたらすぐ保存する（「保存」ボタンの押し忘れで戻らないように）
   let settingsTimer = null;
@@ -2150,10 +2255,10 @@
     loadState();
   } else {
     switchTab(["history", "candidates", "dict", "settings", "help"].includes(initialTab) ? initialTab : "history");
-    if (!["history", "candidates", "help"].includes(initialTab)) loadState();   // 上の表示（接続・候補の数）
+    if (!["history", "candidates", "help"].includes(initialTab)) loadHeader();   // 上の表示（接続・候補の数）
   }
   setInterval(() => {
-    if (document.hidden) return;
+    if (document.hidden || pollInFlightCount > 0) return;
     if (!$("#view-history").hidden || !$("#view-candidates").hidden) {
       loadState();
     } else {

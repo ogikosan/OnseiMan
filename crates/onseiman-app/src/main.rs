@@ -78,12 +78,14 @@ use onseiman_platform::uia_watcher::{
 };
 use onseiman_platform::watchdog::HookWatchdog;
 use onseiman_platform::window::{bring_existing_app_window_to_front, SingleInstanceGuard};
+use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
 use onseiman_app::live_session::{LiveTranscription, SegmentRecognition};
 use onseiman_app::pipeline::format_utterance_with_hooks;
+use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::web_ui::{
     open_browser, open_or_focus_browser, refresh_latest_update, retranscribe_latest,
     revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste, AppContext,
@@ -540,8 +542,11 @@ async fn main() {
         let tray_health = Arc::clone(&tray);
         thread::spawn(move || {
             let cfg = ctx_health.config.lock().unwrap().clone();
-            let _ = ctx_health.transcriber.check_server_health(&cfg);
+            let chosen = ctx_health.transcriber.check_server_health(&cfg);
             restore_idle_tray(&ctx_health, &tray_health);
+            if chosen.is_none() && (cfg.local_fallback || !HybridTranscriber::uses_servers(&cfg)) {
+                let _ = ctx_health.transcriber.preload_local_engine(&cfg);
+            }
             if cfg.keep_mic_open {
                 let mic = cfg.microphone.as_ref().and_then(|v| v.as_str());
                 match warm_mic_with_preroll(mic, cfg.preroll_sec) {
@@ -639,8 +644,13 @@ async fn main() {
     }
 
     let app = router(ctx);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
+    axum::serve(
+        listener.tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        }),
+        app,
+    )
+    .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = shutdown.notified() => {}
@@ -844,8 +854,6 @@ fn start_hotkey_loop(
                         let ctx_live = Arc::clone(ctx);
                         let cfg_live = cfg.clone();
                         let dict_live = ctx.dict.lock().unwrap().clone();
-                        let hw = dict_live.active_hotwords();
-                        let rd = dict_live.readings();
                         let lt_prog = Arc::clone(&live_text);
                         let target_ctx_prog = target_ctx.clone();
                         let ov_prog = Arc::clone(ov);
@@ -854,7 +862,12 @@ fn start_hotkey_loop(
                             let wav = encode_wav(&norm, 16_000);
                             ctx_live
                                 .transcriber
-                                .transcribe_wav(&cfg_live, &wav, &hw, &rd)
+                                .transcribe_wav(
+                                    &cfg_live,
+                                    &wav,
+                                    dict_live.active_hotwords_slice(),
+                                    dict_live.active_readings(),
+                                )
                                 .map(|r| SegmentRecognition {
                                     text: r.text,
                                     backend: r.backend,
@@ -1003,9 +1016,41 @@ fn start_hotkey_loop(
 
                 let cfg = ctx_job.config.lock().unwrap().clone();
                 let dict = ctx_job.dict.lock().unwrap().clone();
-                let hotwords = dict.active_hotwords();
-                let readings = dict.readings();
-                // UIA パスワード欄プローブの完了を上限付きで待機（未完了・失敗時は安全側で保護扱い）
+                let hotwords = dict.active_hotwords_slice();
+                let readings = dict.active_readings();
+
+                let mut encoded_wav: Option<Arc<Vec<u8>>> = None;
+                let rec_res: Result<(String, String, f64), String> = match live_opt {
+                    Some(live) if live.segment_count() > 0 => {
+                        if let Some(ref mut seg) = adaptive_seg {
+                            for c in seg.push_tagged(&tail_samples) {
+                                live.submit_with_cut(c.samples, c.cut);
+                            }
+                            if let Some(c) = seg.flush() {
+                                live.submit_with_cut(c, CutKind::End);
+                            }
+                        } else if tail_samples.len() >= 1600 {
+                            live.submit_with_cut(tail_samples, CutKind::End);
+                        }
+                        live.finish()
+                            .map(|r| (r.text, r.backend, r.wait_ms.max(r.asr_ms_total)))
+                    }
+                    other_live => {
+                        if let Some(mut live) = other_live {
+                            live.cancel();
+                        }
+                        let norm_samples = normalize_voice_dynamics(&all_samples, 16_000);
+                        let wav = Arc::new(encode_wav(&norm_samples, 16_000));
+                        let res = ctx_job
+                            .transcriber
+                            .transcribe_wav(&cfg, &wav, hotwords, readings)
+                            .map(|r| (r.text, r.backend, r.elapsed_ms));
+                        encoded_wav = Some(wav);
+                        res
+                    }
+                };
+
+                // ASR と並行して走っていた UIA パスワード欄プローブの完了をここで合流する（失敗時は保護扱い）
                 let (probed, probe_completed) = if cfg.privacy_guard {
                     target_ctx.wait_timeout(Duration::from_millis(1500))
                 } else {
@@ -1036,53 +1081,26 @@ fn start_hotkey_loop(
                 let retain_history =
                     !private_session && !cfg.retention_policy.eq_ignore_ascii_case("never");
 
-                let rec_res: Result<(String, String, f64), String> = match live_opt {
-                    Some(live) if live.segment_count() > 0 => {
-                        if retain_history {
-                            let save_dir = ctx_job.audio_dir.clone();
-                            let save_name = audio_name.clone();
-                            thread::spawn(move || {
-                                let norm = normalize_voice_dynamics(&all_samples, 16_000);
-                                let wav = encode_wav(&norm, 16_000);
-                                let _ = std::fs::create_dir_all(&save_dir);
-                                let _ = std::fs::write(save_dir.join(&save_name), &wav);
-                            });
-                        }
-                        if let Some(ref mut seg) = adaptive_seg {
-                            for c in seg.push_tagged(&tail_samples) {
-                                live.submit_with_cut(c.samples, c.cut);
+                if retain_history {
+                    let save_dir = ctx_job.audio_dir.clone();
+                    let save_name = audio_name.clone();
+                    let ctx_wav = Arc::clone(&ctx_job);
+                    thread::spawn(move || {
+                        let _ = std::fs::create_dir_all(&save_dir);
+                        let wrote = if let Some(wav) = encoded_wav {
+                            std::fs::write(save_dir.join(&save_name), wav.as_slice()).is_ok()
+                        } else {
+                            let norm = normalize_voice_dynamics(&all_samples, 16_000);
+                            let wav = encode_wav(&norm, 16_000);
+                            std::fs::write(save_dir.join(&save_name), &wav).is_ok()
+                        };
+                        if wrote {
+                            if let Ok(mut h) = ctx_wav.history.lock() {
+                                h.bump_revision();
                             }
-                            if let Some(c) = seg.flush() {
-                                live.submit_with_cut(c, CutKind::End);
-                            }
-                        } else if tail_samples.len() >= 1600 {
-                            live.submit_with_cut(tail_samples, CutKind::End);
                         }
-                        live.finish()
-                            .map(|r| (r.text, r.backend, r.wait_ms.max(r.asr_ms_total)))
-                    }
-                    other_live => {
-                        if let Some(mut live) = other_live {
-                            live.cancel();
-                        }
-                        let norm_samples = normalize_voice_dynamics(&all_samples, 16_000);
-                        let wav = Arc::new(encode_wav(&norm_samples, 16_000));
-                        if retain_history {
-                            let save_dir = ctx_job.audio_dir.clone();
-                            let save_name = audio_name.clone();
-                            let save_wav = Arc::clone(&wav);
-                            thread::spawn(move || {
-                                let _ = std::fs::create_dir_all(&save_dir);
-                                let _ =
-                                    std::fs::write(save_dir.join(&save_name), save_wav.as_slice());
-                            });
-                        }
-                        ctx_job
-                            .transcriber
-                            .transcribe_wav(&cfg, &wav, &hotwords, &readings)
-                            .map(|r| (r.text, r.backend, r.elapsed_ms))
-                    }
-                };
+                    });
+                }
 
                 let mut showed_done = false;
                 match rec_res {
@@ -1208,8 +1226,10 @@ fn start_hotkey_loop(
                                             HistoryStore::retention_days(&cfg.retention_policy)
                                         {
                                             if days > 0 {
-                                                let _ =
-                                                    h.prune_older_than(days, &ctx_job.audio_dir);
+                                                let _ = h.prune_older_than_daily(
+                                                    days,
+                                                    &ctx_job.audio_dir,
+                                                );
                                             }
                                         }
                                     }
@@ -1335,8 +1355,12 @@ fn start_hotkey_loop(
         };
 
         loop {
-            let poll_ms = if active.is_some() { 100 } else { 250 };
-            match rx.recv_timeout(Duration::from_millis(poll_ms)) {
+            let recv_res = if active.is_some() {
+                rx.recv_timeout(Duration::from_millis(100))
+            } else {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            };
+            match recv_res {
                 Ok(ev) => {
                     let (is_hold, double_tap) = ctx
                         .config

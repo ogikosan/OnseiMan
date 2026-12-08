@@ -95,18 +95,27 @@ pub fn build_analysis_input(
     let mut word_budget = remaining / 4;
 
     let readings = dict.readings();
-    let mut vocab_keys: Vec<String> = dict.hotwords().to_vec();
+    let mut vocab_keys: Vec<&str> = Vec::with_capacity(dict.hotwords().len() + 64);
+    let mut seen_vocab: HashSet<&str> = HashSet::with_capacity(dict.hotwords().len() + 64);
+    for w in dict.hotwords() {
+        if seen_vocab.insert(w.as_str()) {
+            vocab_keys.push(w.as_str());
+        }
+    }
     for (_, dst) in dict.replacements() {
-        if !vocab_keys.iter().any(|w| w == dst) {
-            vocab_keys.push(dst.clone());
+        if seen_vocab.insert(dst.as_str()) {
+            vocab_keys.push(dst.as_str());
         }
     }
     for written in vocab_keys {
-        let w = clean_field(&written);
+        if word_budget < 27 {
+            break;
+        }
+        let w = clean_field(written);
         if w.is_empty() {
             continue;
         }
-        let rs = readings.get(&written).cloned().unwrap_or_default();
+        let rs: &[String] = readings.get(written).map(Vec::as_slice).unwrap_or(&[]);
         let word = json!({ "written": w, "readings": rs }).to_string();
         let cost = word.chars().count() + usize::from(!words.is_empty());
         if cost <= word_budget {

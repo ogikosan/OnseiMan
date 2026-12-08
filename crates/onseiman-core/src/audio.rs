@@ -25,25 +25,25 @@ pub fn decode_wav(data: &[u8], max_sec: Option<f64>) -> Result<(Vec<f32>, u32), 
     if channels == 0 || spec.channels > MAX_CHANNELS || spec.sample_rate == 0 {
         return Err(AudioError::Invalid);
     }
+    let bytes_per_sample = (spec.bits_per_sample as usize).div_ceil(8).max(1);
+    let est_samples = (data.len() / bytes_per_sample).min(4_000_000);
     // 先頭に書いてある長さは当てにしない。上限より 1 つ多く読んで、読めたら長すぎる
     let limit_frames = max_sec.map(|s| (s * spec.sample_rate as f64) as usize);
     let take = limit_frames
         .map(|f| (f + 1) * channels)
         .unwrap_or(usize::MAX);
-    let raw: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => reader
-            .samples::<f32>()
-            .take(take)
-            .collect::<Result<_, _>>()
-            .map_err(|_| AudioError::Invalid)?,
+    let mut raw: Vec<f32> = Vec::with_capacity(est_samples.min(take));
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => {
+            for s in reader.samples::<f32>().take(take) {
+                raw.push(s.map_err(|_| AudioError::Invalid)?);
+            }
+        }
         (hound::SampleFormat::Int, bits @ 8..=32) => {
-            let scale = (1u64 << (bits - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .take(take)
-                .map(|s| s.map(|v| v as f32 / scale))
-                .collect::<Result<_, _>>()
-                .map_err(|_| AudioError::Invalid)?
+            let inv_scale = 1.0f32 / ((1u64 << (bits - 1)) as f32);
+            for s in reader.samples::<i32>().take(take) {
+                raw.push(s.map_err(|_| AudioError::Invalid)? as f32 * inv_scale);
+            }
         }
         _ => return Err(AudioError::Invalid),
     };
@@ -109,12 +109,15 @@ pub fn normalize_voice_dynamics(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     }
 
     let mut out = Vec::with_capacity(samples.len());
-    for (idx, &s) in samples.iter().enumerate() {
-        let f = (idx / frame_len).min(n_frames - 1);
+    let inv_frame_len = 1.0f32 / frame_len as f32;
+    for (f, chunk) in samples.chunks(frame_len).enumerate() {
         let next_f = (f + 1).min(n_frames - 1);
-        let frac = (idx % frame_len) as f32 / frame_len as f32;
-        let g = smooth[f] + (smooth[next_f] - smooth[f]) * frac;
-        out.push((s * g).clamp(-0.98, 0.98));
+        let g0 = smooth[f];
+        let step = (smooth[next_f] - g0) * inv_frame_len;
+        for (i, &s) in chunk.iter().enumerate() {
+            let g = g0 + step * (i as f32);
+            out.push((s * g).clamp(-0.98, 0.98));
+        }
     }
     out
 }
@@ -149,22 +152,28 @@ pub fn has_speech_energy(samples: &[f32], sample_rate: u32) -> bool {
 
 /// モノラルの -1.0〜1.0 の並びを、16 ビットの WAV にする。
 pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut buf = Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
-    {
-        let mut w = hound::WavWriter::new(&mut buf, spec).expect("WAV の頭を書けません");
-        for s in samples {
-            w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                .expect("WAV に書けません");
-        }
-        w.finalize().expect("WAV を閉じられません");
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    buf.into_inner()
+    out
 }
 
 #[cfg(test)]

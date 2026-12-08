@@ -174,6 +174,7 @@ fn recognize_one(
         Ok(res) => {
             if let Ok(mut g) = state.lock() {
                 g.texts.insert(idx, res.text);
+                g.samples.remove(&idx);
                 g.errors.remove(&idx);
                 if !res.backend.is_empty() {
                     g.backend = res.backend;

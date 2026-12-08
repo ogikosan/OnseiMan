@@ -413,16 +413,10 @@ mod imp {
                     return;
                 }
 
-                let snapshot = if restore_clipboard {
-                    clipboard::ClipboardSnapshot::capture_with_hwnd(hwnd)
-                } else {
-                    None
-                };
-
                 let ctx = Box::new(WorkerCtx {
                     text: text_owned,
                     restore_clipboard,
-                    snapshot: RefCell::new(snapshot),
+                    snapshot: RefCell::new(None),
                     state: state_worker,
                     finished: Cell::new(false),
                 });
@@ -430,13 +424,16 @@ mod imp {
                 // WM_RENDERFORMAT / WM_DESTROYCLIPBOARD を取りこぼさないよう、クリップボード登録前に設定する
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
 
-                if clipboard::publish_delayed_for_paste(hwnd).is_none() {
+                let Some((snapshot, _)) =
+                    clipboard::capture_and_publish_delayed_for_paste(hwnd, restore_clipboard)
+                else {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ctx_ptr));
                     DestroyWindow(hwnd);
                     let _ = ready_tx.send(Err(()));
                     return;
-                }
+                };
+                *(*ctx_ptr).snapshot.borrow_mut() = snapshot;
 
                 SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
                 let _ = ready_tx.send(Ok(hwnd as isize));
@@ -481,7 +478,7 @@ mod imp {
         if let Ok(mut st) = state.lock() {
             st.injected_at = Some(Instant::now());
         }
-        if !send_paste_shortcut() {
+        if !send_paste_shortcut_no_release() {
             if let Ok(mut st) = state.lock() {
                 st.injection_failed = true;
             }
@@ -608,8 +605,7 @@ mod imp {
         false
     }
 
-    pub fn send_paste_shortcut() -> bool {
-        release_stuck_modifiers();
+    fn send_paste_shortcut_no_release() -> bool {
         let seq = [
             key_input(VK_CONTROL, false),
             key_input(VK_V, false),
@@ -627,6 +623,11 @@ mod imp {
             }
         }
         false
+    }
+
+    pub fn send_paste_shortcut() -> bool {
+        release_stuck_modifiers();
+        send_paste_shortcut_no_release()
     }
 
     pub fn paste_text(

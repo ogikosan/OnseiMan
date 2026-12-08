@@ -156,7 +156,11 @@ pub struct HybridTranscriber {
 
 impl HybridTranscriber {
     pub fn new(root_dir: PathBuf) -> Self {
-        let http_agent = ureq::AgentBuilder::new().redirects(0).build();
+        let http_agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(2))
+            .max_idle_connections_per_host(4)
+            .build();
         Self {
             root_dir,
             http_agent,
@@ -166,6 +170,10 @@ impl HybridTranscriber {
             }),
             local_engine: Mutex::new(None),
         }
+    }
+
+    pub fn http_agent(&self) -> &ureq::Agent {
+        &self.http_agent
     }
 
     pub fn last_backend_status(&self) -> String {
@@ -262,7 +270,7 @@ impl HybridTranscriber {
         })
     }
 
-    fn uses_servers(cfg: &ClientConfig) -> bool {
+    pub fn uses_servers(cfg: &ClientConfig) -> bool {
         let p = cfg.recognition_place.trim();
         if p.is_empty() {
             !cfg.server_urls.is_empty()
@@ -461,13 +469,21 @@ impl HybridTranscriber {
 
     pub fn check_server_health(&self, cfg: &ClientConfig) -> Option<String> {
         let servers = Self::server_list(cfg);
-        let mut results: HashMap<String, Option<ServerInfo>> = HashMap::new();
-        for u in &servers {
-            results.insert(
-                u.clone(),
-                self.probe_one(u, cfg.server_connect_timeout_sec.min(1.5)),
-            );
-        }
+        let timeout_sec = cfg.server_connect_timeout_sec.min(1.5);
+        let results: HashMap<String, Option<ServerInfo>> = if servers.len() <= 1 {
+            servers
+                .iter()
+                .map(|u| (u.clone(), self.probe_one(u, timeout_sec)))
+                .collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = servers
+                    .iter()
+                    .map(|u| s.spawn(move || (u.clone(), self.probe_one(u, timeout_sec))))
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            })
+        };
         let mut st = self.state.lock().unwrap();
         let down_deadline = Instant::now() + Duration::from_secs(DOWN_RETRY_SEC);
         for u in &servers {
@@ -612,44 +628,53 @@ impl HybridTranscriber {
         body.extend_from_slice(wav_bytes);
         body.extend_from_slice(b"\r\n");
 
-        // hotwords part
-        if !hotwords.is_empty() {
-            let hw = hotwords
-                .iter()
-                .map(|w| sanitize_single_line(w, 200))
-                .filter(|w| !w.is_empty())
-                .collect::<Vec<_>>()
-                .join(",");
-            if !hw.is_empty() {
+        let is_cohere = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.server_info.get(base_url).map(|i| i.engine == "cohere"))
+            .unwrap_or(false);
+
+        if !is_cohere {
+            // hotwords part
+            if !hotwords.is_empty() {
+                let hw = hotwords
+                    .iter()
+                    .map(|w| sanitize_single_line(w, 200))
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if !hw.is_empty() {
+                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    body.extend_from_slice(
+                        b"Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n",
+                    );
+                    body.extend_from_slice(hw.as_bytes());
+                    body.extend_from_slice(b"\r\n");
+                }
+            }
+
+            // keywords part（onseiman-server は読みヒントを "keywords" で受け付ける）
+            if !readings.is_empty() {
+                if let Ok(rjson) = serde_json::to_string(readings) {
+                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    body.extend_from_slice(
+                        b"Content-Disposition: form-data; name=\"keywords\"\r\n\r\n",
+                    );
+                    body.extend_from_slice(rjson.as_bytes());
+                    body.extend_from_slice(b"\r\n");
+                }
+            }
+
+            if let Some(alpha) = keywords_alpha {
+                let a_str = format!("{alpha:.2}");
                 body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                 body.extend_from_slice(
-                    b"Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n",
+                    b"Content-Disposition: form-data; name=\"keywords_alpha\"\r\n\r\n",
                 );
-                body.extend_from_slice(hw.as_bytes());
+                body.extend_from_slice(a_str.as_bytes());
                 body.extend_from_slice(b"\r\n");
             }
-        }
-
-        // keywords part（onseiman-server は読みヒントを "keywords" で受け付ける）
-        if !readings.is_empty() {
-            if let Ok(rjson) = serde_json::to_string(readings) {
-                body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                body.extend_from_slice(
-                    b"Content-Disposition: form-data; name=\"keywords\"\r\n\r\n",
-                );
-                body.extend_from_slice(rjson.as_bytes());
-                body.extend_from_slice(b"\r\n");
-            }
-        }
-
-        if let Some(alpha) = keywords_alpha {
-            let a_str = format!("{alpha:.2}");
-            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            body.extend_from_slice(
-                b"Content-Disposition: form-data; name=\"keywords_alpha\"\r\n\r\n",
-            );
-            body.extend_from_slice(a_str.as_bytes());
-            body.extend_from_slice(b"\r\n");
         }
 
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -705,6 +730,16 @@ impl HybridTranscriber {
         ));
         *guard = Some(Arc::clone(&eng));
         Ok(eng)
+    }
+
+    pub fn preload_local_engine(&self, cfg: &ClientConfig) -> Result<(), String> {
+        let want = AsrModel::from_config(&cfg.local_model);
+        if !onseiman_speech::setup::ready_for(&self.root_dir, want) {
+            return Ok(());
+        }
+        self.ensure_local_engine(cfg)?
+            .load()
+            .map_err(|e| e.to_string())
     }
 
     pub fn stop_local_engine(&self) {

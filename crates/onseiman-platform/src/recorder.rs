@@ -17,7 +17,7 @@ const DEFAULT_PREROLL_SEC: f64 = 0.4;
 const MAX_PREROLL_SEC: f64 = 2.0;
 const HIGHPASS_CUTOFF_HZ: f64 = 80.0;
 const STREAM_STALE_MS: u64 = 1500;
-const MANAGER_POLL_MS: u64 = 1000;
+const MANAGER_POLL_MS: u64 = 4000;
 const MIN_MIC_GAIN_DB: f64 = -20.0;
 const MAX_MIC_GAIN_DB: f64 = 20.0;
 
@@ -196,8 +196,13 @@ impl SharedAudio {
 
     #[inline]
     fn set_preroll_sec(&self, sec: f64) {
-        self.preroll_cap
-            .store(preroll_samples_cap(self.src_rate, sec), Ordering::Relaxed);
+        let cap = preroll_samples_cap(self.src_rate, sec);
+        self.preroll_cap.store(cap, Ordering::Relaxed);
+        if cap == 0 {
+            if let Ok(mut r) = self.ring.lock() {
+                r.clear();
+            }
+        }
     }
 }
 
@@ -214,25 +219,24 @@ fn push_mono(sh: &SharedAudio, hpf: &mut HighPassFilter, mono: &mut [f32]) {
     }
     sh.touch_cb();
     if sh.recording.load(Ordering::Acquire) {
+        if let Ok(mut g) = sh.active_buf.lock() {
+            g.extend_from_slice(mono);
+        }
         let cb_opt = sh.on_level.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = cb_opt {
             let sum: f32 = mono.iter().map(|x| x * x).sum();
             let rms = (sum / mono.len() as f32).sqrt();
             cb((rms * 10.0).min(1.0));
         }
-        if let Ok(mut g) = sh.active_buf.lock() {
-            g.extend_from_slice(mono);
-        }
     } else {
         let cap = sh.preroll_cap.load(Ordering::Relaxed);
+        if cap == 0 {
+            return;
+        }
         if let Ok(mut r) = sh.ring.lock() {
-            if cap == 0 {
-                r.clear();
-            } else {
-                r.extend(mono.iter().copied());
-                while r.len() > cap {
-                    r.pop_front();
-                }
+            r.extend(mono.iter().copied());
+            while r.len() > cap {
+                r.pop_front();
             }
         }
     }
@@ -927,7 +931,12 @@ fn manager_tx() -> &'static Mutex<mpsc::Sender<Cmd>> {
             let mut last_preroll_sec = DEFAULT_PREROLL_SEC;
 
             loop {
-                match rx.recv_timeout(Duration::from_millis(MANAGER_POLL_MS)) {
+                let msg = if slot.is_some() {
+                    rx.recv_timeout(Duration::from_millis(MANAGER_POLL_MS))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
+                match msg {
                     Ok(Cmd::WarmUp {
                         device_name,
                         preroll_sec,
@@ -979,7 +988,7 @@ fn manager_tx() -> &'static Mutex<mpsc::Sender<Cmd>> {
                         } else {
                             0.0
                         };
-                        let cur_id = if device_name.is_none() {
+                        let cur_id = if keep_open && slot.is_some() && device_name.is_none() {
                             backend::current_default_endpoint_id()
                         } else {
                             None
@@ -1048,21 +1057,26 @@ fn manager_tx() -> &'static Mutex<mpsc::Sender<Cmd>> {
                             if let Ok(mut cb) = s.shared.on_level.lock() {
                                 *cb = None;
                             }
+                            let sr = s.shared.src_rate;
+                            let next_cap = if keep_open {
+                                (sr as usize).saturating_mul(10)
+                            } else {
+                                0
+                            };
                             let raw = s
                                 .shared
                                 .active_buf
                                 .lock()
-                                .map(|mut ab| std::mem::take(&mut *ab))
+                                .map(|mut ab| std::mem::replace(&mut *ab, Vec::with_capacity(next_cap)))
                                 .unwrap_or_default();
-                            let sr = s.shared.src_rate;
-                            if !keep_open {
-                                slot = None;
-                            }
                             resample_linear(&raw, sr, 16000)
                         } else {
                             Vec::new()
                         };
                         let _ = reply.send(out);
+                        if !keep_open {
+                            slot = None;
+                        }
                     }
                     Ok(Cmd::CloseIdle) => {
                         if let Some(ref s) = slot {
@@ -1130,11 +1144,12 @@ impl RecordingHandle {
 
     /// 録音バッファの先頭から現在までを取り出し、16kHz モノラルとして返す（ライブ分割用）。
     pub fn drain_16k(&self) -> Vec<f32> {
+        let cap = (self.shared.src_rate as usize).saturating_mul(2);
         let raw = self
             .shared
             .active_buf
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
+            .map(|mut g| std::mem::replace(&mut *g, Vec::with_capacity(cap)))
             .unwrap_or_default();
         resample_linear(&raw, self.shared.src_rate, 16000)
     }

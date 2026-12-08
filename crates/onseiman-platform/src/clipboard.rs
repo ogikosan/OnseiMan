@@ -7,6 +7,7 @@
 mod imp {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, SetLastError, HWND};
@@ -19,7 +20,12 @@ mod imp {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
 
+    const CF_TEXT: u32 = 1;
+    const CF_BITMAP: u32 = 2;
+    const CF_OEMTEXT: u32 = 7;
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_DIBV5: u32 = 17;
     const SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
     const SNAPSHOT_MAX_FORMATS: usize = 256;
 
@@ -46,12 +52,13 @@ mod imp {
     }
 
     fn open_retry_hwnd(hwnd: HWND) -> bool {
-        for _ in 0..40 {
+        const BACKOFF_MS: [u64; 5] = [1, 2, 4, 8, 15];
+        for i in 0..43usize {
             // SAFETY: Win32 OpenClipboard with optional owner hwnd.
             if unsafe { OpenClipboard(hwnd) } != 0 {
                 return true;
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(BACKOFF_MS[i.min(BACKOFF_MS.len() - 1)]));
         }
         false
     }
@@ -65,8 +72,27 @@ mod imp {
         unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
     }
 
-    fn set_dword_format_locked(format_name: &str, value: u32) {
-        let fmt = register_format(format_name);
+    fn fmt_exclude_monitor() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| register_format("ExcludeClipboardContentFromMonitorProcessing"))
+    }
+
+    fn fmt_include_history() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| register_format("CanIncludeInClipboardHistory"))
+    }
+
+    fn fmt_upload_cloud() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| register_format("CanUploadToCloudClipboard"))
+    }
+
+    fn fmt_viewer_ignore() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| register_format("Clipboard Viewer Ignore"))
+    }
+
+    fn set_dword_format_id_locked(fmt: u32, value: u32) {
         if fmt == 0 {
             return;
         }
@@ -91,9 +117,9 @@ mod imp {
 
     /// Windows 10/11 のクリップボード履歴（Win+V）とクラウド同期から除外するフラグを付与する。
     fn mark_exclude_from_history_locked() {
-        set_dword_format_locked("ExcludeClipboardContentFromMonitorProcessing", 1);
-        set_dword_format_locked("CanIncludeInClipboardHistory", 0);
-        set_dword_format_locked("CanUploadToCloudClipboard", 0);
+        set_dword_format_id_locked(fmt_exclude_monitor(), 1);
+        set_dword_format_id_locked(fmt_include_history(), 0);
+        set_dword_format_id_locked(fmt_upload_cloud(), 0);
     }
 
     fn read_unicode_locked() -> Option<String> {
@@ -122,13 +148,13 @@ mod imp {
     }
 
     fn has_exclude_marker_locked() -> bool {
-        let fmt = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        let fmt = fmt_exclude_monitor();
         fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
     }
 
     /// パスワードマネージャ等が付与する秘匿マーカー（Clipboard Viewer Ignore）が載っているか。
     fn has_concealed_secret_locked() -> bool {
-        let fmt = register_format("Clipboard Viewer Ignore");
+        let fmt = fmt_viewer_ignore();
         fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0
     }
 
@@ -240,32 +266,40 @@ mod imp {
         }
     }
 
-    /// 遅延レンダリング用: `hwnd` を所有者にして `CF_UNICODETEXT` を NULL ハンドルで登録する。
-    /// 貼り付け先が実際に読んだときだけ `WM_RENDERFORMAT` が届き、読み取り完了を正確に検知できる。
-    pub(crate) fn publish_delayed_for_paste(hwnd: HWND) -> Option<u32> {
+    unsafe fn publish_delayed_locked() -> bool {
+        if EmptyClipboard() == 0 {
+            false
+        } else {
+            SetLastError(0);
+            let _ = SetClipboardData(CF_UNICODETEXT, ptr::null_mut());
+            if GetLastError() == 0 {
+                mark_exclude_from_history_locked();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// スナップショット取得と遅延 `CF_UNICODETEXT` 登録を 1 回の `OpenClipboard` で実行する。
+    pub(crate) fn capture_and_publish_delayed_for_paste(
+        hwnd: HWND,
+        restore_clipboard: bool,
+    ) -> Option<(Option<ClipboardSnapshot>, u32)> {
         if !open_retry_hwnd(hwnd) {
             return None;
         }
-        let ok = unsafe {
-            if EmptyClipboard() == 0 {
-                false
-            } else {
-                SetLastError(0);
-                let _ = SetClipboardData(CF_UNICODETEXT, ptr::null_mut());
-                let err = GetLastError();
-                if err == 0 {
-                    mark_exclude_from_history_locked();
-                    true
-                } else {
-                    false
-                }
-            }
+        let snapshot = if restore_clipboard {
+            ClipboardSnapshot::capture_locked()
+        } else {
+            None
         };
+        let ok = unsafe { publish_delayed_locked() };
         unsafe {
             CloseClipboard();
         }
         if ok {
-            Some(unsafe { GetClipboardSequenceNumber() })
+            Some((snapshot, unsafe { GetClipboardSequenceNumber() }))
         } else {
             None
         }
@@ -384,14 +418,8 @@ mod imp {
             Self::capture_with_hwnd(ptr::null_mut())
         }
 
-        pub(crate) fn capture_with_hwnd(hwnd: HWND) -> Option<Self> {
-            if !open_retry_hwnd(hwnd) {
-                return None;
-            }
+        pub(crate) fn capture_locked() -> Option<Self> {
             if has_concealed_secret_locked() {
-                unsafe {
-                    CloseClipboard();
-                }
                 return Some(Self {
                     formats: Vec::new(),
                     fallback_text: None,
@@ -399,6 +427,9 @@ mod imp {
                 });
             }
             let fallback_text = read_unicode_locked();
+            let has_unicode = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } != 0;
+            let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5) } != 0;
+            let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) } != 0;
             let mut formats = Vec::new();
             let mut used_bytes = 0usize;
             let mut fmt = 0u32;
@@ -407,6 +438,13 @@ mod imp {
                     fmt = EnumClipboardFormats(fmt);
                     if fmt == 0 {
                         break true;
+                    }
+                    // Windows が復元時に自動合成する重複形式は複製しない（特に Bitmap/DIB は数十 MB 削減）
+                    if (has_unicode && (fmt == CF_TEXT || fmt == CF_OEMTEXT))
+                        || ((has_dibv5 || has_dib) && fmt == CF_BITMAP)
+                        || (has_dibv5 && fmt == CF_DIB)
+                    {
+                        continue;
                     }
                     if is_transient_format(fmt) {
                         continue;
@@ -461,9 +499,6 @@ mod imp {
                     });
                 }
             };
-            unsafe {
-                CloseClipboard();
-            }
             if ok {
                 Some(Self {
                     formats,
@@ -473,6 +508,17 @@ mod imp {
             } else {
                 None
             }
+        }
+
+        pub(crate) fn capture_with_hwnd(hwnd: HWND) -> Option<Self> {
+            if !open_retry_hwnd(hwnd) {
+                return None;
+            }
+            let snap = Self::capture_locked();
+            unsafe {
+                CloseClipboard();
+            }
+            snap
         }
 
         /// 元のクリップボードを復元する（元が空または秘匿データなら空にする）。
@@ -632,7 +678,8 @@ pub use imp::{get_text, set_text, set_text_for_paste, ClipboardSnapshot};
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    clear_with_hwnd, publish_delayed_for_paste, render_all_formats_for, render_unicode_in_callback,
+    capture_and_publish_delayed_for_paste, clear_with_hwnd, render_all_formats_for,
+    render_unicode_in_callback,
 };
 
 #[cfg(all(test, windows))]

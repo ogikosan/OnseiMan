@@ -4,7 +4,6 @@
 //! 貼り付け直後から最大 25 秒間、同じウィンドウが前面にあるあいだフォーカス中コントロールの
 //! テキストを 0.6 秒間隔で読み取り、変更が 1.6 秒落ち着いたらコールバックへ通知する。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -322,8 +321,10 @@ pub fn capture_target_context(_target_hwnd: isize, _read_left_context: bool) -> 
     TargetContext::default()
 }
 
+type CancelSignal = Arc<(Mutex<bool>, Condvar)>;
+
 pub struct EditCorrectionWatcher {
-    cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+    cancel_flag: Mutex<Option<CancelSignal>>,
 }
 
 impl Default for EditCorrectionWatcher {
@@ -341,8 +342,11 @@ impl EditCorrectionWatcher {
 
     pub fn cancel(&self) {
         if let Ok(mut g) = self.cancel_flag.lock() {
-            if let Some(flag) = g.take() {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(pair) = g.take() {
+                if let Ok(mut stopped) = pair.0.lock() {
+                    *stopped = true;
+                    pair.1.notify_all();
+                }
             }
         }
     }
@@ -358,7 +362,7 @@ impl EditCorrectionWatcher {
             return;
         }
         self.cancel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         if let Ok(mut g) = self.cancel_flag.lock() {
             *g = Some(Arc::clone(&cancel));
         }
@@ -429,22 +433,48 @@ fn read_focused_element_and_text(
 }
 
 #[cfg(windows)]
-fn sleep_cancelable(cancel: &AtomicBool, total_ms: u64) -> bool {
-    let step = 50u64;
-    let mut elapsed = 0u64;
-    while elapsed < total_ms {
-        if cancel.load(Ordering::SeqCst) {
-            return true;
-        }
-        let d = step.min(total_ms - elapsed);
-        std::thread::sleep(std::time::Duration::from_millis(d));
-        elapsed += d;
-    }
-    cancel.load(Ordering::SeqCst)
+fn is_canceled(cancel: &(Mutex<bool>, Condvar)) -> bool {
+    cancel.0.lock().map(|g| *g).unwrap_or(true)
 }
 
 #[cfg(windows)]
-fn watch_worker<F>(pasted_norm: String, target_hwnd: isize, on_edited: F, cancel: Arc<AtomicBool>)
+fn sleep_cancelable(cancel: &(Mutex<bool>, Condvar), total_ms: u64) -> bool {
+    let Ok(guard) = cancel.0.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
+    }
+    let Ok((g2, _)) = cancel
+        .1
+        .wait_timeout(guard, std::time::Duration::from_millis(total_ms))
+    else {
+        return true;
+    };
+    *g2
+}
+
+#[cfg(windows)]
+fn last_input_tick() -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) } != 0 {
+        Some(info.dwTime)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn watch_worker<F>(
+    pasted_norm: String,
+    target_hwnd: isize,
+    on_edited: F,
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+)
 where
     F: FnOnce(String, String) + Send + 'static,
 {
@@ -458,6 +488,10 @@ where
 
     // 貼り付け反映を少し待つ
     if sleep_cancelable(&cancel, 450) {
+        return;
+    }
+    let fg0 = unsafe { GetForegroundWindow() as isize };
+    if target_hwnd != 0 && fg0 != 0 && fg0 != target_hwnd {
         return;
     }
 
@@ -477,8 +511,9 @@ where
                         let mut last_text = baseline.clone();
                         let mut last_change = Instant::now();
                         let mut edited: Option<String> = None;
+                        let mut last_input = last_input_tick();
 
-                        while Instant::now() < deadline && !cancel.load(Ordering::SeqCst) {
+                        while Instant::now() < deadline && !is_canceled(&cancel) {
                             if sleep_cancelable(&cancel, 600) {
                                 break;
                             }
@@ -486,6 +521,11 @@ where
                             if target_hwnd != 0 && fg != 0 && fg != target_hwnd {
                                 break;
                             }
+                            let cur_input = last_input_tick();
+                            if edited.is_none() && cur_input.is_some() && cur_input == last_input {
+                                continue;
+                            }
+                            last_input = cur_input;
                             let Some((cur_elem, cur)) = read_focused_element_and_text(&uia) else {
                                 break;
                             };
@@ -529,7 +569,7 @@ where
             CoUninitialize();
         }
 
-        if !cancel.load(Ordering::SeqCst) {
+        if !is_canceled(&cancel) {
             if let Some(edited) = best_edited {
                 on_edited(pasted_norm, edited);
             }

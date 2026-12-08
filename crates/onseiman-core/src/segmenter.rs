@@ -96,13 +96,48 @@ fn pairwise_sum(a: &[f32]) -> f32 {
     pairwise_sum(&a[..half]) + pairwise_sum(&a[half..])
 }
 
+fn pairwise_sum_sq(a: &[f32]) -> f32 {
+    let n = a.len();
+    if n < 8 {
+        return a.iter().fold(0.0, |acc, &x| acc + x * x);
+    }
+    if n <= 128 {
+        let mut r = [
+            a[0] * a[0],
+            a[1] * a[1],
+            a[2] * a[2],
+            a[3] * a[3],
+            a[4] * a[4],
+            a[5] * a[5],
+            a[6] * a[6],
+            a[7] * a[7],
+        ];
+        let whole = n - n % 8;
+        let mut i = 8;
+        while i < whole {
+            for (k, slot) in r.iter_mut().enumerate() {
+                let x = a[i + k];
+                *slot += x * x;
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        for &x in &a[whole..] {
+            res += x * x;
+        }
+        return res;
+    }
+    let mut half = n / 2;
+    half -= half % 8;
+    pairwise_sum_sq(&a[..half]) + pairwise_sum_sq(&a[half..])
+}
+
 fn mean(a: &[f32]) -> f32 {
     pairwise_sum(a) / a.len() as f32
 }
 
 fn rms_of(frame: &[f32]) -> f32 {
-    let squares: Vec<f32> = frame.iter().map(|x| x * x).collect();
-    mean(&squares).sqrt()
+    (pairwise_sum_sq(frame) / frame.len() as f32).sqrt()
 }
 
 impl Segmenter {
@@ -134,17 +169,15 @@ impl Segmenter {
     /// 音声を足し、切れ目種別付きの区切りを返す。
     pub fn feed_tagged(&mut self, chunk: &[f32]) -> Vec<AudioSegment> {
         let mut out = Vec::new();
-        let mut data = std::mem::take(&mut self.pending);
-        data.extend_from_slice(chunk);
-        let n_full = data.len() / self.frame;
-        self.pending = data.split_off(n_full * self.frame);
+        self.pending.extend_from_slice(chunk);
+        let n_full = self.pending.len() / self.frame;
         if n_full == 0 {
             return out;
         }
-        let frames = data;
-        self.buf.extend_from_slice(&frames);
+        let consumed = n_full * self.frame;
+        self.buf.extend_from_slice(&self.pending[..consumed]);
         for i in 0..n_full {
-            let r = rms_of(&frames[i * self.frame..(i + 1) * self.frame]);
+            let r = rms_of(&self.pending[i * self.frame..(i + 1) * self.frame]);
             self.rms.push(r);
             self.silent_run = if (r as f64) < self.rms_threshold {
                 self.silent_run + 1
@@ -166,6 +199,7 @@ impl Segmenter {
                 }
             }
         }
+        self.pending.drain(..consumed);
         out
     }
 
@@ -633,9 +667,12 @@ impl AdaptiveSegmenter {
     pub fn push_tagged(&mut self, samples: &[f32]) -> Vec<AudioSegment> {
         self.pending.extend_from_slice(samples);
         let mut ready = Vec::new();
-        while self.pending.len() >= self.frame_len {
-            let frame: Vec<f32> = self.pending.drain(..self.frame_len).collect();
-            let r = rms_of(&frame);
+        let n_full = self.pending.len() / self.frame_len;
+        let consumed = n_full * self.frame_len;
+        for f_idx in 0..n_full {
+            let start = f_idx * self.frame_len;
+            let frame = &self.pending[start..start + self.frame_len];
+            let r = rms_of(frame);
             self.frames_seen += 1;
 
             let thresh = (self.noise_floor * 3.0).max(0.006);
@@ -652,7 +689,7 @@ impl AdaptiveSegmenter {
             if !self.in_speech {
                 if r >= thresh {
                     self.speech_run += 1;
-                    self.open.extend_from_slice(&frame);
+                    self.open.extend_from_slice(frame);
                     self.open_rms.push(r);
                     if self.speech_run >= 3 {
                         self.in_speech = true;
@@ -666,13 +703,13 @@ impl AdaptiveSegmenter {
                         self.open.drain(..drop_n * self.frame_len);
                         self.open_rms.drain(..drop_n);
                     }
-                    self.open.extend_from_slice(&frame);
+                    self.open.extend_from_slice(frame);
                     self.open_rms.push(r);
                 }
                 continue;
             }
 
-            self.open.extend_from_slice(&frame);
+            self.open.extend_from_slice(frame);
             self.open_rms.push(r);
             if r < thresh {
                 self.silent_run += 1;
@@ -687,12 +724,14 @@ impl AdaptiveSegmenter {
                     .saturating_sub(self.silent_run.saturating_sub(self.tail_frames));
                 let cut_samples = (keep_frames * self.frame_len).min(self.open.len());
                 if cut_samples >= self.frame_len * 10 {
+                    self.open.truncate(cut_samples);
                     ready.push(AudioSegment {
-                        samples: self.open[..cut_samples].to_vec(),
+                        samples: std::mem::take(&mut self.open),
                         cut: CutKind::Pause,
                     });
+                } else {
+                    self.open.clear();
                 }
-                self.open.clear();
                 self.open_rms.clear();
                 self.in_speech = false;
                 self.speech_run = 0;
@@ -711,14 +750,18 @@ impl AdaptiveSegmenter {
                 }
                 let cut_frames = (best_idx + 1).max(1);
                 let cut_samples = (cut_frames * self.frame_len).min(self.open.len());
+                let tail = self.open.split_off(cut_samples);
+                let seg = std::mem::replace(&mut self.open, tail);
                 ready.push(AudioSegment {
-                    samples: self.open[..cut_samples].to_vec(),
+                    samples: seg,
                     cut: CutKind::Forced,
                 });
-                self.open.drain(..cut_samples);
                 self.open_rms.drain(..cut_frames.min(self.open_rms.len()));
                 self.silent_run = 0;
             }
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
         }
         ready
     }

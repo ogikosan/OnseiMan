@@ -93,8 +93,8 @@ fn flatten_newlines_for_terminal(s: &str) -> String {
 pub fn collect_llm_hint_terms(dict: &CustomDictionary) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for w in dict.active_hotwords() {
-        let t = sanitize_single_line(&w, 60);
+    for w in dict.active_hotwords_slice() {
+        let t = sanitize_single_line(w, 60);
         if !t.is_empty() && seen.insert(t.clone()) {
             terms.push(t);
         }
@@ -192,6 +192,17 @@ pub fn ordered_server_urls(cfg: &ClientConfig) -> Vec<String> {
     out
 }
 
+fn server_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .max_idle_connections_per_host(4)
+            .build()
+    })
+}
+
 /// 認識サーバー（`onseiman-server`）の `POST /refine` にテキストを送って AI 整形する。
 pub fn refine_via_server(
     server_url: &str,
@@ -202,12 +213,6 @@ pub fn refine_via_server(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("認識サーバーの URL が正しくありません".into());
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs_f64(
-            opts.timeout_sec.clamp(2.0, 120.0),
-        ))
-        .redirects(0)
-        .build();
     let url = format!("{base}/refine");
     let mut payload = serde_json::json!({
         "text": text,
@@ -220,7 +225,13 @@ pub fn refine_via_server(
     if let Some(ctx) = opts.left_context.filter(|s| !s.trim().is_empty()) {
         payload["left_context"] = serde_json::Value::String(ctx.to_string());
     }
-    match agent.post(&url).send_json(payload) {
+    match server_http_agent()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs_f64(
+            opts.timeout_sec.clamp(2.0, 120.0),
+        ))
+        .send_json(payload)
+    {
         Ok(resp) => {
             let data: serde_json::Value = read_json_limited(resp, 1024 * 1024)
                 .map_err(|e| format!("認識サーバー AI の返事を読めませんでした: {e}"))?;
@@ -289,20 +300,16 @@ pub fn suggest_vocabulary_via_server_list(
     timeout_sec: f64,
 ) -> Result<String, String> {
     let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs_f64(
-            timeout_sec.clamp(10.0, 120.0),
-        ))
-        .redirects(0)
-        .build();
+    let timeout = std::time::Duration::from_secs_f64(timeout_sec.clamp(10.0, 120.0));
     for server_url in urls {
         let base = server_url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             continue;
         }
         let url = format!("{base}/suggest-vocabulary");
-        match agent
+        match server_http_agent()
             .post(&url)
+            .timeout(timeout)
             .send_json(serde_json::json!({ "input": input }))
         {
             Ok(resp) => {

@@ -347,9 +347,15 @@ fn main() {
             );
         }
         println!();
-        axum::serve(listener, router)
-            .with_graceful_shutdown(until_stopped())
-            .await
+        use axum::serve::ListenerExt as _;
+        axum::serve(
+            listener.tap_io(|s| {
+                let _ = s.set_nodelay(true);
+            }),
+            router,
+        )
+        .with_graceful_shutdown(until_stopped())
+        .await
     });
     drop(engine);
     if let Err(e) = result {

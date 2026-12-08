@@ -130,7 +130,7 @@ impl BindingTracker {
 mod imp {
     use super::*;
     use std::ptr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
@@ -139,12 +139,70 @@ mod imp {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
-        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
+    const WM_SYNC_MOUSE_HOOK: u32 = WM_APP + 1;
     static HOOK_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+    static WATCHED_VKS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static NEEDS_MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
+    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+    fn needs_mouse_hook(cfg: &HotkeyConfig) -> bool {
+        matches!(cfg.primary, Binding::Mouse(_))
+            || matches!(cfg.extra, Some(Binding::Mouse(_)))
+            || matches!(cfg.ai, Some(Binding::Mouse(_)))
+            || matches!(cfg.cancel, Some(Binding::Mouse(_)))
+    }
+
+    fn sync_watched_vks(cfg: &HotkeyConfig) {
+        let mut masks = [0u64; 4];
+        let mut add = |b: Binding| {
+            if let Binding::Key(vk) = b {
+                if vk < 256 {
+                    masks[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+                }
+            }
+        };
+        add(cfg.primary);
+        if let Some(b) = cfg.extra {
+            add(b);
+        }
+        if let Some(b) = cfg.ai {
+            add(b);
+        }
+        if let Some(b) = cfg.cancel {
+            add(b);
+        }
+        for (dst, val) in WATCHED_VKS.iter().zip(masks) {
+            dst.store(val, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn is_watched_vk(vk: u32) -> bool {
+        if vk >= 256 {
+            return true;
+        }
+        (WATCHED_VKS[(vk >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (vk & 63))) != 0
+    }
+
+    fn request_mouse_hook_sync() {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_SYNC_MOUSE_HOOK, 0, 0);
+            }
+        }
+    }
 
     pub fn heartbeat() -> &'static AtomicU64 {
         &HOOK_HEARTBEAT
@@ -169,12 +227,16 @@ mod imp {
                 .is_some_and(|(t, _)| t.elapsed() > CAPTURE_TIMEOUT)
             {
                 self.capture = None;
+                CAPTURE_ACTIVE.store(false, Ordering::Release);
+                request_mouse_hook_sync();
             }
             if is_down && self.capture.is_some() {
                 if matches!(b, Binding::Key(vk) if is_disallowed_capture_vk(vk)) {
                     return false;
                 }
                 if let Some((_, cb)) = self.capture.take() {
+                    CAPTURE_ACTIVE.store(false, Ordering::Release);
+                    request_mouse_hook_sync();
                     let name = match b {
                         Binding::Key(0x1B) => None, // Esc cancels capture
                         Binding::Key(vk) => Some(format_vk_name(vk)),
@@ -203,7 +265,10 @@ mod imp {
             if (info.flags & 0x10) == 0 {
                 let is_down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
                 let is_up = wparam == WM_KEYUP as WPARAM || wparam == WM_SYSKEYUP as WPARAM;
-                if (is_down || is_up) && STATE.get().is_some() {
+                if (is_down || is_up)
+                    && (CAPTURE_ACTIVE.load(Ordering::Relaxed) || is_watched_vk(info.vkCode))
+                    && STATE.get().is_some()
+                {
                     if let Ok(mut guard) = STATE.get().unwrap().lock() {
                         if let Some(st) = guard.as_mut() {
                             if st.handle_binding(Binding::Key(info.vkCode), is_down, is_up) {
@@ -218,11 +283,17 @@ mod imp {
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && lparam != 0 {
+        let wp = wparam as u32;
+        if code >= 0
+            && lparam != 0
+            && matches!(
+                wp,
+                WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+            )
+        {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
             // LLMHF_INJECTED = 0x01
             if (info.flags & 0x01) == 0 {
-                let wp = wparam as u32;
                 let (btn, is_down, is_up) = match wp {
                     WM_MBUTTONDOWN => (Some(MouseButton::Middle), true, false),
                     WM_MBUTTONUP => (Some(MouseButton::Middle), false, true),
@@ -260,6 +331,9 @@ mod imp {
 
     impl GlobalHotkey {
         pub fn start(cfg: HotkeyConfig, tx: Sender<HotkeyEvent>) -> Result<Self, String> {
+            sync_watched_vks(&cfg);
+            CAPTURE_ACTIVE.store(false, Ordering::Release);
+            NEEDS_MOUSE_HOOK.store(needs_mouse_hook(&cfg), Ordering::Release);
             let lock = STATE.get_or_init(|| Mutex::new(None));
             *lock.lock().map_err(|_| "lock poisoned")? = Some(HookState {
                 tracker: BindingTracker::new(cfg),
@@ -269,19 +343,50 @@ mod imp {
             let (tid_tx, tid_rx) = std::sync::mpsc::channel();
             let join = thread::spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
+                HOOK_THREAD_ID.store(tid, Ordering::Release);
                 let _ = tid_tx.send(tid);
                 let kbd_hook =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), ptr::null_mut(), 0);
                 if kbd_hook.is_null() {
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
                     return;
                 }
-                let mouse_hook =
-                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0);
+                let mut mouse_hook: HHOOK = ptr::null_mut();
+                let sync_mouse = |mh: &mut HHOOK| {
+                    let want = NEEDS_MOUSE_HOOK.load(Ordering::Acquire)
+                        || CAPTURE_ACTIVE.load(Ordering::Acquire);
+                    if want && mh.is_null() {
+                        *mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0);
+                    } else if !want && !mh.is_null() {
+                        UnhookWindowsHookEx(*mh);
+                        *mh = ptr::null_mut();
+                    }
+                };
+                sync_mouse(&mut mouse_hook);
                 HOOK_HEARTBEAT.store(crate::watchdog::now_ms(), Ordering::Relaxed);
-                let timer_id = SetTimer(ptr::null_mut(), 0, 200, None);
+                let timer_id = SetTimer(ptr::null_mut(), 0, 1000, None);
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     HOOK_HEARTBEAT.store(crate::watchdog::now_ms(), Ordering::Relaxed);
+                    if msg.message == WM_TIMER && CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+                        if let Some(lock) = STATE.get() {
+                            if let Ok(mut g) = lock.try_lock() {
+                                if let Some(st) = g.as_mut() {
+                                    if st
+                                        .capture
+                                        .as_ref()
+                                        .is_some_and(|(t, _)| t.elapsed() > CAPTURE_TIMEOUT)
+                                    {
+                                        st.capture = None;
+                                        CAPTURE_ACTIVE.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        sync_mouse(&mut mouse_hook);
+                    } else if msg.message == WM_SYNC_MOUSE_HOOK {
+                        sync_mouse(&mut mouse_hook);
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -289,6 +394,7 @@ mod imp {
                     KillTimer(ptr::null_mut(), timer_id);
                 }
                 HOOK_HEARTBEAT.store(0, Ordering::Relaxed);
+                HOOK_THREAD_ID.store(0, Ordering::Release);
                 UnhookWindowsHookEx(kbd_hook);
                 if !mouse_hook.is_null() {
                     UnhookWindowsHookEx(mouse_hook);
@@ -304,6 +410,8 @@ mod imp {
         }
 
         pub fn update_config(cfg: HotkeyConfig) {
+            sync_watched_vks(&cfg);
+            NEEDS_MOUSE_HOOK.store(needs_mouse_hook(&cfg), Ordering::Release);
             if let Some(lock) = STATE.get() {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
@@ -311,6 +419,7 @@ mod imp {
                     }
                 }
             }
+            request_mouse_hook_sync();
         }
 
         pub fn capture_next<F: FnOnce(Option<String>) + Send + 'static>(cb: F) {
@@ -318,9 +427,11 @@ mod imp {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
                         st.capture = Some((Instant::now(), Box::new(cb)));
+                        CAPTURE_ACTIVE.store(true, Ordering::Release);
                     }
                 }
             }
+            request_mouse_hook_sync();
         }
     }
 

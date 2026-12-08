@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -226,20 +227,37 @@ fn local_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+fn probe_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(ASR_TCP_TIMEOUT_MS))
+            .timeout_read(Duration::from_millis(HTTP_PROBE_TIMEOUT_MS))
+            .timeout_write(Duration::from_millis(ASR_TCP_TIMEOUT_MS))
+            .timeout(Duration::from_millis(
+                ASR_TCP_TIMEOUT_MS + HTTP_PROBE_TIMEOUT_MS,
+            ))
+            .redirects(0)
+            .build()
+    })
+}
+
 /// 指定 `(ip, port)` の OnseiMan 認識サーバー（`/health`）を探索プローブする。
 pub fn probe_candidate(ip: Ipv4Addr, port: u16, fallback_name: &str) -> Option<DiscoveredServer> {
+    probe_candidate_with_agent(probe_http_agent(), ip, port, fallback_name)
+}
+
+fn probe_candidate_with_agent(
+    agent: &ureq::Agent,
+    ip: Ipv4Addr,
+    port: u16,
+    fallback_name: &str,
+) -> Option<DiscoveredServer> {
     if !is_allowed_scan_ip(ip) || port == 0 {
         return None;
     }
-    let addr = SocketAddr::new(IpAddr::V4(ip), port);
     let t0 = Instant::now();
-    // まず TCP 接続だけ高速に確認（250ms）
-    TcpStream::connect_timeout(&addr, Duration::from_millis(ASR_TCP_TIMEOUT_MS)).ok()?;
     let url = format!("http://{ip}:{port}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(HTTP_PROBE_TIMEOUT_MS))
-        .redirects(0)
-        .build();
     let resp = agent.get(&format!("{url}/health")).call().ok()?;
     if resp.status() != 200 {
         return None;
@@ -367,54 +385,47 @@ pub fn dedup_asr_servers(
     out
 }
 
-fn run_parallel<T, R, F>(items: Vec<T>, max_workers: usize, probe: F) -> Vec<R>
+fn run_parallel<T, R, F>(items: &[T], max_workers: usize, probe: F) -> Vec<R>
 where
-    T: Send + 'static,
-    R: Send + 'static,
-    F: Fn(T) -> Option<R> + Send + Sync + 'static,
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Option<R> + Sync,
 {
     if items.is_empty() {
         return Vec::new();
     }
     let workers = items.len().clamp(1, max_workers.max(1));
-    let mut buckets: Vec<Vec<T>> = (0..workers).map(|_| Vec::new()).collect();
-    for (idx, item) in items.into_iter().enumerate() {
-        buckets[idx % workers].push(item);
-    }
-    let probe = Arc::new(probe);
-    let results: Arc<Mutex<Vec<R>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut handles = Vec::with_capacity(workers);
-    for bucket in buckets {
-        if bucket.is_empty() {
-            continue;
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<R>> = Mutex::new(Vec::new());
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else {
+                        break;
+                    };
+                    if let Some(r) = probe(item) {
+                        local.push(r);
+                    }
+                }
+                if !local.is_empty() {
+                    if let Ok(mut g) = results.lock() {
+                        g.extend(local);
+                    }
+                }
+            });
         }
-        let probe_cl = Arc::clone(&probe);
-        let res_cl = Arc::clone(&results);
-        handles.push(thread::spawn(move || {
-            let mut local = Vec::new();
-            for item in bucket {
-                if let Some(r) = probe_cl(item) {
-                    local.push(r);
-                }
-            }
-            if !local.is_empty() {
-                if let Ok(mut g) = res_cl.lock() {
-                    g.extend(local);
-                }
-            }
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-    results
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default()
+    });
+    results.into_inner().unwrap_or_default()
 }
 
 /// 同一 `/24` サブネット・Tailscale ピア・既知 URL から OnseiMan 認識サーバーを並列探索する。
 pub fn find_servers(extra_urls: &[String]) -> Vec<DiscoveredServer> {
+    // tailscale CLI 呼び出しは LAN /24 走査と並行して進める
+    let ts_handle = thread::spawn(tailscale_peers);
+
     let mut targets: Vec<(Ipv4Addr, u16, String)> = Vec::new();
     let mut seen_target: HashSet<(Ipv4Addr, u16)> = HashSet::new();
 
@@ -424,13 +435,6 @@ pub fn find_servers(extra_urls: &[String]) -> Vec<DiscoveredServer> {
             if seen_target.insert((ip, port)) {
                 targets.push((ip, port, String::new()));
             }
-        }
-    }
-
-    // オンラインの Tailscale ピア
-    for peer in tailscale_peers() {
-        if seen_target.insert((peer.ip, DEFAULT_SERVER_PORT)) {
-            targets.push((peer.ip, DEFAULT_SERVER_PORT, peer.hostname));
         }
     }
 
@@ -448,9 +452,25 @@ pub fn find_servers(extra_urls: &[String]) -> Vec<DiscoveredServer> {
         }
     }
 
-    let raw = run_parallel(targets, 48, |(ip, port, fallback)| {
-        probe_candidate(ip, port, &fallback)
+    let agent = probe_http_agent();
+    let mut raw = run_parallel(&targets, 64, |(ip, port, fallback)| {
+        probe_candidate_with_agent(agent, *ip, *port, fallback)
     });
+
+    if let Ok(peers) = ts_handle.join() {
+        let mut ts_targets: Vec<(Ipv4Addr, u16, String)> = Vec::new();
+        for peer in peers {
+            if seen_target.insert((peer.ip, DEFAULT_SERVER_PORT)) {
+                ts_targets.push((peer.ip, DEFAULT_SERVER_PORT, peer.hostname));
+            }
+        }
+        if !ts_targets.is_empty() {
+            raw.extend(run_parallel(&ts_targets, 64, |(ip, port, fallback)| {
+                probe_candidate_with_agent(agent, *ip, *port, fallback)
+            }));
+        }
+    }
+
     dedup_asr_servers(raw, extra_urls)
 }
 
@@ -458,6 +478,7 @@ pub fn find_servers(extra_urls: &[String]) -> Vec<DiscoveredServer> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Arc;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 

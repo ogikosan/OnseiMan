@@ -18,11 +18,8 @@ fn as_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn as_str_map(obj: &Map<String, Value>, key: &str) -> Map<String, Value> {
-    obj.get(key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+fn as_str_map<'a>(obj: &'a Map<String, Value>, key: &str, empty: &'a Map<String, Value>) -> &'a Map<String, Value> {
+    obj.get(key).and_then(Value::as_object).unwrap_or(empty)
 }
 
 fn merge_list(base: &[String], local: &[String], remote: &[String]) -> Vec<Value> {
@@ -30,17 +27,20 @@ fn merge_list(base: &[String], local: &[String], remote: &[String]) -> Vec<Value
     let base_set: HashSet<&str> = base.iter().map(String::as_str).collect();
     let removed: HashSet<&str> = base_set.difference(&local_set).copied().collect();
 
-    let mut out: Vec<String> = remote
-        .iter()
-        .filter(|w| !removed.contains(w.as_str()))
-        .cloned()
-        .collect();
-    for w in local {
-        if !base_set.contains(w.as_str()) && !out.contains(w) {
-            out.push(w.clone());
+    let mut out: Vec<Value> = Vec::with_capacity(remote.len() + local.len());
+    let mut out_set: HashSet<&str> = HashSet::with_capacity(remote.len() + local.len());
+    for w in remote {
+        if !removed.contains(w.as_str()) {
+            out_set.insert(w.as_str());
+            out.push(Value::String(w.clone()));
         }
     }
-    out.into_iter().map(Value::String).collect()
+    for w in local {
+        if !base_set.contains(w.as_str()) && out_set.insert(w.as_str()) {
+            out.push(Value::String(w.clone()));
+        }
+    }
+    out
 }
 
 fn merge_map(
@@ -86,15 +86,15 @@ pub fn merge3(
     }
     for k in MAP_KEYS {
         let base_map = if base.is_some() {
-            as_str_map(b, k)
+            as_str_map(b, k, &empty)
         } else {
-            Map::new()
+            &empty
         };
-        let local_map = as_str_map(local, k);
-        let remote_map = as_str_map(remote, k);
+        let local_map = as_str_map(local, k, &empty);
+        let remote_map = as_str_map(remote, k, &empty);
         out.insert(
             k.to_string(),
-            Value::Object(merge_map(&base_map, &local_map, &remote_map)),
+            Value::Object(merge_map(base_map, local_map, remote_map)),
         );
     }
     out

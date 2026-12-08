@@ -1,9 +1,10 @@
 //! 標準の変換（漢数字→数字、全角英数→半角、カタカナ略語→英字）。
 //! Python 版 `shared/normalize.py` と同じ決まり。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
-use crate::kana::{is_katakana_word_char, replace_katakana_word};
+use crate::kana::is_katakana_word_char;
 
 pub const BUILTIN_TERMS: &[(&str, &str)] = &[
     // ハードウェア・OS・ネットワーク
@@ -406,9 +407,20 @@ fn should_convert(run: &str, before: Option<char>, after: &str) -> bool {
     true
 }
 
+fn sorted_keep_words() -> &'static [&'static str] {
+    static SORTED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut words: Vec<&'static str> = KEEP_WORDS.to_vec();
+        words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+        words
+    })
+}
+
 fn mask_keep_words(text: &str) -> (String, Vec<&'static str>) {
-    let mut words: Vec<&'static str> = KEEP_WORDS.to_vec();
-    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+    let words = sorted_keep_words();
+    if !words.iter().any(|&w| text.contains(w)) {
+        return (text.to_string(), Vec::new());
+    }
     let mut kept = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
@@ -428,19 +440,27 @@ fn mask_keep_words(text: &str) -> (String, Vec<&'static str>) {
 }
 
 fn replace_decimals(text: &str) -> String {
+    if !text.contains('点') && !text.contains("パーセント") {
+        return text.to_string();
+    }
     let mut s = text.to_string();
-    // 1. ([0-9]+)点([_DIGITS]+) -> 1.2
-    s = replace_ascii_ten_kanji(&s);
-    // 2. (?<![_NUM_CHARS])([_DIGITS])点([_DIGITS]+) -> 1.2
-    s = replace_kanji1_ten_kanji(&s);
-    // 3. (?<![0-9.])([0-9]+)点([0-9]+)(?![0-9]) -> 1.2
-    s = replace_ascii_ten_ascii(&s);
-    // 4. ([0-9]+)点([_DIGITS]+)
-    s = replace_ascii_ten_kanji(&s);
-    // 5. (?<![_NUM_CHARS])([_DIGITS]+)点([0-9]+) -> 1.2
-    s = replace_kanji_ten_ascii(&s);
-    // 6. ([0-9](?:[0-9.]*[0-9])?)\s*パーセント -> \1%
-    replace_percent(&s)
+    if s.contains('点') {
+        // 1. ([0-9]+)点([_DIGITS]+) -> 1.2
+        s = replace_ascii_ten_kanji(&s);
+        // 2. (?<![_NUM_CHARS])([_DIGITS])点([_DIGITS]+) -> 1.2
+        s = replace_kanji1_ten_kanji(&s);
+        // 3. (?<![0-9.])([0-9]+)点([0-9]+)(?![0-9]) -> 1.2
+        s = replace_ascii_ten_ascii(&s);
+        // 4. ([0-9]+)点([_DIGITS]+)
+        s = replace_ascii_ten_kanji(&s);
+        // 5. (?<![_NUM_CHARS])([_DIGITS]+)点([0-9]+) -> 1.2
+        s = replace_kanji_ten_ascii(&s);
+    }
+    if s.contains("パーセント") {
+        // 6. ([0-9](?:[0-9.]*[0-9])?)\s*パーセント -> \1%
+        return replace_percent(&s);
+    }
+    s
 }
 
 fn replace_ascii_ten_kanji(text: &str) -> String {
@@ -633,6 +653,9 @@ pub fn convert_kanji_numbers(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    if !text.chars().any(is_num_char) && !text.contains('点') && !text.contains("パーセント") {
+        return text.to_string();
+    }
     let (masked, kept) = mask_keep_words(text);
     let mut out = String::with_capacity(masked.len());
     let mut pos = 0;
@@ -694,7 +717,7 @@ pub fn to_halfwidth_alnum(text: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct TextNormalizer {
     disabled: HashSet<String>,
-    rules: Vec<(&'static str, &'static str)>,
+    terms: HashMap<&'static str, &'static str>,
 }
 
 impl Default for TextNormalizer {
@@ -711,7 +734,7 @@ impl TextNormalizer {
     {
         let mut n = Self {
             disabled: HashSet::new(),
-            rules: Vec::new(),
+            terms: HashMap::new(),
         };
         n.set_disabled(disabled);
         n
@@ -726,25 +749,49 @@ impl TextNormalizer {
             .into_iter()
             .map(|s| s.as_ref().to_string())
             .collect();
-        let mut rules: Vec<(&'static str, &'static str)> = BUILTIN_TERMS
+        self.terms = BUILTIN_TERMS
             .iter()
             .copied()
             .filter(|(k, _)| !self.disabled.contains(*k))
             .collect();
-        rules.sort_by_key(|(k, _)| std::cmp::Reverse(k.chars().count()));
-        self.rules = rules;
     }
 
     pub fn normalize(&self, text: &str) -> String {
         if text.is_empty() {
             return String::new();
         }
-        let mut t = to_halfwidth_alnum(text);
-        if t.chars().any(is_katakana_word_char) {
-            for &(src, dst) in &self.rules {
-                if t.contains(src) {
-                    t = replace_katakana_word(&t, src, dst);
+        let t = to_halfwidth_alnum(text);
+        if !self.terms.is_empty() && t.chars().any(is_katakana_word_char) {
+            let mut out: Option<String> = None;
+            let mut copy_from = 0usize;
+            let mut run_start: Option<usize> = None;
+            let mut pos = 0usize;
+            for (idx, c) in t.char_indices() {
+                pos = idx + c.len_utf8();
+                if is_katakana_word_char(c) {
+                    if run_start.is_none() {
+                        run_start = Some(idx);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    if let Some(&dst) = self.terms.get(&t[rs..idx]) {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(t.len()));
+                        buf.push_str(&t[copy_from..rs]);
+                        buf.push_str(dst);
+                        copy_from = idx;
+                    }
                 }
+            }
+            if let Some(rs) = run_start {
+                if let Some(&dst) = self.terms.get(&t[rs..pos]) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(t.len()));
+                    buf.push_str(&t[copy_from..rs]);
+                    buf.push_str(dst);
+                    copy_from = pos;
+                }
+            }
+            if let Some(mut buf) = out {
+                buf.push_str(&t[copy_from..]);
+                return convert_kanji_numbers(&buf);
             }
         }
         convert_kanji_numbers(&t)

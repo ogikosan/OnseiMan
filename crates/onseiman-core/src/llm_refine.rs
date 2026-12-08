@@ -3,7 +3,7 @@
 //! OpenAI / Anthropic / Gemini / Ollama（または OpenAI 互換 API）の 4 つに対応。
 //! クラウド API ではリダイレクトを追わない（API キーの流出防止）＋ Gemini のモデル名を URL エンコードする。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,18 @@ const OLLAMA_PROBE_TTL: Duration = Duration::from_secs(300);
 fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     // リダイレクト先へ API キーや本文が送られないようリダイレクトを止めた共有プールを使う
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .max_idle_connections_per_host(4)
+            .build()
+    })
+}
+
+fn ollama_no_think_cache() -> &'static Mutex<HashSet<String>> {
+    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
@@ -96,6 +107,9 @@ pub fn strip_transcript_tags(text: &str) -> String {
 /// ANSI エスケープシーケンス（CSI / OSC / DCS / APC / PM / SOS / C1 CSI）を中身ごと取り除く。
 /// 未終端のシーケンスが混入していた場合は不正出力とみなし `None` を返す。
 pub fn strip_ansi_sequences(text: &str) -> Option<String> {
+    if !text.contains(['\x1b', '\u{009B}']) {
+        return Some(text.to_string());
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -803,12 +817,24 @@ impl LlmRefiner {
                         }
                         obj
                     };
-                    let data = match self.post_json(&url, make_payload(true), &hdrs) {
-                        Ok(d) => d,
-                        Err(e) if e.to_ascii_lowercase().contains("think") => {
-                            self.post_json(&url, make_payload(false), &hdrs)?
+                    let cache_key = format!("{}|{model}", self.base_url);
+                    let skip_think = ollama_no_think_cache()
+                        .lock()
+                        .map(|g| g.contains(&cache_key))
+                        .unwrap_or(false);
+                    let data = if skip_think {
+                        self.post_json(&url, make_payload(false), &hdrs)?
+                    } else {
+                        match self.post_json(&url, make_payload(true), &hdrs) {
+                            Ok(d) => d,
+                            Err(e) if e.to_ascii_lowercase().contains("think") => {
+                                if let Ok(mut g) = ollama_no_think_cache().lock() {
+                                    g.insert(cache_key);
+                                }
+                                self.post_json(&url, make_payload(false), &hdrs)?
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
                     };
                     data["message"]["content"]
                         .as_str()

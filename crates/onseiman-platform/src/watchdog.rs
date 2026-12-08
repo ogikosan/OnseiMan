@@ -1,15 +1,13 @@
 //! キーボードフック詰まり監視と修飾キー解放（元の `client/watchdog.py` の移植）。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// 押しっぱなしになった修飾キー（Alt / Ctrl / Shift / Win）を安全に解放する。
@@ -63,7 +61,7 @@ pub fn release_stuck_modifiers() {
 pub fn release_stuck_modifiers() {}
 
 pub struct HookWatchdog {
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -73,17 +71,30 @@ impl HookWatchdog {
     where
         F: Fn(u64) + Send + 'static,
     {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let join = thread::spawn(move || {
             const STALE_LIMIT_MS: u64 = 2500;
             let mut grace_until = Instant::now() + Duration::from_secs(5);
             let mut last_loop = Instant::now();
-            while !stop_bg.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(200));
+            loop {
+                {
+                    let Ok(guard) = stop_bg.0.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((g2, _)) = stop_bg.1.wait_timeout(guard, Duration::from_millis(1000)) else {
+                        break;
+                    };
+                    if *g2 {
+                        break;
+                    }
+                }
                 let now_inst = Instant::now();
                 // スリープ復帰直後は誤検知を避けるため 3 秒猶予
-                if now_inst.duration_since(last_loop) > Duration::from_secs(1) {
+                if now_inst.duration_since(last_loop) > Duration::from_secs(3) {
                     grace_until = now_inst + Duration::from_secs(3);
                 }
                 last_loop = now_inst;
@@ -112,7 +123,10 @@ impl HookWatchdog {
 
 impl Drop for HookWatchdog {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.stop.0.lock() {
+            *g = true;
+            self.stop.1.notify_all();
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
