@@ -3,11 +3,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::dict_format::{
@@ -15,70 +13,13 @@ use crate::dict_format::{
     MAX_TEXT_CHARS, MAX_WORD_CHARS,
 };
 use crate::fillers::{FillerRemover, DEFAULT_FILLERS};
-use crate::http_util::{is_disallowed_windows_network_or_device_path, read_file_string_limited};
+use crate::http_util::read_file_string_limited;
 use crate::kana::{
     is_hiragana, is_kana_only, is_katakana_word_char, replace_katakana_word, to_katakana,
 };
-use crate::llm_refine::is_invisible_format_char;
-use crate::normalize::TextNormalizer;
 
 pub const MAX_HOTWORDS: usize = 40;
-const MAX_EXTERNAL_TSV_ENTRIES: usize = 10_000;
-const MAX_EXTERNAL_TSV_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DICT_JSON_BYTES: usize = 8 * 1024 * 1024;
-
-/// 外部 TSV 辞書ファイルの読み込み状態。
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ExternalDictStatus {
-    pub path: String,
-    pub ok: bool,
-    pub entries: usize,
-    pub error: String,
-}
-
-/// UTF-8 の 2 列 TSV（`読み\t表記`）を解析する。
-/// 空行・`#` コメント行・制御文字や列数不正の行は無視する。
-pub fn parse_tsv_entries(raw: &str) -> Vec<(String, String)> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut cols = line.split('\t');
-        let Some(c0) = cols.next() else { continue };
-        let Some(c1) = cols.next() else { continue };
-        if cols.next().is_some() {
-            continue;
-        }
-        let src = c0.trim();
-        let dst = c1.trim();
-        let has_bad_char = |s: &str| {
-            s.chars().any(|c| {
-                c.is_control()
-                    || (is_invisible_format_char(c) && c != '\u{200D}')
-                    || c == '\u{2028}'
-                    || c == '\u{2029}'
-            })
-        };
-        if src.is_empty()
-            || dst.is_empty()
-            || src == dst
-            || src.chars().count() > MAX_WORD_CHARS
-            || dst.chars().count() > MAX_WORD_CHARS
-            || has_bad_char(src)
-            || has_bad_char(dst)
-        {
-            continue;
-        }
-        out.push((src.to_string(), dst.to_string()));
-        if out.len() >= MAX_EXTERNAL_TSV_ENTRIES {
-            break;
-        }
-    }
-    out
-}
 
 #[derive(Debug, Clone)]
 enum ReplaceRule {
@@ -115,7 +56,6 @@ struct DictInner {
     short_rules: Vec<usize>,
     bigram_rules: BigramRuleIndex,
     filler_remover: FillerRemover,
-    normalizer: TextNormalizer,
     cached_active_hotwords: Vec<String>,
     cached_readings: HashMap<String, Vec<String>>,
     cached_active_readings: HashMap<String, Vec<String>>,
@@ -154,12 +94,7 @@ fn snippet_trim_char(c: char) -> bool {
     )
 }
 
-fn compute_active_hotwords(
-    hotwords: &[String],
-    replacements: &[(String, String)],
-    external_keys: &HashSet<String>,
-    external_hotwords: &[String],
-) -> Vec<String> {
+fn compute_active_hotwords(hotwords: &[String], replacements: &[(String, String)]) -> Vec<String> {
     let valid_hw = |raw: &str| -> Option<String> {
         let w = raw.trim();
         if w.chars().count() < 2 || w.chars().all(|c| ('\u{3041}'..='\u{309F}').contains(&c)) {
@@ -169,12 +104,11 @@ fn compute_active_hotwords(
     };
     let mut user_words: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for w in hotwords.iter().map(String::as_str).chain(
-        replacements
-            .iter()
-            .filter(|(k, _)| !external_keys.contains(k))
-            .map(|(_, dst)| dst.as_str()),
-    ) {
+    for w in hotwords
+        .iter()
+        .map(String::as_str)
+        .chain(replacements.iter().map(|(_, dst)| dst.as_str()))
+    {
         if let Some(clean) = valid_hw(w) {
             if seen.insert(clean.clone()) {
                 user_words.push(clean);
@@ -182,23 +116,7 @@ fn compute_active_hotwords(
         }
     }
     let user_start = user_words.len().saturating_sub(MAX_HOTWORDS);
-    let mut user_tail = user_words.split_off(user_start);
-    if user_tail.len() >= MAX_HOTWORDS || external_hotwords.is_empty() {
-        return user_tail;
-    }
-    let need_ext = MAX_HOTWORDS - user_tail.len();
-    let mut ext_words: Vec<String> = Vec::new();
-    for w in external_hotwords.iter().map(String::as_str) {
-        if let Some(clean) = valid_hw(w) {
-            if seen.insert(clean.clone()) {
-                ext_words.push(clean);
-            }
-        }
-    }
-    let ext_start = ext_words.len().saturating_sub(need_ext);
-    let mut combined = ext_words.split_off(ext_start);
-    combined.append(&mut user_tail);
-    combined
+    user_words.split_off(user_start)
 }
 
 fn compute_readings(replacements: &[(String, String)]) -> HashMap<String, Vec<String>> {
@@ -237,15 +155,11 @@ fn build_rule_index(rules: &[ReplaceRule]) -> (Vec<usize>, BigramRuleIndex) {
     (short_rules, bigram_rules)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_inner(
     hotwords: Vec<String>,
-    external_hotwords: Vec<String>,
-    external_keys: HashSet<String>,
     mut replacements: Vec<(String, String)>,
     snippets: Vec<(String, String)>,
     filler_remover: FillerRemover,
-    normalizer: TextNormalizer,
 ) -> DictInner {
     replacements.sort_by_cached_key(|(k, _)| Reverse(k.chars().count()));
     let rules = compile_rules(&replacements);
@@ -264,8 +178,7 @@ fn build_inner(
         }
     }
 
-    let cached_active_hotwords =
-        compute_active_hotwords(&hotwords, &replacements, &external_keys, &external_hotwords);
+    let cached_active_hotwords = compute_active_hotwords(&hotwords, &replacements);
     let cached_readings = compute_readings(&replacements);
     let hw_set: HashSet<&str> = cached_active_hotwords.iter().map(String::as_str).collect();
     let cached_active_readings = cached_readings
@@ -284,7 +197,6 @@ fn build_inner(
         short_rules,
         bigram_rules,
         filler_remover,
-        normalizer,
         cached_active_hotwords,
         cached_readings,
         cached_active_readings,
@@ -296,7 +208,6 @@ struct ParsedDictParts {
     replacements: Vec<(String, String)>,
     snippets: Vec<(String, String)>,
     filler_remover: FillerRemover,
-    normalizer: TextNormalizer,
 }
 
 fn parse_dict_parts(data: &Value) -> ParsedDictParts {
@@ -361,23 +272,11 @@ fn parse_dict_parts(data: &Value) -> ParsedDictParts {
         None => FillerRemover::new(DEFAULT_FILLERS.iter().copied()),
     };
 
-    let disabled: Vec<String> = obj
-        .and_then(|m| m.get("builtin_off"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let normalizer = TextNormalizer::new(disabled);
     ParsedDictParts {
         hotwords,
         replacements,
         snippets,
         filler_remover,
-        normalizer,
     }
 }
 
@@ -398,116 +297,14 @@ impl CustomDictionary {
         dict
     }
 
-    /// `dict.json` に加えて外部 TSV 辞書（読み取り専用・非破壊）を統合して読み込む。
-    /// ユーザー本体の `dict.json` に既に登録されている読み・優先語は外部 TSV で上書き・押し出ししない。
-    pub fn load_with_external_tsvs(
-        path: &Path,
-        external_paths: &[String],
-    ) -> (Self, Vec<ExternalDictStatus>) {
-        let val = load_dict_value(path);
-        let ParsedDictParts {
-            hotwords,
-            mut replacements,
-            snippets,
-            filler_remover,
-            normalizer,
-        } = parse_dict_parts(&val);
-
-        let mut statuses = Vec::new();
-        let mut existing_keys: HashSet<String> =
-            replacements.iter().map(|(k, _)| k.clone()).collect();
-        let mut existing_hotwords: HashSet<String> = hotwords.iter().cloned().collect();
-        let mut external_hotwords: Vec<String> = Vec::new();
-        let mut external_keys: HashSet<String> = HashSet::new();
-
-        for raw_p in external_paths.iter().take(32) {
-            let p_str = raw_p.trim().trim_matches('"');
-            if p_str.is_empty() {
-                continue;
-            }
-            if is_disallowed_windows_network_or_device_path(p_str) {
-                statuses.push(ExternalDictStatus {
-                    path: p_str.to_string(),
-                    ok: false,
-                    entries: 0,
-                    error: "ネットワークパスやデバイスパスは読み込めません".to_string(),
-                });
-                continue;
-            }
-            let p = Path::new(p_str);
-            match read_file_string_limited(p, MAX_EXTERNAL_TSV_BYTES) {
-                Ok(content) => {
-                    let entries = parse_tsv_entries(&content);
-                    let count = entries.len();
-                    for (src, dst) in entries {
-                        if existing_hotwords.insert(dst.clone()) {
-                            external_hotwords.push(dst.clone());
-                        }
-                        if existing_keys.insert(src.clone()) {
-                            external_keys.insert(src.clone());
-                            replacements.push((src, dst));
-                        }
-                    }
-                    statuses.push(ExternalDictStatus {
-                        path: p_str.to_string(),
-                        ok: true,
-                        entries: count,
-                        error: String::new(),
-                    });
-                }
-                Err(e) => {
-                    let msg = match e.kind() {
-                        io::ErrorKind::NotFound => "ファイルが見つかりません",
-                        io::ErrorKind::PermissionDenied => "ファイルの読み取り権限がありません",
-                        io::ErrorKind::InvalidData => {
-                            "ファイルサイズ上限（2MB）超過または UTF-8 形式ではありません"
-                        }
-                        _ => "ファイルを読み込めませんでした",
-                    };
-                    statuses.push(ExternalDictStatus {
-                        path: p_str.to_string(),
-                        ok: false,
-                        entries: 0,
-                        error: msg.to_string(),
-                    });
-                }
-            }
-        }
-        let inner = build_inner(
-            hotwords,
-            external_hotwords,
-            external_keys,
-            replacements,
-            snippets,
-            filler_remover,
-            normalizer,
-        );
-        (
-            Self {
-                path: Some(path.to_path_buf()),
-                inner: Arc::new(inner),
-            },
-            statuses,
-        )
-    }
-
     pub fn from_value(data: &Value) -> Self {
         let ParsedDictParts {
             hotwords,
             replacements,
             snippets,
             filler_remover,
-            normalizer,
         } = parse_dict_parts(data);
-        let inner = build_inner(
-            hotwords,
-            Vec::new(),
-            HashSet::new(),
-            replacements,
-            snippets,
-            filler_remover,
-            normalizer,
-        );
+        let inner = build_inner(hotwords, replacements, snippets, filler_remover);
         Self {
             path: None,
             inner: Arc::new(inner),
@@ -548,10 +345,6 @@ impl CustomDictionary {
 
     pub fn remove_fillers(&self, text: &str) -> String {
         self.inner.filler_remover.remove(text)
-    }
-
-    pub fn normalize(&self, text: &str) -> String {
-        self.inner.normalizer.normalize(text)
     }
 
     pub fn apply_replacements(&self, text: &str) -> String {
@@ -764,61 +557,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_tsv_parses_and_respects_user_dict_priority() {
-        let dir = tempfile::tempdir().unwrap();
-        let dict_path = dir.path().join("dict.json");
-        std::fs::write(
-            &dict_path,
-            r#"{"replacements":{"おんせいまん":"OnseiMan-User"},"hotwords":["OnseiMan-User"]}"#,
-        )
-        .unwrap();
-        let tsv_path = dir.path().join("team.tsv");
-        std::fs::write(
-            &tsv_path,
-            "\u{feff}# コメント行\nおんせいまん\tOnseiMan-TSV\nもずきー\tMozkey\n不正行\na\tb\tc\n",
-        )
-        .unwrap();
-
-        let (dict, statuses) = CustomDictionary::load_with_external_tsvs(
-            &dict_path,
-            &[tsv_path.to_string_lossy().into_owned()],
-        );
-        assert_eq!(statuses.len(), 1);
-        assert!(statuses[0].ok);
-        assert_eq!(statuses[0].entries, 2);
-        // ユーザー本体 dict.json が優先され、外部 TSV の新規語は追加される
-        assert_eq!(dict.apply_replacements("おんせいまん"), "OnseiMan-User");
-        assert_eq!(dict.apply_replacements("モズキーを使う"), "Mozkeyを使う");
-        assert!(dict.active_hotwords().iter().any(|w| w == "Mozkey"));
-    }
-
-    #[test]
-    fn active_hotwords_keeps_user_priority_with_many_external_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let dict_path = dir.path().join("dict.json");
-        std::fs::write(
-            &dict_path,
-            r#"{"replacements":{"ゆーざーおきかえ":"UserRep"},"hotwords":["UserHot"]}"#,
-        )
-        .unwrap();
-        let tsv_path = dir.path().join("many.tsv");
-        let tsv_body: String = (0..60)
-            .map(|i| format!("よみ{i}\tExtTerm{i}\n"))
-            .collect();
-        std::fs::write(&tsv_path, tsv_body).unwrap();
-
-        let (dict, _) = CustomDictionary::load_with_external_tsvs(
-            &dict_path,
-            &[tsv_path.to_string_lossy().into_owned()],
-        );
-        let hws = dict.active_hotwords();
-        assert_eq!(hws.len(), MAX_HOTWORDS);
-        assert!(hws.iter().any(|w| w == "UserHot"));
-        assert!(hws.iter().any(|w| w == "UserRep"));
-    }
-
-    #[test]
-    fn active_hotwords_without_external_tsv_prefers_replacements_over_oldest_hotwords() {
+    fn active_hotwords_prefers_replacements_over_oldest_hotwords() {
         let mut hws = Vec::new();
         for i in 0..45 {
             hws.push(format!("Hot{i}"));

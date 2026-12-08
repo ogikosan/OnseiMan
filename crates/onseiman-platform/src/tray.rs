@@ -14,7 +14,6 @@ pub enum TrayEvent {
     CaptureHotkey,
     CaptureAiHotkey,
     OpenLog,
-    OpenHistoryTxt,
     CheckUpdate,
     Quit,
 }
@@ -58,7 +57,6 @@ mod imp {
     const CMD_OPEN_SETTINGS: usize = 1008;
     const CMD_OPEN_HELP: usize = 1009;
     const CMD_OPEN_LOG: usize = 1010;
-    const CMD_OPEN_HISTORY_TXT: usize = 1011;
     const CMD_CHECK_UPDATE: usize = 1012;
 
     struct PendingIcon {
@@ -240,11 +238,6 @@ mod imp {
                                 CMD_OPEN_LOG,
                                 Some("動きの記録を開く（困ったときに作った人へ）"),
                             ),
-                            (
-                                MF_STRING,
-                                CMD_OPEN_HISTORY_TXT,
-                                Some("入れた文の一覧を開く（テキスト）"),
-                            ),
                             (MF_STRING, CMD_CHECK_UPDATE, Some("更新を確認")),
                             (MF_SEPARATOR, 0, None),
                             (MF_STRING, CMD_QUIT, Some("終了")),
@@ -286,7 +279,6 @@ mod imp {
                     CMD_OPEN_SETTINGS => Some(TrayEvent::OpenSettings),
                     CMD_OPEN_HELP => Some(TrayEvent::OpenHelp),
                     CMD_OPEN_LOG => Some(TrayEvent::OpenLog),
-                    CMD_OPEN_HISTORY_TXT => Some(TrayEvent::OpenHistoryTxt),
                     CMD_CHECK_UPDATE => Some(TrayEvent::CheckUpdate),
                     CMD_QUIT => Some(TrayEvent::Quit),
                     _ => None,

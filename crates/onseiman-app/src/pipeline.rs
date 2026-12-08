@@ -7,7 +7,6 @@ use onseiman_core::http_util::{read_json_limited, read_string_limited};
 use onseiman_core::llm_refine::{
     build_left_context_instruction, guard_llm_output, LlmGuardOptions, LlmRefiner,
 };
-use onseiman_core::voice_commands::apply_voice_commands;
 use onseiman_platform::secret_store;
 
 #[derive(Debug, Clone)]
@@ -293,56 +292,6 @@ pub fn refine_via_server_list(
     Err(last_err)
 }
 
-/// 認識サーバーの `POST /suggest-vocabulary` で履歴分析を依頼する。
-pub fn suggest_vocabulary_via_server_list(
-    urls: &[String],
-    input: &str,
-    timeout_sec: f64,
-) -> Result<String, String> {
-    let mut last_err = "先に「声を文字にする場所」で「別のパソコン」を設定してください".to_string();
-    let timeout = std::time::Duration::from_secs_f64(timeout_sec.clamp(10.0, 120.0));
-    for server_url in urls {
-        let base = server_url.trim().trim_end_matches('/');
-        if !(base.starts_with("http://") || base.starts_with("https://")) {
-            continue;
-        }
-        let url = format!("{base}/suggest-vocabulary");
-        match server_http_agent()
-            .post(&url)
-            .timeout(timeout)
-            .send_json(serde_json::json!({ "input": input }))
-        {
-            Ok(resp) => {
-                let data: serde_json::Value = read_json_limited(resp, 2 * 1024 * 1024)
-                    .map_err(|e| format!("認識サーバーの返事を読めませんでした: {e}"))?;
-                let content = data["content"].as_str().unwrap_or("").to_string();
-                if !content.trim().is_empty() {
-                    return Ok(content);
-                }
-                last_err = "認識サーバーの AI から返事がありませんでした".into();
-            }
-            Err(ureq::Error::Status(404, _)) => {
-                last_err =
-                    "認識サーバーが古い版のため語彙提案に対応していません（v2.1.0 以降へ更新してください）"
-                        .into();
-            }
-            Err(ureq::Error::Status(503, _)) => {
-                last_err = "認識サーバー側で AI 整形が有効になっていません".into();
-            }
-            Err(ureq::Error::Status(code, _)) => {
-                last_err = format!("認識サーバーの語彙分析でエラーが起きました（{code}）");
-            }
-            Err(ureq::Error::Transport(e)) => {
-                last_err = format!(
-                    "認識サーバーの AI につながりませんでした: {}",
-                    e.message().unwrap_or("接続エラー")
-                );
-            }
-        }
-    }
-    Err(last_err)
-}
-
 /// 1 発話のテキストを設定と辞書に従って整形する（ChatGPT サインイン利用時は `root_dir` を渡す）。
 pub fn format_utterance_with_root(
     raw: &str,
@@ -416,18 +365,10 @@ pub fn format_utterance_with_hooks(
 
     text = dict.apply_replacements(&text);
 
-    if cfg.normalize_text {
-        text = dict.normalize(&text);
-    }
-
     let (expanded, _matched) = dict.apply_snippets(&text);
     text = expanded;
 
-    if cfg.voice_commands {
-        text = apply_voice_commands(&text);
-    }
-
-    if cfg.strip_trailing_period || (cfg.app_specific_rules && is_chat_app(target_app)) {
+    if cfg.strip_trailing_period {
         text = strip_trailing_period(&text);
     }
 

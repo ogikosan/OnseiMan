@@ -24,37 +24,11 @@ fn d_silence_rms() -> f64 {
 fn d_preroll_sec() -> f64 {
     0.4
 }
-fn d_segment_pause() -> f64 {
-    0.6
-}
-fn d_segment_min() -> f64 {
-    8.0
-}
-fn d_segment_max() -> f64 {
-    18.0
-}
 fn d_auto_learn() -> u32 {
     2
 }
-fn d_chat_apps() -> Vec<String> {
-    [
-        "Discord.exe",
-        "Slack.exe",
-        "LINE.exe",
-        "ms-teams.exe",
-        "Teams.exe",
-        "Telegram.exe",
-        "Chatwork.exe",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect()
-}
 fn d_llm_timeout() -> f64 {
     25.0
-}
-fn d_llm_keep_alive() -> String {
-    "30m".to_string()
 }
 fn d_cancel_key() -> String {
     "esc".to_string()
@@ -89,9 +63,6 @@ fn d_paste_delay() -> u32 {
 fn d_cb_restore_delay() -> u32 {
     180
 }
-fn d_indicator() -> String {
-    "pill".to_string()
-}
 fn d_overlay_place() -> String {
     "bottom".to_string()
 }
@@ -119,33 +90,17 @@ pub struct ClientConfig {
     #[serde(default = "d_true")]
     pub remove_fillers: bool,
     #[serde(default)]
-    pub normalize_text: bool,
-    #[serde(default)]
-    pub voice_commands: bool,
-    #[serde(default)]
     pub undo_voice_command: bool,
     #[serde(default = "d_true")]
     pub keep_mic_open: bool,
     #[serde(default = "d_preroll_sec")]
     pub preroll_sec: f64,
-    #[serde(default)]
-    pub live_segmentation: bool,
-    #[serde(default = "d_segment_pause")]
-    pub segment_pause_sec: f64,
-    #[serde(default = "d_segment_min")]
-    pub segment_min_sec: f64,
-    #[serde(default = "d_segment_max")]
-    pub segment_max_sec: f64,
     #[serde(default = "d_true")]
     pub strip_trailing_period: bool,
-    #[serde(default = "d_true")]
-    pub app_specific_rules: bool,
     #[serde(default = "d_true")]
     pub learn_from_edits: bool,
     #[serde(default = "d_auto_learn")]
     pub auto_learn_after_count: u32,
-    #[serde(default = "d_chat_apps")]
-    pub chat_apps: Vec<String>,
     #[serde(default)]
     pub ai_hotkey: String,
     #[serde(default)]
@@ -153,15 +108,11 @@ pub struct ClientConfig {
     #[serde(default)]
     pub llm_auto_refine: bool,
     #[serde(default)]
-    pub llm_base_url: String,
-    #[serde(default)]
     pub llm_model: String,
     #[serde(default)]
     pub llm_api_keys: BTreeMap<String, String>,
     #[serde(default = "d_llm_timeout")]
     pub llm_timeout_sec: f64,
-    #[serde(default = "d_llm_keep_alive")]
-    pub llm_keep_alive: String,
     #[serde(default = "d_cancel_key")]
     pub cancel_key: String,
     #[serde(default = "d_true")]
@@ -190,8 +141,6 @@ pub struct ClientConfig {
     pub server_connect_timeout_sec: f64,
     #[serde(default)]
     pub dict_share: String,
-    #[serde(default)]
-    pub dict_share_folder: String,
     #[serde(default = "d_dict_share_name")]
     pub dict_share_name: String,
     #[serde(default = "d_read_timeout")]
@@ -216,8 +165,6 @@ pub struct ClientConfig {
     pub show_overlay: bool,
     #[serde(default)]
     pub overlay_position: Option<[i32; 2]>,
-    #[serde(default = "d_indicator")]
-    pub recording_indicator: String,
     #[serde(default = "d_true")]
     pub mute_other_audio: bool,
     #[serde(default = "d_overlay_place")]
@@ -230,8 +177,6 @@ pub struct ClientConfig {
     pub double_tap_handsfree: bool,
     #[serde(default)]
     pub mic_gain_db: f64,
-    #[serde(default)]
-    pub keywords_alpha: f64,
     #[serde(default = "d_llm_refine_mode")]
     pub llm_refine_mode: String,
     #[serde(default = "d_retention_policy")]
@@ -242,8 +187,6 @@ pub struct ClientConfig {
     pub use_left_context: bool,
     #[serde(default = "d_true")]
     pub privacy_guard: bool,
-    #[serde(default)]
-    pub external_dict_paths: Vec<String>,
 }
 
 impl Default for ClientConfig {
@@ -299,10 +242,7 @@ mod tests {
         let cfg = ClientConfig::load(&p);
         assert_eq!(cfg.hotkey, "ralt");
         assert_eq!(cfg.hotkey_mode, "toggle");
-        assert_eq!(cfg.llm_keep_alive, "30m");
         assert!(cfg.strip_trailing_period);
-        assert!(!cfg.normalize_text);
-        assert!(!cfg.voice_commands);
         assert!(!cfg.undo_voice_command);
         assert!(p.exists());
 
@@ -313,5 +253,12 @@ mod tests {
         let loaded = ClientConfig::load(&p);
         assert_eq!(loaded, cfg2);
         assert!(loaded.uses_servers());
+
+        // 削除された設定キーを含む古い config.json もエラーなく読み込める
+        let legacy: ClientConfig = serde_json::from_str(
+            r#"{"recording_indicator":"text","live_segmentation":true,"keywords_alpha":1.5,"normalize_text":true,"voice_commands":true,"external_dict_paths":["foo.tsv"]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.hotkey, "ralt");
     }
 }

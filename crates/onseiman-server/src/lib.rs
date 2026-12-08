@@ -29,12 +29,9 @@ use onseiman_core::llm_refine::{
 use onseiman_core::segmenter::{
     join_segments, split_on_pauses_tagged, AudioSegment, CutKind, SegmentOptions,
 };
-use onseiman_core::vocab_suggest::VOCAB_SUGGEST_SYSTEM_PROMPT;
 use onseiman_speech::{AsrModel, SpeechEngine, TranscriptMode};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
-
-const MAX_SUGGEST_INPUT_CHARS: usize = 45_000;
 
 /// サーバー内部のローカル LLM 接続先として許可する ループバック HTTP(S) URL か判定する。
 ///
@@ -1164,77 +1161,6 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
     }
 }
 
-/// 履歴分析から辞書語彙候補を提案する（システムプロンプトはサーバー側固定）。
-async fn suggest_vocabulary(
-    State(st): State<Shared>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    if !st.cfg.ai.is_ready() {
-        return fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AI refinement is not enabled on this server",
-        );
-    }
-    let raw = match body {
-        Ok(b) => b,
-        Err(e) => {
-            return fail(
-                e.status(),
-                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    "Request too large"
-                } else {
-                    "Invalid request"
-                },
-            )
-        }
-    };
-    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) else {
-        return fail(StatusCode::BAD_REQUEST, "Invalid request");
-    };
-    let input = obj
-        .get("input")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if input.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "Empty input");
-    }
-    if input.chars().count() > MAX_SUGGEST_INPUT_CHARS {
-        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Input too long");
-    }
-    let Ok(slot) = st.refine_slots.clone().acquire_owned().await else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
-    };
-    let ai = st.cfg.ai.clone();
-    let done = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let _slot = slot;
-        let timeout = ai.timeout_sec.max(45.0);
-        let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, timeout)?
-            .with_keep_alive(&ai.keep_alive);
-        let res = refiner.complete_prompt(VOCAB_SUGGEST_SYSTEM_PROMPT, &input)?;
-        log!("語彙提案分析完了 ({:.0} ms)", res.elapsed_ms);
-        Ok(json!({
-            "content": res.text,
-            "model": res.model,
-            "elapsed_ms": (res.elapsed_ms * 10.0).round() / 10.0,
-        }))
-    })
-    .await;
-
-    match done {
-        Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(e)) => {
-            log!("語彙提案分析に失敗しました: {e}");
-            fail(StatusCode::BAD_GATEWAY, "Vocabulary suggestion failed")
-        }
-        Err(_) => fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Vocabulary suggestion failed",
-        ),
-    }
-}
-
 /// 受け口を組み立てる。
 pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
     let limits = cfg.limits.clone();
@@ -1265,10 +1191,6 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         .route(
             "/refine",
             post(refine).layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/suggest-vocabulary",
-            post(suggest_vocabulary).layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/dict/{name}",

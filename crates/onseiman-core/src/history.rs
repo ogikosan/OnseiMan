@@ -1,4 +1,4 @@
-//! 認識履歴（`logs/history.jsonl`・`logs/history.txt`）と使用量の集計。
+//! 認識履歴（`logs/history.jsonl`）と使用量の集計。
 //! Python 版 `client/logger.py` と同じ形で読み書きする。
 
 use std::collections::{HashSet, VecDeque};
@@ -50,41 +50,6 @@ fn is_safe_wav_filename(name: &str) -> bool {
         && p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-}
-
-fn history_txt_first_line_is_old(path: &Path, cutoff: NaiveDate) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(f);
-    let mut first_line = String::new();
-    if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
-        return false;
-    }
-    if first_line.starts_with('[') {
-        if let Some(d) = first_line
-            .get(1..11)
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-        {
-            return d < cutoff;
-        }
-    }
-    false
-}
-
-fn format_history_txt_entry(entry: &HistoryEntry) -> String {
-    let body = if entry.text.is_empty() {
-        format!("（失敗: {}）", entry.failed)
-    } else {
-        entry.text.clone()
-    };
-    format!(
-        "[{}] ({}, {:.0}ms, {:.1}s)\n{}\n\n",
-        entry.timestamp, entry.backend, entry.elapsed_ms, entry.duration_sec, body
-    )
 }
 
 #[derive(Default)]
@@ -169,7 +134,6 @@ fn stats_from_parts(
 
 pub struct HistoryStore {
     pub log_dir: PathBuf,
-    pub history_txt: PathBuf,
     pub history_jsonl: PathBuf,
     max_memory_entries: usize,
     entries: VecDeque<HistoryEntry>,
@@ -183,7 +147,6 @@ impl HistoryStore {
         let _ = fs::create_dir_all(log_dir);
         let mut store = Self {
             log_dir: log_dir.to_path_buf(),
-            history_txt: log_dir.join("history.txt"),
             history_jsonl: log_dir.join("history.jsonl"),
             max_memory_entries,
             entries: VecDeque::with_capacity(max_memory_entries.min(256)),
@@ -283,13 +246,6 @@ impl HistoryStore {
                 }
             }
         }
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.history_txt)
-        {
-            let _ = f.write_all(format_history_txt_entry(&entry).as_bytes());
-        }
         entry
     }
 
@@ -328,7 +284,8 @@ impl HistoryStore {
         self.last_pruned = None;
         self.revision = self.revision.wrapping_add(1);
         let _ = fs::remove_file(&self.history_jsonl);
-        let _ = fs::remove_file(&self.history_txt);
+        // 旧版が残した history.txt も全削除時に掃除する
+        let _ = fs::remove_file(self.log_dir.join("history.txt"));
         if let Ok(rd) = fs::read_dir(audio_dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -359,9 +316,9 @@ impl HistoryStore {
             return prev;
         }
         let cutoff = Local::now().date_naive() - Duration::days(days);
-        let (raw, jsonl_ok) = match fs::read_to_string(&self.history_jsonl) {
-            Ok(s) => (s, true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        let raw = match fs::read_to_string(&self.history_jsonl) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return 0,
         };
         let mut kept: Vec<HistoryEntry> = Vec::new();
@@ -423,25 +380,6 @@ impl HistoryStore {
             }
         }
 
-        let need_txt_sync =
-            jsonl_ok && (removed > 0 || history_txt_first_line_is_old(&self.history_txt, cutoff));
-
-        if need_txt_sync {
-            if kept.is_empty() {
-                let _ = fs::remove_file(&self.history_txt);
-            } else {
-                let txt_tmp = self.history_txt.with_extension("txt.tmp");
-                if let Ok(f) = fs::File::create(&txt_tmp) {
-                    let mut bw = BufWriter::new(f);
-                    for e in &kept {
-                        let _ = bw.write_all(format_history_txt_entry(e).as_bytes());
-                    }
-                    let _ = bw.flush();
-                    drop(bw);
-                    let _ = fs::rename(&txt_tmp, &self.history_txt);
-                }
-            }
-        }
         if removed > 0 {
             let tmp = self.history_jsonl.with_extension("jsonl.tmp");
             if let Ok(f) = fs::File::create(&tmp) {
@@ -470,33 +408,6 @@ impl HistoryStore {
         }
         self.last_pruned = Some((Local::now().date_naive(), days));
         removed
-    }
-
-    /// 語彙提案用に、ファイル全体から最新の `limit` 件（新しい順）を読み出す。
-    pub fn recent_entries_for_analysis(&self, limit: usize) -> Vec<HistoryEntry> {
-        let cap = limit.clamp(1, 200);
-        let Ok(f) = fs::File::open(&self.history_jsonl) else {
-            return Vec::new();
-        };
-        let mut reader = BufReader::new(f);
-        let mut ring = VecDeque::with_capacity(cap);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if !line.trim().is_empty() {
-                if let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) {
-                    if !entry.raw_text.trim().is_empty() && !entry.text.trim().is_empty() {
-                        if ring.len() >= cap {
-                            ring.pop_front();
-                        }
-                        ring.push_back(entry);
-                    }
-                }
-            }
-            line.clear();
-        }
-        let mut out: Vec<HistoryEntry> = ring.into_iter().collect();
-        out.reverse();
-        out
     }
 
     pub fn last_text(&self) -> Option<&str> {
@@ -620,7 +531,8 @@ mod tests {
             format!("{}\n", serde_json::to_string(&old_entry).unwrap()),
         )
         .unwrap();
-        fs::write(&st.history_txt, format_history_txt_entry(&old_entry)).unwrap();
+        let legacy_txt = tmp.path().join("history.txt");
+        fs::write(&legacy_txt, "legacy").unwrap();
         st = HistoryStore::open(tmp.path(), 50);
         st.record_transcription("LAN", 60.0, 2.0, "新しい", "新しい。", "new.wav", "");
 
@@ -629,52 +541,10 @@ mod tests {
         assert!(!audio.join("old.wav").exists());
         assert!(audio.join("new.wav").exists());
         assert_eq!(st.get_history().len(), 1);
-        let txt_after = fs::read_to_string(&st.history_txt).unwrap();
-        assert!(!txt_after.contains("古い。"));
-        assert!(txt_after.contains("新しい。"));
 
         st.clear_all(&audio);
         assert!(st.get_history().is_empty());
         assert!(!audio.join("new.wav").exists());
-    }
-
-    #[test]
-    fn prune_syncs_legacy_stale_history_txt_even_when_jsonl_has_zero_expired() {
-        let tmp = tempfile::tempdir().unwrap();
-        let audio = tmp.path().join("audio");
-        fs::create_dir_all(&audio).unwrap();
-        let mut st = HistoryStore::open(tmp.path(), 50);
-        st.record_transcription("LAN", 50.0, 1.0, "今日", "今日。", "", "");
-
-        // history.txt 側にだけ古い記録が残っているケースを模擬する
-        let fresh = fs::read_to_string(&st.history_txt).unwrap();
-        let legacy = "[2020-01-01 00:00:00] (LAN, 50ms, 1.0s)\n昔の発話。\n\n";
-        fs::write(&st.history_txt, format!("{legacy}{fresh}")).unwrap();
-
-        let removed = st.prune_older_than(14, &audio);
-        assert_eq!(removed, 0);
-        let txt = fs::read_to_string(&st.history_txt).unwrap();
-        assert!(!txt.contains("昔の発話。"));
-        assert!(txt.contains("今日。"));
-    }
-
-    #[test]
-    fn prune_preserves_fresh_history_txt_when_jsonl_missing_or_unreadable() {
-        let tmp = tempfile::tempdir().unwrap();
-        let audio = tmp.path().join("audio");
-        fs::create_dir_all(&audio).unwrap();
-        let mut st = HistoryStore::open(tmp.path(), 50);
-        st.record_transcription("LAN", 50.0, 1.0, "今日", "今日。", "", "");
-        let orig_txt = fs::read_to_string(&st.history_txt).unwrap();
-
-        // 1. jsonl が存在しなくても、新しい history.txt を消さないこと
-        fs::remove_file(&st.history_jsonl).unwrap();
-        assert_eq!(st.prune_older_than(14, &audio), 0);
-        assert_eq!(fs::read_to_string(&st.history_txt).unwrap(), orig_txt);
-
-        // 2. jsonl が破損（非 UTF-8 等で読込失敗）していても、history.txt を消さないこと
-        fs::write(&st.history_jsonl, [0xffu8, 0xfeu8]).unwrap();
-        assert_eq!(st.prune_older_than(14, &audio), 0);
-        assert_eq!(fs::read_to_string(&st.history_txt).unwrap(), orig_txt);
+        assert!(!legacy_txt.exists());
     }
 }

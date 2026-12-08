@@ -701,15 +701,6 @@ impl LlmRefiner {
         Ok(res)
     }
 
-    /// 任意の固定システムプロンプトとユーザー入力でチャット推論を実行する（語彙提案など）。
-    pub fn complete_prompt(
-        &self,
-        system_prompt: &str,
-        user_content: &str,
-    ) -> Result<LlmResult, String> {
-        self.chat(system_prompt, user_content)
-    }
-
     pub fn rewrite_selection(
         &self,
         selected_text: &str,

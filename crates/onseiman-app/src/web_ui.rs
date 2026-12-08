@@ -23,20 +23,12 @@ use onseiman_core::dict_format::{
     sanitize_single_line, sanitize_single_line_preserve_spaces, sanitize_snippet_body, valid_name,
     MAX_TEXT_CHARS, MAX_WORD_CHARS,
 };
-use onseiman_core::dictionary::{CustomDictionary, ExternalDictStatus};
+use onseiman_core::dictionary::CustomDictionary;
 use onseiman_core::fillers::DEFAULT_FILLERS;
 use onseiman_core::history::HistoryStore;
-use onseiman_core::http_util::{
-    is_disallowed_windows_device_path, is_disallowed_windows_network_or_device_path,
-    read_file_string_limited, read_json_limited,
-};
+use onseiman_core::http_util::read_json_limited;
 use onseiman_core::learner::{CandidateStore, LearningCandidate};
 use onseiman_core::llm_refine::{LlmRefiner, TEST_TEXT};
-use onseiman_core::normalize::BUILTIN_TERMS;
-use onseiman_core::vocab_suggest::{
-    build_analysis_input, parse_suggestions, VocabSuggestion, MAX_ANALYSIS_INPUT_CHARS,
-    VOCAB_SUGGEST_SYSTEM_PROMPT,
-};
 use onseiman_platform::binding::parse_binding;
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
@@ -269,7 +261,6 @@ pub struct AppContext {
     pub config: Mutex<ClientConfig>,
     pub dict: Mutex<Arc<CustomDictionary>>,
     pub dict_io: Mutex<()>,
-    pub external_dict_statuses: Mutex<Vec<ExternalDictStatus>>,
     pub history: Mutex<HistoryStore>,
     pub candidates: Mutex<CandidateStore>,
     pub transcriber: Arc<HybridTranscriber>,
@@ -297,8 +288,7 @@ impl AppContext {
         let audio_dir = logs_dir.join("audio");
         let web_dir = root_dir.join("client").join("web");
         let cfg = ClientConfig::load(&config_path);
-        let (dict, ext_statuses) =
-            CustomDictionary::load_with_external_tsvs(&dict_path, &cfg.external_dict_paths);
+        let dict = CustomDictionary::load(&dict_path);
         let history = HistoryStore::open(&logs_dir, 200);
         let candidates = CandidateStore::open(&logs_dir);
         let transcriber = Arc::new(HybridTranscriber::new(root_dir.clone()));
@@ -313,7 +303,6 @@ impl AppContext {
             config: Mutex::new(cfg),
             dict: Mutex::new(Arc::new(dict)),
             dict_io: Mutex::new(()),
-            external_dict_statuses: Mutex::new(ext_statuses),
             history: Mutex::new(history),
             candidates: Mutex::new(candidates),
             transcriber,
@@ -399,18 +388,9 @@ impl AppContext {
     }
 
     pub fn reload_dict(&self) {
-        let ext_paths = self
-            .config
-            .lock()
-            .map(|c| c.external_dict_paths.clone())
-            .unwrap_or_default();
-        let (fresh, statuses) =
-            CustomDictionary::load_with_external_tsvs(&self.dict_path, &ext_paths);
+        let fresh = CustomDictionary::load(&self.dict_path);
         if let Ok(mut d) = self.dict.lock() {
             *d = Arc::new(fresh);
-        }
-        if let Ok(mut st) = self.external_dict_statuses.lock() {
-            *st = statuses;
         }
     }
 }
@@ -527,13 +507,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/candidates/reject", post(post_candidates_reject))
         .route("/api/candidates/restore", post(post_candidates_restore))
         .route("/api/learn_manual", post(post_learn_manual))
-        .route("/api/suggest_vocabulary", post(post_suggest_vocabulary))
-        .route(
-            "/api/suggest_vocabulary/apply",
-            post(post_suggest_vocabulary_apply),
-        )
         .route("/api/revert_last_ai", post(post_revert_last_ai))
-        .route("/api/external_dict/reload", post(post_external_dict_reload))
         .route("/api/capture_hotkey", post(post_capture_hotkey))
         .route("/api/capture_extra_hotkey", post(post_capture_extra_hotkey))
         .route("/api/clear_extra_hotkey", post(post_clear_extra_hotkey))
@@ -891,7 +865,6 @@ async fn get_dict(State(ctx): State<Arc<AppContext>>) -> Response {
         Some(Value::Array(arr)) => Value::Array(arr.clone()),
         _ => json!(DEFAULT_FILLERS),
     };
-    let builtin_terms: HashMap<&str, &str> = BUILTIN_TERMS.iter().copied().collect();
     json_no_store(
         StatusCode::OK,
         json!({
@@ -899,9 +872,7 @@ async fn get_dict(State(ctx): State<Arc<AppContext>>) -> Response {
             "snippets": data.get("snippets").cloned().unwrap_or_else(|| json!({})),
             "hotwords": data.get("hotwords").cloned().unwrap_or_else(|| json!([])),
             "fillers": fillers,
-            "builtin_off": data.get("builtin_off").cloned().unwrap_or_else(|| json!([])),
             "default_fillers": DEFAULT_FILLERS,
-            "builtin_terms": builtin_terms,
         }),
     )
 }
@@ -993,21 +964,15 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "microphone": current_mic,
             "microphones": mics,
             "mic_gain_db": cfg.mic_gain_db,
-            "keywords_alpha": cfg.keywords_alpha,
             "retention_policy": cfg.retention_policy,
             "startup_enabled": startup_enabled,
             "remove_fillers": cfg.remove_fillers,
-            "normalize_text": cfg.normalize_text,
-            "voice_commands": cfg.voice_commands,
             "undo_voice_command": cfg.undo_voice_command,
             "keep_mic_open": cfg.keep_mic_open,
             "overlay_pinned": cfg.overlay_position.is_some(),
-            "recording_indicator": cfg.recording_indicator,
             "mute_other_audio": cfg.mute_other_audio,
             "overlay_place": cfg.overlay_place,
-            "live_segmentation": cfg.live_segmentation,
             "strip_trailing_period": cfg.strip_trailing_period,
-            "app_specific_rules": cfg.app_specific_rules,
             "learn_from_edits": cfg.learn_from_edits,
             "auto_learn_after_count": cfg.auto_learn_after_count,
             "restore_clipboard": cfg.restore_clipboard,
@@ -1022,8 +987,7 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "local_models": local_models,
             "local_setup": ctx.local_setup.lock().map(|g| g.clone()).unwrap_or_default(),
             "server_info": server_info,
-            "dict_share": if matches!(cfg.dict_share.as_str(), "server" | "folder") { cfg.dict_share.as_str() } else { "" },
-            "dict_share_folder": cfg.dict_share_folder,
+            "dict_share": if cfg.dict_share == "server" { "server" } else { "" },
             "dict_share_name": cfg.dict_share_name,
             "llm_provider": llm_provider,
             "llm_auto_refine": cfg.llm_auto_refine,
@@ -1031,8 +995,6 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "llm_protect_terms": cfg.llm_protect_terms,
             "use_left_context": cfg.use_left_context,
             "privacy_guard": cfg.privacy_guard,
-            "external_dict_paths": cfg.external_dict_paths,
-            "external_dict_statuses": ctx.external_dict_statuses.lock().map(|g| g.clone()).unwrap_or_default(),
             "llm_model": cfg.llm_model,
             "llm_key_set": llm_key_set,
             "llm_providers": providers_json(),
@@ -1054,10 +1016,7 @@ async fn get_dict_sync(State(ctx): State<Arc<AppContext>>) -> Response {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| json!({}));
-    json_no_store(
-        StatusCode::OK,
-        json!({ "status": status, "folders": detect_sync_folders() }),
-    )
+    json_no_store(StatusCode::OK, json!({ "status": status }))
 }
 
 async fn get_mic_test(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -1717,15 +1676,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             cfg.mic_gain_db = gain.clamp(-20.0, 20.0);
         }
     }
-    if let Some(alpha) = body.get("keywords_alpha").and_then(|v| v.as_f64()) {
-        if alpha.is_finite() {
-            cfg.keywords_alpha = if alpha <= 0.0 {
-                0.0
-            } else {
-                alpha.clamp(0.05, 5.0)
-            };
-        }
-    }
     if let Some(ret) = body.get("retention_policy").and_then(|v| v.as_str()) {
         if matches!(ret, "never" | "3d" | "14d" | "90d" | "forever") {
             cfg.retention_policy = ret.to_string();
@@ -1751,14 +1701,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .get("remove_fillers")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    cfg.normalize_text = body
-        .get("normalize_text")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    cfg.voice_commands = body
-        .get("voice_commands")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     cfg.undo_voice_command = body
         .get("undo_voice_command")
         .and_then(|v| v.as_bool())
@@ -1771,12 +1713,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .get("mute_other_audio")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    cfg.recording_indicator =
-        if body.get("recording_indicator").and_then(|v| v.as_str()) == Some("text") {
-            "text".into()
-        } else {
-            "pill".into()
-        };
     cfg.overlay_place = if body.get("overlay_place").and_then(|v| v.as_str()) == Some("caret") {
         "caret".into()
     } else {
@@ -1787,16 +1723,8 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         cfg.overlay_position = None;
         unpinned_overlay = true;
     }
-    cfg.live_segmentation = body
-        .get("live_segmentation")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     cfg.strip_trailing_period = body
         .get("strip_trailing_period")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    cfg.app_specific_rules = body
-        .get("app_specific_rules")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     cfg.learn_from_edits = body
@@ -1871,18 +1799,11 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             .get("dict_share")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let share = if matches!(share, "server" | "folder") {
-            share.to_string()
+        let share = if share == "server" {
+            "server".to_string()
         } else {
             String::new()
         };
-        let folder = body
-            .get("dict_share_folder")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .to_string();
         let name = body
             .get("dict_share_name")
             .and_then(|v| v.as_str())
@@ -1900,14 +1821,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
                 json!({ "ok": false, "error": "辞書の名前は、英数字と - _ で 32 文字までにしてください" }),
             );
         }
-        if !folder.is_empty() && is_disallowed_windows_device_path(&folder) {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "共有フォルダにデバイスパスは指定できません" }),
-            );
-        }
         cfg.dict_share = share;
-        cfg.dict_share_folder = folder;
         cfg.dict_share_name = name;
     }
 
@@ -1931,33 +1845,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     }
     if let Some(v) = body.get("privacy_guard").and_then(|v| v.as_bool()) {
         cfg.privacy_guard = v;
-    }
-    if let Some(ext_val) = body.get("external_dict_paths") {
-        let paths: Vec<String> = match ext_val {
-            Value::String(s) => s
-                .lines()
-                .map(|l| l.trim().trim_matches('"').to_string())
-                .filter(|l| !l.is_empty())
-                .take(32)
-                .collect(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().trim_matches('"').to_string()))
-                .filter(|s| !s.is_empty())
-                .take(32)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if paths
-            .iter()
-            .any(|p| is_disallowed_windows_network_or_device_path(p))
-        {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "外部辞書にネットワークパスやデバイスパスは指定できません" }),
-            );
-        }
-        cfg.external_dict_paths = paths;
     }
     cfg.llm_model = body
         .get("llm_model")
@@ -2054,7 +1941,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     let new_mic_gain_db = cfg.mic_gain_db;
     let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
     let retention_policy = cfg.retention_policy.clone();
-    let ext_dict_changed = cfg.external_dict_paths != prev_cfg.external_dict_paths;
     let local_model_changed = cfg.local_model != prev_cfg.local_model;
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
@@ -2066,9 +1952,6 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         onseiman_platform::overlay::set_global_pinned_position(None);
     }
     set_mic_gain_db(new_mic_gain_db);
-    if ext_dict_changed {
-        ctx.reload_dict();
-    }
     if retention_changed {
         if let Some(days) = HistoryStore::retention_days(&retention_policy) {
             if let Ok(mut h) = ctx.history.lock() {
@@ -2095,15 +1978,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             }
         });
     }
-    let external_dict_statuses = ctx
-        .external_dict_statuses
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    json_no_store(
-        StatusCode::OK,
-        json!({ "ok": true, "external_dict_statuses": external_dict_statuses }),
-    )
+    json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
 fn refiner_from_body(ctx: &AppContext, body: &Value) -> Result<LlmRefiner, String> {
@@ -2665,194 +2540,6 @@ async fn post_learn_manual(
     json_no_store(StatusCode::OK, json!({ "ok": true, "added": added }))
 }
 
-async fn post_suggest_vocabulary(
-    State(ctx): State<Arc<AppContext>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let limit = body
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50)
-        .clamp(10, 200) as usize;
-    let cfg = ClientConfig::load(&ctx.config_path);
-    let dict = ctx.dict.lock().unwrap().clone();
-    let entries = ctx
-        .history
-        .lock()
-        .unwrap()
-        .recent_entries_for_analysis(limit);
-
-    let Some(input) = build_analysis_input(&entries, &dict, MAX_ANALYSIS_INPUT_CHARS) else {
-        return json_no_store(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "suggestions": [],
-                "message": "分析できる履歴（認識結果と整文・修正に差分がある履歴）がまだありません"
-            }),
-        );
-    };
-
-    let effective_provider = if cfg.llm_provider == "ollama" {
-        if cfg.uses_servers() {
-            "server".to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        cfg.llm_provider.trim().to_string()
-    };
-    if effective_provider.is_empty() {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "先に「設定」→「AI で整える」で使う AI を選んでください" }),
-        );
-    }
-
-    let root = ctx.root_dir.clone();
-    let servers = ctx.transcriber.ordered_servers(&cfg);
-    let timeout = cfg.llm_timeout_sec.clamp(20.0, 120.0).max(45.0);
-    let raw_reply = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        if effective_provider == "server" {
-            if !cfg.uses_servers() || servers.is_empty() {
-                return Err(
-                    "先に「声を文字にする場所」で「別のパソコン」を設定してください".into(),
-                );
-            }
-            crate::pipeline::suggest_vocabulary_via_server_list(&servers, &input, timeout)
-        } else if effective_provider == "chatgpt" {
-            chatgpt_auth::complete_prompt(
-                &root,
-                &cfg.llm_model,
-                VOCAB_SUGGEST_SYSTEM_PROMPT,
-                &input,
-            )
-            .map(|r| r.text)
-        } else {
-            let stored = cfg
-                .llm_api_keys
-                .get(&effective_provider)
-                .cloned()
-                .unwrap_or_default();
-            let api_key = secret_store::unprotect(&stored);
-            let refiner =
-                LlmRefiner::new(&effective_provider, &cfg.llm_model, &api_key, "", timeout)?;
-            refiner
-                .complete_prompt(VOCAB_SUGGEST_SYSTEM_PROMPT, &input)
-                .map(|r| r.text)
-        }
-    })
-    .await;
-
-    let content = match raw_reply {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            return json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
-        }
-        Err(e) => {
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "ok": false, "error": e.to_string() }),
-            )
-        }
-    };
-
-    match parse_suggestions(&content, &dict) {
-        Ok(suggestions) => json_no_store(
-            StatusCode::OK,
-            json!({ "ok": true, "suggestions": suggestions }),
-        ),
-        Err(e) => json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
-    }
-}
-
-async fn post_suggest_vocabulary_apply(
-    State(ctx): State<Arc<AppContext>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let Some(items_val) = body.get("items") else {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "登録する項目がありません" }),
-        );
-    };
-    let items: Vec<VocabSuggestion> = match serde_json::from_value(items_val.clone()) {
-        Ok(v) => v,
-        Err(_) => {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "語彙データの形式が正しくありません" }),
-            )
-        }
-    };
-
-    let (applied, write_res) = {
-        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
-        let mut data = read_json_obj(&ctx.dict_path);
-        let mut applied = 0usize;
-        for item in items {
-            let written = sanitize_single_line(&item.written, MAX_WORD_CHARS);
-            if written.is_empty() {
-                continue;
-            }
-            if let Some(old) = item
-                .replaces
-                .as_deref()
-                .map(|s| sanitize_single_line(s, MAX_WORD_CHARS))
-                .filter(|s| !s.is_empty() && *s != written)
-            {
-                if let Some(arr) = data.get_mut("hotwords").and_then(Value::as_array_mut) {
-                    arr.retain(|v| v.as_str() != Some(old.as_str()));
-                }
-                if let Some(reps) = data.get_mut("replacements").and_then(Value::as_object_mut) {
-                    for v in reps.values_mut() {
-                        if v.as_str() == Some(old.as_str()) {
-                            *v = Value::String(written.clone());
-                        }
-                    }
-                }
-            }
-            let hws = data
-                .entry("hotwords".to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = hws.as_array_mut() {
-                if !arr.iter().any(|v| v.as_str() == Some(written.as_str())) {
-                    arr.push(Value::String(written.clone()));
-                }
-            }
-            let reps = data
-                .entry("replacements".to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(m) = reps.as_object_mut() {
-                for src in item.readings.iter().chain(item.heard.iter()) {
-                    let s = sanitize_single_line(src, MAX_WORD_CHARS);
-                    if !s.is_empty() && s != written {
-                        m.insert(s, Value::String(written.clone()));
-                    }
-                }
-            }
-            applied += 1;
-        }
-        let res = if applied > 0 {
-            write_json_obj(&ctx.dict_path, &data)
-        } else {
-            Ok(())
-        };
-        (applied, res)
-    };
-
-    if applied > 0 {
-        if let Err(e) = write_res {
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "ok": false, "error": e }),
-            );
-        }
-        ctx.reload_dict();
-    }
-    json_no_store(StatusCode::OK, json!({ "ok": true, "applied": applied }))
-}
-
 async fn post_revert_last_ai(State(ctx): State<Arc<AppContext>>) -> Response {
     let c = Arc::clone(&ctx);
     match tokio::task::spawn_blocking(move || revert_last_ai_paste_checked(&c, false)).await {
@@ -2863,16 +2550,6 @@ async fn post_revert_last_ai(State(ctx): State<Arc<AppContext>>) -> Response {
             json!({ "ok": false, "error": e.to_string() }),
         ),
     }
-}
-
-async fn post_external_dict_reload(State(ctx): State<Arc<AppContext>>) -> Response {
-    ctx.reload_dict();
-    let statuses = ctx
-        .external_dict_statuses
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    json_no_store(StatusCode::OK, json!({ "ok": true, "statuses": statuses }))
 }
 
 async fn post_candidates_approve(
@@ -3027,29 +2704,6 @@ async fn post_clear_ai_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
-fn detect_sync_folders() -> Vec<Value> {
-    let mut out = Vec::new();
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_default();
-    if home.is_empty() {
-        return out;
-    }
-    let h = PathBuf::from(&home);
-    let cands: [(&str, PathBuf); 4] = [
-        ("OneDrive", h.join("OneDrive")),
-        ("Dropbox", h.join("Dropbox")),
-        ("Google Drive", h.join("Google Drive")),
-        ("iCloud Drive", h.join("iCloudDrive")),
-    ];
-    for (label, p) in cands {
-        if p.is_dir() {
-            out.push(json!({ "label": label, "path": p.to_string_lossy() }));
-        }
-    }
-    out
-}
-
 fn dict_sync_base_path(ctx: &AppContext) -> PathBuf {
     ctx.root_dir.join("logs").join("dict_sync_base.json")
 }
@@ -3059,7 +2713,7 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
     use onseiman_core::dict_sync::merge3;
 
     let cfg = ctx.config.lock().unwrap().clone();
-    if cfg.dict_share.is_empty() {
+    if cfg.dict_share != "server" {
         return Ok("off");
     }
     let name = if valid_name(&cfg.dict_share_name) {
@@ -3077,7 +2731,7 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
     let base_val = std::fs::read_to_string(&base_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let base_target_key = format!("{}:{}:{}", cfg.dict_share, cfg.dict_share_folder, name);
+    let base_target_key = format!("server:{name}");
     let base_map = base_val.as_ref().and_then(|v| {
         if v.get("target").and_then(Value::as_str) == Some(base_target_key.as_str()) {
             v.get("data").and_then(Value::as_object).cloned()
@@ -3086,84 +2740,46 @@ fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
         }
     });
 
-    let merged = match cfg.dict_share.as_str() {
-        "server" => {
-            let base_url = if !cfg.preferred_server.is_empty() {
-                cfg.preferred_server.clone()
-            } else {
-                cfg.server_urls
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "認識役のパソコンが登録されていません".to_string())?
-            };
-            let url = format!("{}/dict/{name}", base_url.trim_end_matches('/'));
-            let agent = ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(10))
-                .redirects(0)
-                .build();
-            let get_http = agent
-                .get(&url)
-                .call()
-                .map_err(|e| format!("認識役につながりませんでした: {e}"))?;
-            let get_resp: Value = read_json_limited(get_http, 4 * 1024 * 1024)
-                .map_err(|e| format!("辞書の読み取りに失敗しました: {e}"))?;
-            let remote_ver = get_resp.get("version").and_then(Value::as_i64).unwrap_or(0);
-            let remote_data = get_resp
-                .get("data")
-                .map(|v| clean_data(v, None))
-                .unwrap_or_default();
-            let merged = merge3(base_map.as_ref(), &local_snapshot, &remote_data);
-            let candidate_merged = clean_data(&Value::Object(merged), None);
-            agent
-                .put(&url)
-                .send_json(json!({ "version": remote_ver, "data": candidate_merged }))
-                .map_err(|e| format!("認識役への保存に失敗しました: {e}"))?;
-            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
-            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
-            let final_local = if local_now == local_snapshot {
-                candidate_merged
-            } else {
-                let reconciled = merge3(Some(&local_snapshot), &local_now, &candidate_merged);
-                clean_data(&Value::Object(reconciled), None)
-            };
-            write_json_obj(&ctx.dict_path, &final_local)
-                .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
-            final_local
-        }
-        "folder" => {
-            let folder = cfg.dict_share_folder.trim();
-            if folder.is_empty() {
-                return Err("共有フォルダが指定されていません".into());
-            }
-            if is_disallowed_windows_device_path(folder) {
-                return Err("共有フォルダにデバイスパスは指定できません".into());
-            }
-            let dir = PathBuf::from(folder);
-            if !dir.is_dir() {
-                return Err("共有フォルダが見つかりません".into());
-            }
-            let file_path = dir.join(format!("{name}.json"));
-            // 共有フォルダ側の読取は遅い可能性があるため dict_io ロック前に行う
-            let remote_data = if file_path.is_file() {
-                let raw = read_file_string_limited(&file_path, 4 * 1024 * 1024)
-                    .map_err(|_| "共有辞書を読めません（サイズ上限超過または読み取り失敗）".to_string())?;
-                let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-                clean_data(&v, None)
-            } else {
-                Map::new()
-            };
-            let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
-            let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
-            let merged = merge3(base_map.as_ref(), &local_now, &remote_data);
-            let merged_clean = clean_data(&Value::Object(merged), None);
-            write_json_obj(&file_path, &merged_clean)
-                .map_err(|e| format!("共有辞書を書き込めません: {e}"))?;
-            write_json_obj(&ctx.dict_path, &merged_clean)
-                .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
-            merged_clean
-        }
-        _ => return Ok("off"),
+    let base_url = if !cfg.preferred_server.is_empty() {
+        cfg.preferred_server.clone()
+    } else {
+        cfg.server_urls
+            .first()
+            .cloned()
+            .ok_or_else(|| "認識役のパソコンが登録されていません".to_string())?
     };
+    let url = format!("{}/dict/{name}", base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirects(0)
+        .build();
+    let get_http = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("認識役につながりませんでした: {e}"))?;
+    let get_resp: Value = read_json_limited(get_http, 4 * 1024 * 1024)
+        .map_err(|e| format!("辞書の読み取りに失敗しました: {e}"))?;
+    let remote_ver = get_resp.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let remote_data = get_resp
+        .get("data")
+        .map(|v| clean_data(v, None))
+        .unwrap_or_default();
+    let merged_req = merge3(base_map.as_ref(), &local_snapshot, &remote_data);
+    let candidate_merged = clean_data(&Value::Object(merged_req), None);
+    agent
+        .put(&url)
+        .send_json(json!({ "version": remote_ver, "data": candidate_merged }))
+        .map_err(|e| format!("認識役への保存に失敗しました: {e}"))?;
+    let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+    let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
+    let merged = if local_now == local_snapshot {
+        candidate_merged
+    } else {
+        let reconciled = merge3(Some(&local_snapshot), &local_now, &candidate_merged);
+        clean_data(&Value::Object(reconciled), None)
+    };
+    write_json_obj(&ctx.dict_path, &merged)
+        .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
 
     ctx.reload_dict();
     let _ = std::fs::create_dir_all(ctx.root_dir.join("logs"));
@@ -3190,10 +2806,7 @@ async fn post_dict_sync_now(State(ctx): State<Arc<AppContext>>) -> Response {
             if let Ok(mut g) = ctx.dict_sync_status.lock() {
                 *g = st.clone();
             }
-            json_no_store(
-                StatusCode::OK,
-                json!({ "ok": true, "result": tag, "status": st, "folders": detect_sync_folders() }),
-            )
+            json_no_store(StatusCode::OK, json!({ "ok": true, "result": tag, "status": st }))
         }
         Ok(Err(e)) => {
             let st = json!({ "last_error": e });
@@ -3202,7 +2815,7 @@ async fn post_dict_sync_now(State(ctx): State<Arc<AppContext>>) -> Response {
             }
             json_no_store(
                 StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": e, "status": st, "folders": detect_sync_folders() }),
+                json!({ "ok": false, "error": e, "status": st }),
             )
         }
         Err(e) => json_no_store(

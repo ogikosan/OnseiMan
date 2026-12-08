@@ -250,15 +250,6 @@ textarea.inp { resize: vertical; line-height: 1.55; }
 /* ---- Dictionary View ---- */
 .dict-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
 .subtabs { display: flex; gap: 6px; flex-wrap: wrap; }
-.dict-table { width: 100%; border-collapse: separate; border-spacing: 0 6px; }
-.dict-table th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 0 10px 4px; }
-.dict-table th:last-child { white-space: nowrap; }
-.dict-table td {
-  background: var(--card); padding: 8px 10px; word-break: break-word;
-  border-top: 1px solid var(--glass-border); border-bottom: 1px solid var(--glass-border);
-}
-.dict-table td:first-child { border-left: 1px solid var(--glass-border); border-radius: 10px 0 0 10px; font-weight: 600; }
-.dict-table td:last-child { border-right: 1px solid var(--glass-border); border-radius: 0 10px 10px 0; text-align: right; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; align-content: flex-start; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
@@ -452,7 +443,6 @@ dialog.modal::backdrop { background: rgba(15, 23, 42, .35); backdrop-filter: blu
   #view-dict > .panel { overflow-y: auto; }
   .dict-pane { flex: none; }
   #view-dict .scroll { overflow-y: visible; flex: none; contain: none; }
-  #dtab-std > .scroll { overflow-x: auto; }
 }
 
 /* 声を文字にする場所 */
@@ -471,11 +461,6 @@ details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); fon
 
 .find-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .find-row .muted { font-size: 12.5px; flex: 1; min-width: min(200px, 100%); overflow-wrap: anywhere; }
-.ext-dict-list { display: flex; flex-direction: column; gap: 5px; }
-.ext-dict-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 9px;
-  background: var(--card); border: 1px solid var(--glass-border); font-size: 12.5px; }
-.ext-dict-item .ext-path { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--text); }
-.ext-dict-item .ext-badge { flex: none; font-weight: 700; font-size: 12px; }
 .found-list { display: flex; flex-direction: column; gap: 6px; }
 .found-item { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; cursor: pointer; }
 .found-item:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
@@ -610,28 +595,6 @@ details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); fon
   .main { padding: 8px; }
   .panel { padding: 10px; }
 }
-
-/* ---- このパソコンを「声を文字にする役」にする（左に題名と説明、右に操作。1 行ずつ） ---- */
-.host-details summary small { font-weight: 400; color: var(--muted); margin-left: 6px; }
-.host-details[open] > summary { margin-bottom: 10px; }
-.host-rows { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-.host-row {
-  display: flex; align-items: center; gap: 12px; padding: 12px 14px; flex-wrap: wrap;
-  border-top: 1px solid var(--line);
-}
-.host-row:first-child { border-top: 0; }
-.host-text { flex: 1 1 min(260px, 100%); min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.host-text b { font-size: 14px; }
-.host-text small { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
-.host-text small.ok { color: #1f9d55; }
-.host-text small.warn { color: var(--warn); }
-.host-ctl { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; flex-wrap: wrap; }
-.host-ctl select.inp { width: auto; height: 32px; padding-top: 0; padding-bottom: 0; line-height: 30px; font-size: 12.5px; }
-.host-note { margin: 0; padding: 0 14px 10px; font-size: 12.5px; }
-.host-note:empty { display: none; }
-.host-progress { padding: 0 14px 12px; }
-.host-progress-title { font-size: 13px; margin-bottom: 6px; }
-.host-progress pre { max-height: 180px; overflow: auto; margin: 0; font-size: 12px; white-space: pre-wrap; }
 
 /* ---- マイクテスト ---- */
 .mic-test { margin: -4px 0 6px 160px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }

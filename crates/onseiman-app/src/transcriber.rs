@@ -541,8 +541,6 @@ impl HybridTranscriber {
         let t0 = Instant::now();
         let servers = self.ordered_servers(cfg);
         let mut last_err = String::new();
-        let keywords_alpha =
-            (cfg.keywords_alpha > 0.0).then_some(cfg.keywords_alpha.clamp(0.05, 5.0) as f32);
         let transcript_mode = if cfg.remove_fillers {
             TranscriptMode::Clean
         } else {
@@ -555,7 +553,6 @@ impl HybridTranscriber {
                 wav_bytes,
                 hotwords,
                 readings,
-                keywords_alpha,
                 transcript_mode,
                 cfg.server_read_timeout_sec,
             ) {
@@ -605,14 +602,12 @@ impl HybridTranscriber {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn post_transcribe(
         &self,
         base_url: &str,
         wav_bytes: &[u8],
         hotwords: &[String],
         readings: &HashMap<String, Vec<String>>,
-        keywords_alpha: Option<f32>,
         transcript_mode: TranscriptMode,
         timeout_sec: f64,
     ) -> Result<(String, String), String> {
@@ -664,16 +659,6 @@ impl HybridTranscriber {
                     body.extend_from_slice(rjson.as_bytes());
                     body.extend_from_slice(b"\r\n");
                 }
-            }
-
-            if let Some(alpha) = keywords_alpha {
-                let a_str = format!("{alpha:.2}");
-                body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                body.extend_from_slice(
-                    b"Content-Disposition: form-data; name=\"keywords_alpha\"\r\n\r\n",
-                );
-                body.extend_from_slice(a_str.as_bytes());
-                body.extend_from_slice(b"\r\n");
             }
         }
 
@@ -776,8 +761,6 @@ impl HybridTranscriber {
             },
         );
         let hw_csv = hotwords.join(",");
-        let keywords_alpha =
-            (cfg.keywords_alpha > 0.0).then_some(cfg.keywords_alpha.clamp(0.05, 5.0) as f32);
         let mut texts = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let (t, _ms) = eng
@@ -786,7 +769,7 @@ impl HybridTranscriber {
                     sr,
                     &hw_csv,
                     readings,
-                    keywords_alpha,
+                    None,
                     Some(transcript_mode),
                 )
                 .map_err(|e| format!("ローカル認識エラー: {e}"))?;

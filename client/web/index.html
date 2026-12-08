@@ -88,7 +88,7 @@
     <div class="ub-text">
       <b id="ub-title">新しい版があります</b>
       <details id="ub-notes-box"><summary>何が変わったか</summary><pre id="ub-notes" class="ub-notes"></pre></details>
-      <span class="muted" id="ub-dev" hidden>このフォルダは開発用（git で管理）です。作業中の変更がなければ、GitHub の分を足して新しくします。</span>
+      <span class="muted" id="ub-dev" hidden>このフォルダは開発用（git で管理）のため、画面からの自動更新は無効です。</span>
     </div>
     <div class="btn-row">
       <button type="button" class="btn primary sm" id="btn-update-run">今すぐ更新</button>
@@ -148,28 +148,6 @@
         <button type="button" class="btn sm" id="btn-cand-refresh">更新</button>
       </div>
       <div class="muted" style="font-size:12.5px">音声入力の直後に手で直した語句を自動で拾っています。「辞書に登録」を押すと次回から自動で置換されます。</div>
-      <div class="sub-fields" style="padding:10px 12px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:10px">
-        <div class="btn-row" style="align-items:center;flex-wrap:wrap">
-          <strong style="font-size:13.5px">AI で履歴から辞書語彙を提案</strong>
-          <div class="spacer"></div>
-          <select id="vocab-suggest-limit" class="inp" style="width:auto;min-width:110px">
-            <option value="20">直近 20 件</option>
-            <option value="50" selected>直近 50 件</option>
-            <option value="100">直近 100 件</option>
-          </select>
-          <button type="button" class="btn primary sm" id="btn-vocab-suggest">履歴を分析</button>
-        </div>
-        <div class="muted" id="vocab-suggest-status" style="font-size:12px">認識結果と整文・修正の差分から、辞書に入れると効く固有名詞や専門用語と読みを AI が抽出します。</div>
-        <div id="vocab-suggest-box" hidden>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-            <div id="vocab-suggest-list" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto"></div>
-            <div class="btn-row" style="justify-content:flex-end">
-              <button type="button" class="btn sm" id="btn-vocab-clear">閉じる</button>
-              <button type="button" class="btn primary sm" id="btn-vocab-apply">選んだ語彙を辞書に追加</button>
-            </div>
-          </div>
-        </div>
-      </div>
       <details class="adv" id="dismissed-box" hidden>
         <summary>消した候補（<span id="dismissed-count">0</span> 件）　間違えて消したものは「戻す」で戻せます</summary>
         <div id="dismissed-list" class="dismissed-list"></div>
@@ -186,7 +164,6 @@
           <button type="button" class="seg-btn" data-dtab="rep" aria-pressed="true">言葉</button>
           <button type="button" class="seg-btn" data-dtab="snip" aria-pressed="false">定型文</button>
           <button type="button" class="seg-btn" data-dtab="fil" aria-pressed="false">言いよどみ</button>
-          <button type="button" class="seg-btn" data-dtab="std" aria-pressed="false">標準の変換</button>
         </div>
         <div class="spacer"></div>
         <span class="muted save-state" id="dict-save-state"></span>
@@ -233,16 +210,6 @@
         </div>
       </div>
 
-      <!-- 優先語 -->
-      <div id="dtab-hot" class="dict-pane" hidden>
-        <div class="muted" style="font-size:12.5px">固有名詞や専門用語を登録すると、音声認識モデルにヒントとして渡され認識されやすくなります。</div>
-        <div class="btn-row">
-          <input id="hot-in" class="inp inp-grow" placeholder="例: ComfyUI, 山田さん">
-          <button type="button" class="btn" id="btn-hot-add">追加</button>
-        </div>
-        <div class="scroll chips" id="hot-chips"></div>
-      </div>
-
       <!-- 定型文 -->
       <div id="dtab-snip" class="dict-pane" hidden>
         <div class="dict-guide one">
@@ -268,17 +235,6 @@
           <button type="button" class="btn" id="btn-fil-reset">初期一覧に戻す</button>
         </div>
         <div class="scroll chips" id="fil-chips"></div>
-      </div>
-
-      <!-- 標準の変換 -->
-      <div id="dtab-std" class="dict-pane" hidden>
-        <div class="muted" style="font-size:12.5px">カタカナ略語を英字にする標準ルールです。人名などで困るものだけオフにできます。</div>
-        <div class="scroll">
-          <table class="dict-table">
-            <thead><tr><th>認識された言葉</th><th>変換後</th><th style="width:110px">使う</th></tr></thead>
-            <tbody id="std-tbody"></tbody>
-          </table>
-        </div>
       </div>
     </div>
   </section>
@@ -444,15 +400,6 @@
                 <input type="radio" name="dict_share" value="server">
                 <span><b>認識役のパソコンに預ける</b><small>「別のパソコン」で認識しているとき。ほかに何もいりません</small></span>
               </label>
-              <label class="place-opt">
-                <input type="radio" name="dict_share" value="folder">
-                <span><b>同期フォルダに置く</b><small>OneDrive・Google ドライブ・Dropbox などを使っているとき</small></span>
-              </label>
-            </div>
-            <div id="dict-folder-fields" class="sub-fields" hidden>
-              <div id="dict-folder-cands" class="find-row"></div>
-              <label class="field-label" for="set-dict-folder">置くフォルダ（どのパソコンでも、同じ同期フォルダの中を選んでください）</label>
-              <input type="text" id="set-dict-folder" class="inp" placeholder="C:\Users\あなた\OneDrive\OnseiMan">
             </div>
             <details class="adv">
               <summary>辞書の名前（1 台の認識役を何人かで使うとき）</summary>
@@ -465,18 +412,6 @@
               <button type="button" class="btn" id="btn-dict-sync">今すぐ合わせる</button>
               <span class="muted" id="dict-sync-status"></span>
             </div>
-            <details class="adv" style="margin-top:8px">
-              <summary>外部 TSV 辞書を自動で読み込む（上級者向け）</summary>
-              <div class="sub-fields">
-                <label class="field-label" for="set-ext-dicts">UTF-8 の TSV ファイル（<code>読み[Tab]表記</code>）のパスを 1 行に 1 つ記入。更新すると約 3 秒で自動反映されます（元ファイルは書き換えません）</label>
-                <textarea id="set-ext-dicts" class="inp" rows="3" placeholder="C:\Users\you\docs\terms.tsv"></textarea>
-                <div class="find-row">
-                  <button type="button" class="btn sm" id="btn-ext-dict-reload">今すぐ再読込</button>
-                  <span class="muted" id="ext-dict-note">設定された TSV の読込状態を表示します</span>
-                </div>
-                <div id="ext-dict-status" class="ext-dict-list"></div>
-              </div>
-            </details>
           </div>
 
           <div class="setting-card" data-sec="update" id="ver-card">
@@ -486,7 +421,7 @@
               <summary>何が変わったか</summary>
               <pre id="ver-notes" class="ub-notes"></pre>
             </details>
-            <p class="muted" id="ver-dev" hidden>このフォルダは開発用（git で管理）です。作業中の変更がなければ、GitHub の分を足して新しくします。</p>
+            <p class="muted" id="ver-dev" hidden>このフォルダは開発用（git で管理）のため、画面からの自動更新は無効です。</p>
             <div class="find-row">
               <button type="button" class="btn" id="btn-ver-check">更新を確認</button>
               <button type="button" class="btn primary" id="btn-ver-run" hidden>今すぐ更新</button>
@@ -511,39 +446,17 @@
                 <span class="muted">秒</span>
               </div>
               <label class="switch"><input type="checkbox" id="set-keep-mic"><span class="track"></span><span>マイクを開いたままにする（言い出しが欠けません。Windows の「マイク使用中」が出続けます）</span></label>
-              <label class="switch"><input type="checkbox" id="set-live-seg"><span class="track"></span><span>話しながら区切って認識する（ふだんはオフのままで大丈夫です。オフでも、長く話した分は消えません）</span></label>
-              <div class="form-row">
-                <label class="lbl" for="set-keywords-alpha">優先語の効き目</label>
-                <select id="set-keywords-alpha" class="inp" style="width:200px">
-                  <option value="0">自動（おすすめ）</option>
-                  <option value="0.5">弱め（0.5）</option>
-                  <option value="1">ふつう（1.0）</option>
-                  <option value="1.5">少し強め（1.5）</option>
-                  <option value="2">強め（2.0）</option>
-                  <option value="3">かなり強め（3.0）</option>
-                </select>
-              </div>
             </div>
 
             <div class="setting-card" data-sec="finish">
               <h3>文の仕上げ</h3>
               <label class="switch"><input type="checkbox" id="set-fillers"><span class="track"></span><span>「えーと」「あのー」などを消す</span></label>
-              <label class="switch"><input type="checkbox" id="set-normalize"><span class="track"></span><span>数字と略語を読みやすくする（五千九十 → 5090）</span></label>
-              <label class="switch"><input type="checkbox" id="set-voice-cmd"><span class="track"></span><span>声で改行や記号を入れる（「改行」「はてなマーク」）</span></label>
               <label class="switch"><input type="checkbox" id="set-undo-cmd"><span class="track"></span><span>「今のなし」で直前の入力を消す</span></label>
-              <label class="switch" id="app-rules-row"><input type="checkbox" id="set-app-rules"><span class="track"></span><span>チャットアプリでだけ文末の「。」を消す（「文末の「。」をつけない」がオフのときだけ出ます）</span></label>
             </div>
 
             <div class="setting-card" data-sec="view">
               <h3>表示と学習</h3>
               <label class="switch"><input type="checkbox" id="set-overlay"><span class="track"></span><span>録音中などの表示を出す</span></label>
-              <div class="form-row">
-                <label class="lbl">表示の形</label>
-                <div class="radio-row">
-                  <label><input type="radio" name="rec_indicator" value="pill"> カプセル</label>
-                  <label><input type="radio" name="rec_indicator" value="text"> 文字で案内</label>
-                </div>
-              </div>
               <label class="switch"><input type="checkbox" id="set-overlay-pin"><span class="track"></span><span>ドラッグして決めた場所に出す（オフにすると元の場所に戻ります）</span></label>
               <label class="switch"><input type="checkbox" id="set-learn-edits"><span class="track"></span><span>入力のあとに手で直した言葉を、辞書の候補に出す</span></label>
               <div class="form-row">
@@ -690,20 +603,8 @@
           </div>
 
           <h3 class="hp-h">声で言えること</h3>
-          <p class="hp-sub">改行・記号と「今のなし」は、設定の「文の仕上げ」でオンにしたときに使えます。</p>
+          <p class="hp-sub">「今のなし」は、設定の「文の仕上げ」でオンにしたときに使えます。</p>
           <div class="hp-cmds">
-            <div class="hp-cmd">
-              <div class="hp-cmd-row"><b>「改行」</b><span>改行</span></div>
-            </div>
-            <div class="hp-cmd">
-              <div class="hp-cmd-row"><b>「かぎかっこ」〜「閉じ」</b><span>「 」</span></div>
-            </div>
-            <div class="hp-cmd">
-              <div class="hp-cmd-row"><b>「はてなマーク」</b><span>？</span></div>
-            </div>
-            <div class="hp-cmd">
-              <div class="hp-cmd-row"><b>「びっくりマーク」</b><span>！</span></div>
-            </div>
             <div class="hp-cmd">
               <div class="hp-cmd-row"><b>「今のなし」</b><span>直前の入力を消す</span></div>
               <small>設定の「文の仕上げ」でオンにしたとき</small>

@@ -6,9 +6,8 @@ use onseiman_core::dict_format::clean_data;
 use onseiman_core::dictionary::{strip_trailing_period, CustomDictionary};
 use onseiman_core::fillers::FillerRemover;
 use onseiman_core::kana::{is_kana_only, kana_variants, to_hiragana, to_katakana};
-use onseiman_core::normalize::TextNormalizer;
 use onseiman_core::segmenter::{join_texts, split_on_pauses, SegmentOptions};
-use onseiman_core::voice_commands::{apply_voice_commands, is_undo_command};
+use onseiman_core::voice_commands::is_undo_command;
 use serde_json::Value;
 
 fn load(name: &str) -> Value {
@@ -134,31 +133,6 @@ fn stage2_text_and_dictionary_match_python() {
         assert_eq!(fr.remove(inp), pair[1].as_str().unwrap(), "filler({inp})");
     }
 
-    let tn = TextNormalizer::default();
-    for pair in g["normalize"].as_array().unwrap() {
-        let inp = pair[0].as_str().unwrap();
-        assert_eq!(tn.normalize(inp), pair[1].as_str().unwrap(), "norm({inp})");
-    }
-
-    let tn_off = TextNormalizer::new(["エーアイ", "ピーディーエフ"]);
-    for pair in g["normalize_disabled"].as_array().unwrap() {
-        let inp = pair[0].as_str().unwrap();
-        assert_eq!(
-            tn_off.normalize(inp),
-            pair[1].as_str().unwrap(),
-            "norm_off({inp})"
-        );
-    }
-
-    for pair in g["voice_commands"].as_array().unwrap() {
-        let inp = pair[0].as_str().unwrap();
-        assert_eq!(
-            apply_voice_commands(inp),
-            pair[1].as_str().unwrap(),
-            "vc({inp})"
-        );
-    }
-
     for pair in g["undo_command"].as_array().unwrap() {
         let inp = pair[0].as_str().unwrap();
         assert_eq!(
@@ -202,14 +176,6 @@ fn stage2_text_and_dictionary_match_python() {
             dic.apply_snippets(inp),
             (want_txt.to_string(), want_ok),
             "snip({inp})"
-        );
-    }
-    for pair in d["normalize"].as_array().unwrap() {
-        let inp = pair[0].as_str().unwrap();
-        assert_eq!(
-            dic.normalize(inp),
-            pair[1].as_str().unwrap(),
-            "dic_norm({inp})"
         );
     }
 }

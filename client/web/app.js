@@ -4,7 +4,7 @@
 
   let state = { history: [], candidates: [] };
   let selectedIdx = -1;
-  let dictData = { replacements: {}, snippets: {}, hotwords: [], fillers: [], builtin_off: [], default_fillers: [], builtin_terms: {} };
+  let dictData = { replacements: {}, snippets: {}, hotwords: [], fillers: [], default_fillers: [] };
 
   function toast(msg, kind = "ok") {
     const el = document.createElement("div");
@@ -212,36 +212,11 @@
     } else {
       el.textContent = "まだ合わせていません";
     }
-    const box = $("#dict-folder-cands");
-    box.innerHTML = "";
-    ((info && info.folders) || []).forEach((f) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "btn";
-      b.textContent = `${f.label} を使う`;
-      b.title = f.path;
-      b.addEventListener("click", () => {
-        $("#set-dict-folder").value = f.path;
-        $("#set-dict-folder").dispatchEvent(new Event("change", { bubbles: true }));
-      });
-      box.appendChild(b);
-    });
-    if (!box.children.length) {
-      const s = document.createElement("span");
-      s.className = "muted";
-      s.textContent = "同期フォルダが見つかりませんでした。使っている同期フォルダの中のフォルダを書いてください";
-      box.appendChild(s);
-    }
-    // 同期フォルダを選んだのに空なら、見つかったものを入れておく
-    if (dictShareValue() === "folder" && !$("#set-dict-folder").value && info && info.folders && info.folders.length) {
-      $("#set-dict-folder").value = info.folders[0].path;
-    }
   }
   async function loadDictSync() {
     try { renderDictSync(await api("/api/dict-sync")); } catch {}
   }
   $$('input[name="dict_share"]').forEach((r) => r.addEventListener("change", () => {
-    $("#dict-folder-fields").hidden = dictShareValue() !== "folder";
     loadDictSync();
   }));
   $("#btn-dict-sync").addEventListener("click", async () => {
@@ -1162,81 +1137,6 @@
     } catch (e) { toast(e.message, "err"); }
   });
   $("#btn-cand-refresh").addEventListener("click", () => loadState(true).then(() => toast("更新しました")));
-
-  // ---- AI 語彙提案（履歴分析） ----
-  let vocabSuggestions = [];
-  function renderVocabSuggestions() {
-    const box = $("#vocab-suggest-box");
-    const list = $("#vocab-suggest-list");
-    list.innerHTML = "";
-    if (!vocabSuggestions.length) {
-      box.hidden = true;
-      return;
-    }
-    box.hidden = false;
-    vocabSuggestions.forEach((it, idx) => {
-      const row = document.createElement("label");
-      row.className = "found-item";
-      row.style.alignItems = "flex-start";
-      const readings = (it.readings || []).join(" / ");
-      const heard = (it.heard || []).join(" / ");
-      const metaParts = [];
-      if (readings) metaParts.push(`読み: ${readings}`);
-      if (heard) metaParts.push(`誤認識例: ${heard}`);
-      if (it.replaces) metaParts.push(`置換元: ${it.replaces}`);
-      if (it.reason) metaParts.push(it.reason);
-      row.innerHTML = `<input type="checkbox" data-vidx="${idx}" checked style="margin-top:3px">
-        <span class="srv-info"><strong>${esc(it.written)}</strong>
-        <small>${esc(metaParts.join(" ・ "))}</small></span>`;
-      list.appendChild(row);
-    });
-  }
-  $("#btn-vocab-suggest").addEventListener("click", async () => {
-    const btn = $("#btn-vocab-suggest");
-    const st = $("#vocab-suggest-status");
-    const limit = parseInt($("#vocab-suggest-limit").value || "50", 10);
-    btn.disabled = true;
-    st.textContent = "履歴を AI で分析しています…（数秒〜数十秒かかります）";
-    try {
-      const r = await api("/api/suggest_vocabulary", { limit });
-      vocabSuggestions = r.suggestions || [];
-      renderVocabSuggestions();
-      if (vocabSuggestions.length) {
-        st.textContent = `${vocabSuggestions.length} 件の語彙候補が見つかりました。追加したいものにチェックを入れてください。`;
-      } else {
-        st.textContent = r.message || "新しく追加すべき語彙候補は見つかりませんでした。";
-      }
-    } catch (e) {
-      st.textContent = e.message;
-      toast(e.message, "err");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-  $("#btn-vocab-clear").addEventListener("click", () => {
-    vocabSuggestions = [];
-    renderVocabSuggestions();
-  });
-  $("#btn-vocab-apply").addEventListener("click", async () => {
-    const picked = $$('#vocab-suggest-list input[type="checkbox"]:checked')
-      .map((cb) => vocabSuggestions[Number(cb.dataset.vidx)])
-      .filter(Boolean);
-    if (!picked.length) return toast("追加する語彙を選んでください", "err");
-    const btn = $("#btn-vocab-apply");
-    btn.disabled = true;
-    try {
-      const r = await api("/api/suggest_vocabulary/apply", { items: picked });
-      toast(`${r.applied || picked.length} 件の語彙を辞書に追加しました`);
-      vocabSuggestions = [];
-      renderVocabSuggestions();
-      $("#vocab-suggest-status").textContent = "辞書へ反映しました。次回の録音から有効になります。";
-      loadDict().catch(() => {});
-    } catch (e) {
-      toast(e.message, "err");
-    } finally {
-      btn.disabled = false;
-    }
-  });
   $("#btn-copy").addEventListener("click", copyCurrent);
   $("#btn-play-sel").addEventListener("click", () => { const h = state.history[selectedIdx]; if (h) togglePlay(h.audio); });
   $("#btn-retry-sel").addEventListener("click", () => retryEntry(state.history[selectedIdx]));
@@ -1364,7 +1264,7 @@
   $$("[data-dtab]").forEach((b) => {
     b.addEventListener("click", () => {
       $$("[data-dtab]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-      for (const k of ["rep", "snip", "hot", "fil", "std"]) { const el = $(`#dtab-${k}`); if (el) el.hidden = k !== b.dataset.dtab; }
+      for (const k of ["rep", "snip", "fil"]) { const el = $(`#dtab-${k}`); if (el) el.hidden = k !== b.dataset.dtab; }
     });
   });
 
@@ -1454,7 +1354,7 @@
         if (!v) { dstIn.value = dst; return; }
         for (const s of groups.get(dst)) dictData.replacements[s] = v;
         dictData.hotwords = (dictData.hotwords || []).map((w) => (w === dst ? v : w));
-        changed(false, "hot");
+        changed(false, "rep");
       };
       dstIn.addEventListener("blur", commitDst);
       dstIn.addEventListener("keydown", (e) => {
@@ -1464,7 +1364,7 @@
       row.querySelector(".icon-x").addEventListener("click", () => {
         for (const s of groups.get(dst)) delete dictData.replacements[s];
         dictData.hotwords = (dictData.hotwords || []).filter((w) => w !== dst);
-        changed(false, "hot");
+        changed(false, "rep");
       });
       frag.appendChild(row);
     }
@@ -1481,12 +1381,6 @@
   }
 
   let saveTimer = null;
-  function renderHotwordChips() {
-    renderChips("#hot-chips", dictData.hotwords, (w) => {
-      dictData.hotwords = dictData.hotwords.filter((x) => x !== w);
-      changed(false, "hot");
-    });
-  }
   function renderFillerChips() {
     renderChips("#fil-chips", dictData.fillers, (w) => {
       dictData.fillers = dictData.fillers.filter((x) => x !== w);
@@ -1500,13 +1394,9 @@
       updatePreview();
     } else if (scope === "snip") {
       renderSnippets();
-    } else if (scope === "hot") {
-      renderHotwordChips();
-      renderReplacements();
-      updatePreview();
     } else if (scope === "fil") {
       renderFillerChips();
-    } else if (scope !== "std") {
+    } else {
       renderDict();
     }
     if (focusDst) {
@@ -1525,7 +1415,6 @@
         snippets: dictData.snippets || {},
         hotwords: dictData.hotwords,
         fillers: dictData.fillers,
-        builtin_off: dictData.builtin_off,
       });
       $("#dict-save-state").textContent = "✓ 保存しました";
     } catch (e) {
@@ -1581,28 +1470,7 @@
     renderReplacements();
     renderSnippets();
     updatePreview();
-    renderHotwordChips();
     renderFillerChips();
-
-    // Builtin
-    const stbody = $("#std-tbody");
-    stbody.innerHTML = "";
-    const offSet = new Set(dictData.builtin_off || []);
-    const frag = document.createDocumentFragment();
-    for (const [src, dst] of Object.entries(dictData.builtin_terms || {})) {
-      const tr = document.createElement("tr");
-      const checked = !offSet.has(src);
-      tr.innerHTML = `<td>${esc(src)}</td><td>${esc(dst)}</td><td>
-        <label class="switch"><input type="checkbox" ${checked ? "checked" : ""}><span class="track"></span></label>
-      </td>`;
-      tr.querySelector("input").addEventListener("change", (e) => {
-        if (e.target.checked) offSet.delete(src); else offSet.add(src);
-        dictData.builtin_off = Array.from(offSet);
-        changed(false, "std");
-      });
-      frag.appendChild(tr);
-    }
-    stbody.replaceChildren(frag);
   }
 
   function renderChips(sel, arr, onRemove) {
@@ -1635,15 +1503,8 @@
     if (!(dictData.hotwords || []).includes(d)) dictData.hotwords = [...(dictData.hotwords || []), d];
     $("#rep-src").value = "";
     $("#rep-dst").value = "";
-    changed(false, "hot");
+    changed(false, "rep");
     $("#rep-dst").focus();
-  });
-  $("#btn-hot-add").addEventListener("click", () => {
-    const w = $("#hot-in").value.trim();
-    if (!w) return;
-    if (!dictData.hotwords.includes(w)) dictData.hotwords.push(w);
-    $("#hot-in").value = "";
-    changed(false, "hot");
   });
   $("#btn-fil-add").addEventListener("click", () => {
     const w = $("#fil-in").value.trim();
@@ -1669,7 +1530,7 @@
   $("#snip-key").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) $("#snip-body").focus(); });
   $("#rep-test-in").addEventListener("input", updatePreview);
   bindDebouncedSearch($("#rep-filter"), renderReplacements, 120);
-  for (const [inp, btn] of [["#rep-dst", "#btn-rep-add"], ["#rep-src", "#btn-rep-add"], ["#hot-in", "#btn-hot-add"], ["#fil-in", "#btn-fil-add"]]) {
+  for (const [inp, btn] of [["#rep-dst", "#btn-rep-add"], ["#rep-src", "#btn-rep-add"], ["#fil-in", "#btn-fil-add"]]) {
     $(inp).addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.isComposing) $(btn).click();
     });
@@ -1687,56 +1548,6 @@
   }
 
 
-
-  let lastExtDictsVal = "";
-  function renderExternalDictStatuses(list) {
-    const box = $("#ext-dict-status");
-    const note = $("#ext-dict-note");
-    if (!box) return;
-    box.innerHTML = "";
-    const items = Array.isArray(list) ? list : [];
-    if (!items.length) {
-      if (note) note.textContent = "外部 TSV は設定されていません";
-      return;
-    }
-    let totalEntries = 0;
-    let okCount = 0;
-    for (const x of items) {
-      if (x.ok) {
-        okCount += 1;
-        totalEntries += Number(x.entries) || 0;
-      }
-      const row = document.createElement("div");
-      row.className = "ext-dict-item";
-      const badge = document.createElement("span");
-      badge.className = `ext-badge ${x.ok ? "ok-text" : "err-text"}`;
-      badge.textContent = x.ok ? `✓ ${Number(x.entries) || 0}件` : "✕ 読込失敗";
-      const pathEl = document.createElement("span");
-      pathEl.className = "ext-path";
-      pathEl.textContent = x.path || "";
-      if (!x.ok && x.error) pathEl.title = x.error;
-      row.append(badge, pathEl);
-      box.appendChild(row);
-    }
-    if (note) {
-      note.textContent = `${okCount}/${items.length} ファイル読込済み（計 ${totalEntries} 件）`;
-    }
-  }
-  const btnExtReload = $("#btn-ext-dict-reload");
-  if (btnExtReload) {
-    btnExtReload.addEventListener("click", async () => {
-      btnExtReload.disabled = true;
-      try {
-        const r = await api("/api/external_dict/reload", {});
-        renderExternalDictStatuses(r.statuses || []);
-        toast("外部 TSV 辞書を再読込しました");
-      } catch (e) {
-        toast(e.message, "err");
-      } finally {
-        btnExtReload.disabled = false;
-      }
-    });
-  }
 
   // ---- Settings ----
   async function loadSettings() {
@@ -1769,31 +1580,17 @@
     const gainDb = Math.round(Number(s.mic_gain_db || 0));
     $("#set-mic-gain").value = String(Math.max(-20, Math.min(20, gainDb)));
     $("#set-mic-gain-val").textContent = `${gainDb > 0 ? "+" : ""}${gainDb} dB`;
-    const alphaSel = $("#set-keywords-alpha");
-    const alphaVal = Number(s.keywords_alpha || 0);
-    const alphaStr = alphaVal <= 0 ? "0" : String(alphaVal);
-    alphaSel.value = [...alphaSel.options].some((o) => o.value === alphaStr) ? alphaStr : "0";
     $("#set-retention").value = s.retention_policy || "forever";
     $("#set-privacy-guard").checked = s.privacy_guard !== false;
-    const extVal = (s.external_dict_paths || []).join("\n");
-    $("#set-ext-dicts").value = extVal;
-    lastExtDictsVal = extVal;
-    renderExternalDictStatuses(s.external_dict_statuses || []);
     $("#set-startup").checked = !!s.startup_enabled;
     $("#set-strip-period").checked = !!s.strip_trailing_period;
     $("#set-fillers").checked = !!s.remove_fillers;
-    $("#set-normalize").checked = !!s.normalize_text;
-    $("#set-voice-cmd").checked = !!s.voice_commands;
     $("#set-undo-cmd").checked = !!s.undo_voice_command;
-    $("#set-live-seg").checked = !!s.live_segmentation;
     $("#set-keep-mic").checked = !!s.keep_mic_open;
     $("#set-overlay-pin").checked = !!s.overlay_pinned;
     $("#set-mute-other").checked = !!s.mute_other_audio;
-    $$('input[name="rec_indicator"]').forEach((r) => { r.checked = r.value === (s.recording_indicator || "pill"); });
     $$('input[name="overlay_place"]').forEach((r) => { r.checked = r.value === (s.overlay_place || "bottom"); });
     $("#set-overlay-pin").disabled = !s.overlay_pinned;
-    $("#set-app-rules").checked = !!s.app_specific_rules;
-    $("#app-rules-row").hidden = !!s.strip_trailing_period;
     $("#set-learn-edits").checked = !!s.learn_from_edits;
     $("#set-auto-learn").value = s.auto_learn_after_count;
     $("#set-restore-cb").checked = !!s.restore_clipboard;
@@ -1814,10 +1611,8 @@
     renderLocalModels(s.local_models || [], s.local_setup || null);
     if (s.local_setup && s.local_setup.running) pollLocalSetup();
     renderServerModelBox();
-    $$('input[name="dict_share"]').forEach((r) => { r.checked = r.value === (s.dict_share || ""); });
-    $("#set-dict-folder").value = s.dict_share_folder || "";
+    $$('input[name="dict_share"]').forEach((r) => { r.checked = r.value === (s.dict_share === "server" ? "server" : ""); });
     $("#set-dict-name").value = s.dict_share_name || "shared";
-    $("#dict-folder-fields").hidden = (s.dict_share || "") !== "folder";
     loadDictSync();
     llmProviders = s.llm_providers || {};
     llmKeySet = s.llm_key_set || {};
@@ -2143,14 +1938,12 @@
 
   async function saveSettings(quiet = false, extra = {}) {
     const modeEl = $('input[name="hotkey_mode"]:checked');
-    const res = await api("/api/settings", {
+    await api("/api/settings", {
         hotkey_mode: modeEl ? modeEl.value : "toggle",
         double_tap_handsfree: $("#set-double-tap").checked,
         mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
-        keywords_alpha: parseFloat($("#set-keywords-alpha").value || "0"),
         retention_policy: $("#set-retention").value || "forever",
         privacy_guard: $("#set-privacy-guard").checked,
-        external_dict_paths: $("#set-ext-dicts").value,
         auto_stop_on_silence: $("#set-auto-stop").checked,
         silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
         cancel_key: $("#set-cancel-key").value.trim(),
@@ -2159,16 +1952,11 @@
         startup_enabled: $("#set-startup").checked,
         strip_trailing_period: $("#set-strip-period").checked,
         remove_fillers: $("#set-fillers").checked,
-        normalize_text: $("#set-normalize").checked,
-        voice_commands: $("#set-voice-cmd").checked,
         undo_voice_command: $("#set-undo-cmd").checked,
-        live_segmentation: $("#set-live-seg").checked,
         keep_mic_open: $("#set-keep-mic").checked,
         overlay_pinned: $("#set-overlay-pin").checked,
         mute_other_audio: $("#set-mute-other").checked,
-        recording_indicator: ($('input[name="rec_indicator"]:checked') || {}).value || "pill",
         overlay_place: ($('input[name="overlay_place"]:checked') || {}).value || "bottom",
-        app_specific_rules: $("#set-app-rules").checked,
         learn_from_edits: $("#set-learn-edits").checked,
         auto_learn_after_count: parseInt($("#set-auto-learn").value || "2", 10),
         restore_clipboard: $("#set-restore-cb").checked,
@@ -2181,7 +1969,6 @@
         local_model: ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0",
         local_fallback: $("#set-local-fb").checked,
         dict_share: dictShareValue(),
-        dict_share_folder: $("#set-dict-folder").value.trim(),
         dict_share_name: $("#set-dict-name").value.trim() || "shared",
         llm_provider: $("#set-llm-provider").value,
         llm_auto_refine: $("#set-llm-auto").checked,
@@ -2197,17 +1984,6 @@
       $("#set-llm-key").value = "";
       llmKeySet[$("#set-llm-provider").value] = true;
       renderLlmFields();
-    }
-    const curExt = $("#set-ext-dicts").value;
-    if (curExt !== lastExtDictsVal) {
-      lastExtDictsVal = curExt;
-      if (Array.isArray(res.external_dict_statuses)) {
-        renderExternalDictStatuses(res.external_dict_statuses);
-      } else {
-        api("/api/external_dict/reload", {})
-          .then((r) => renderExternalDictStatuses(r.statuses || []))
-          .catch(() => {});
-      }
     }
     if (!quiet) toast("設定を保存しました（すぐに反映されます）");
     loadHeader();
@@ -2230,15 +2006,8 @@
     if (e.target.name === "hotkey_mode") {
       $("#double-tap-row").hidden = e.target.value !== "hold";
     }
-    // 「文末の「。」をつけない」がオンなら、チャットアプリだけの設定は意味がないので出さない
-    if (e.target.id === "set-strip-period") $("#app-rules-row").hidden = e.target.checked;
     // サーバーの一覧・名前・アドレス・モデル切替の欄は、それぞれ自分で通信している
     if (e.target.closest("#found-servers") || e.target.closest("#server-model-box") || e.target.id === "set-servers") return;
-    // 同期フォルダを選んだのに、置く場所がまだ空なら、決まるまで待つ
-    if (dictShareValue() === "folder" && !$("#set-dict-folder").value.trim()) {
-      noteSaved("置くフォルダを選ぶと保存します");
-      return;
-    }
     clearTimeout(settingsTimer);
     settingsTimer = setTimeout(async () => {
       try {

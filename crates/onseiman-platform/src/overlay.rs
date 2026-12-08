@@ -16,7 +16,6 @@ pub enum OverlayState {
         handsfree: bool,
         private: bool,
         level: f32,
-        live_text: String,
     },
     Transcribing,
     Refining,
@@ -524,7 +523,6 @@ mod imp {
                     handsfree,
                     private,
                     level,
-                    live_text,
                 } => {
                     let color = if *private {
                         (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0) // 琥珀（履歴なし保護）
@@ -535,18 +533,14 @@ mod imp {
                     } else {
                         (59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0) // 青（通常録音）
                     };
-                    let lbl = if !live_text.is_empty() {
-                        live_text.clone()
-                    } else {
-                        match (*private, *handsfree, *ai) {
-                            (true, true, _) => "保護・固定録音中".into(),
-                            (true, false, true) => "保護録音中（AI）".into(),
-                            (true, false, false) => "保護録音中（履歴なし）".into(),
-                            (false, true, true) => "固定録音中（AI）".into(),
-                            (false, true, false) => "固定録音中".into(),
-                            (false, false, true) => "録音中（AI 整形）".into(),
-                            (false, false, false) => "聞いています".into(),
-                        }
+                    let lbl = match (*private, *handsfree, *ai) {
+                        (true, true, _) => "保護・固定録音中".into(),
+                        (true, false, true) => "保護録音中（AI）".into(),
+                        (true, false, false) => "保護録音中（履歴なし）".into(),
+                        (false, true, true) => "固定録音中（AI）".into(),
+                        (false, true, false) => "固定録音中".into(),
+                        (false, false, true) => "録音中（AI 整形）".into(),
+                        (false, false, false) => "聞いています".into(),
                     };
                     (color, lbl, *level, None)
                 }

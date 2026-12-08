@@ -1142,18 +1142,6 @@ impl RecordingHandle {
         n as f64 / self.shared.src_rate as f64
     }
 
-    /// 録音バッファの先頭から現在までを取り出し、16kHz モノラルとして返す（ライブ分割用）。
-    pub fn drain_16k(&self) -> Vec<f32> {
-        let cap = (self.shared.src_rate as usize).saturating_mul(2);
-        let raw = self
-            .shared
-            .active_buf
-            .lock()
-            .map(|mut g| std::mem::replace(&mut *g, Vec::with_capacity(cap)))
-            .unwrap_or_default();
-        resample_linear(&raw, self.shared.src_rate, 16000)
-    }
-
     /// 録音を止め、16kHz モノラルの f32 サンプルを返す。
     pub fn stop(mut self) -> Vec<f32> {
         self.stopped = true;

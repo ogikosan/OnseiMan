@@ -72,9 +72,7 @@ fn default_root() -> PathBuf {
 }
 use onseiman_core::audio::{encode_wav, has_speech_energy, normalize_voice_dynamics};
 use onseiman_core::history::HistoryStore;
-use onseiman_core::http_util::is_disallowed_windows_network_or_device_path;
 use onseiman_core::learner::can_auto_promote;
-use onseiman_core::segmenter::{AdaptiveSegmenter, CutKind};
 use onseiman_core::voice_commands::{is_revert_ai_command, is_undo_command};
 use onseiman_platform::audio_mute::AudioMuteGuard;
 use onseiman_platform::binding::parse_binding;
@@ -100,7 +98,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
-use onseiman_app::live_session::{LiveTranscription, SegmentRecognition};
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::web_ui::{
@@ -421,9 +418,6 @@ async fn main() {
                     TrayEvent::OpenLog => {
                         open_path(&ctx_tray.root_dir.join("logs").join("onseiman.log"));
                     }
-                    TrayEvent::OpenHistoryTxt => {
-                        open_path(&ctx_tray.root_dir.join("logs").join("history.txt"));
-                    }
                     TrayEvent::Quit => {
                         shutdown_tray.notify_one();
                         break;
@@ -595,47 +589,6 @@ async fn main() {
         });
     }
 
-    // 外部 TSV 辞書の変更を 3 秒間隔で監視して自動リロード（元ファイル非破壊）
-    {
-        let ctx_ext = ctx.clone();
-        thread::spawn(move || {
-            use std::time::SystemTime;
-            let mut last_sig: Vec<(String, Option<SystemTime>, u64)> = Vec::new();
-            loop {
-                thread::sleep(Duration::from_secs(3));
-                let paths = ctx_ext
-                    .config
-                    .lock()
-                    .map(|c| c.external_dict_paths.clone())
-                    .unwrap_or_default();
-                if paths.is_empty() {
-                    if !last_sig.is_empty() {
-                        last_sig.clear();
-                    }
-                    continue;
-                }
-                let sig: Vec<(String, Option<SystemTime>, u64)> = paths
-                    .iter()
-                    .filter(|p| !is_disallowed_windows_network_or_device_path(p))
-                    .map(|p| {
-                        let meta = std::fs::metadata(p).ok();
-                        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-                        let len = meta.map(|m| m.len()).unwrap_or(0);
-                        (p.clone(), mtime, len)
-                    })
-                    .collect();
-                if !last_sig.is_empty() && sig != last_sig {
-                    ctx_ext.reload_dict();
-                    append_log(
-                        &ctx_ext.root_dir,
-                        "外部 TSV 辞書の更新を検知し再読込しました",
-                    );
-                }
-                last_sig = sig;
-            }
-        });
-    }
-
     // グローバルホットキー＋録音・認識・貼り付けループ
     let _hotkey_guard = start_hotkey_loop(
         ctx.clone(),
@@ -691,9 +644,6 @@ struct ActiveSession {
     use_ai: bool,
     handsfree: bool,
     silence_triggered: Arc<AtomicBool>,
-    live: Option<LiveTranscription>,
-    adaptive_seg: Option<AdaptiveSegmenter>,
-    submitted_samples: Vec<f32>,
     started_at: std::time::Instant,
 }
 
@@ -783,8 +733,6 @@ fn start_hotkey_loop(
             let auto_stop = cfg.auto_stop_on_silence;
             let silence_sec = cfg.silence_stop_sec.max(0.3);
             let silence_rms = cfg.silence_rms_threshold as f32;
-            let live_text = Arc::new(Mutex::new(String::new()));
-            let live_text_cb = Arc::clone(&live_text);
             let target_ctx_cb = target_ctx.clone();
             let ov_cb = Arc::clone(ov);
             let tx_cb = tx_auto.clone();
@@ -799,21 +747,12 @@ fn start_hotkey_loop(
                     if let Ok(mut lp) = last_paint.lock() {
                         if lp.elapsed() >= Duration::from_millis(60) {
                             *lp = Instant::now();
-                            let (snap, done) = target_ctx_cb.snapshot_with_status();
-                            let priv_now = privacy_guard && snap.is_private;
-                            let hide_live =
-                                privacy_guard && (!done || snap.is_private || snap.probe_failed);
-                            let lt = if hide_live {
-                                String::new()
-                            } else {
-                                live_text_cb.lock().map(|g| g.clone()).unwrap_or_default()
-                            };
+                            let priv_now = privacy_guard && target_ctx_cb.snapshot().is_private;
                             ov_cb.set_state(OverlayState::Recording {
                                 ai: use_ai,
                                 handsfree,
                                 private: priv_now,
                                 level: rms,
-                                live_text: lt,
                             });
                         }
                     }
@@ -858,7 +797,6 @@ fn start_hotkey_loop(
                             handsfree,
                             private: initial_private,
                             level: 0.0,
-                            live_text: String::new(),
                         });
                     }
                     if initial_private {
@@ -870,72 +808,12 @@ fn start_hotkey_loop(
                     } else {
                         tray.set_state((0xdc, 0x26, 0x26), "OnseiMan | 録音中…");
                     }
-                    let live = if cfg.live_segmentation {
-                        let ctx_live = Arc::clone(ctx);
-                        let cfg_live = cfg.clone();
-                        let dict_live = ctx.dict.lock().unwrap().clone();
-                        let lt_prog = Arc::clone(&live_text);
-                        let target_ctx_prog = target_ctx.clone();
-                        let ov_prog = Arc::clone(ov);
-                        let rec_fn = Arc::new(move |seg: &[f32]| {
-                            let norm = normalize_voice_dynamics(seg, 16_000);
-                            let wav = encode_wav(&norm, 16_000);
-                            ctx_live
-                                .transcriber
-                                .transcribe_wav(
-                                    &cfg_live,
-                                    &wav,
-                                    dict_live.active_hotwords_slice(),
-                                    dict_live.active_readings(),
-                                )
-                                .map(|r| SegmentRecognition {
-                                    text: r.text,
-                                    backend: r.backend,
-                                    elapsed_ms: r.elapsed_ms,
-                                })
-                        });
-                        let on_prog: Arc<dyn Fn(&str) + Send + Sync> =
-                            Arc::new(move |so_far: &str| {
-                                let (snap, done) = target_ctx_prog.snapshot_with_status();
-                                let priv_now = privacy_guard && snap.is_private;
-                                let hide_live =
-                                    privacy_guard && (!done || snap.is_private || snap.probe_failed);
-                                if let Ok(mut g) = lt_prog.lock() {
-                                    *g = if hide_live {
-                                        String::new()
-                                    } else {
-                                        so_far.to_string()
-                                    };
-                                }
-                                if show_ov {
-                                    ov_prog.set_state(OverlayState::Recording {
-                                        ai: use_ai,
-                                        handsfree,
-                                        private: priv_now,
-                                        level: 0.0,
-                                        live_text: if hide_live {
-                                            String::new()
-                                        } else {
-                                            so_far.to_string()
-                                        },
-                                    });
-                                }
-                            });
-                        Some(LiveTranscription::start(rec_fn, Some(on_prog)))
-                    } else {
-                        None
-                    };
                     if initial_private {
                         append_log(
                             &ctx.root_dir,
                             "プライバシー保護発動（パスワード欄またはシークレット画面のため履歴・学習を停止）",
                         );
                     }
-                    let adaptive_seg = if live.is_some() {
-                        Some(AdaptiveSegmenter::new(16_000, 9.0))
-                    } else {
-                        None
-                    };
                     *slot = Some(ActiveSession {
                         handle,
                         _mute_guard: mute_guard,
@@ -946,9 +824,6 @@ fn start_hotkey_loop(
                         use_ai,
                         handsfree,
                         silence_triggered,
-                        live,
-                        adaptive_seg,
-                        submitted_samples: Vec::new(),
                         started_at: std::time::Instant::now(),
                     });
                     play_beep(cfg.beep_enabled, if use_ai { 1040 } else { 880 }, 55);
@@ -965,24 +840,19 @@ fn start_hotkey_loop(
         let finish_rec = |ctx: &Arc<AppContext>,
                           ov: &Arc<RecordingOverlay>,
                           slot: &mut Option<ActiveSession>| {
-            let Some(mut sess) = slot.take() else {
+            let Some(sess) = slot.take() else {
                 return;
             };
-            let tail_samples = sess.handle.stop();
+            let all_samples = sess.handle.stop();
             drop(sess._mute_guard); // 録音終了と同時に他アプリの音を戻す
             let (beep_enabled, min_dur) = ctx
                 .config
                 .lock()
                 .map(|c| (c.beep_enabled, c.min_duration_sec.max(0.05)))
                 .unwrap_or((true, 0.15));
-            let mut all_samples = std::mem::take(&mut sess.submitted_samples);
-            all_samples.extend_from_slice(&tail_samples);
             let duration_sec = all_samples.len() as f64 / 16_000.0;
             let active_sec = sess.started_at.elapsed().as_secs_f64();
             if active_sec < min_dur || duration_sec < min_dur {
-                if let Some(mut live) = sess.live.take() {
-                    live.cancel();
-                }
                 play_beep(beep_enabled, 300, 120);
                 ov.set_state(OverlayState::Hidden);
                 restore_idle_tray(ctx, &tray);
@@ -997,11 +867,7 @@ fn start_hotkey_loop(
                 );
                 return;
             }
-            let has_live_segments = sess.live.as_ref().is_some_and(|l| l.segment_count() > 0);
-            if !has_live_segments && !has_speech_energy(&all_samples, 16_000) {
-                if let Some(mut live) = sess.live.take() {
-                    live.cancel();
-                }
+            if !has_speech_energy(&all_samples, 16_000) {
                 play_beep(beep_enabled, 300, 120);
                 ov.set_state(OverlayState::Hidden);
                 restore_idle_tray(ctx, &tray);
@@ -1024,12 +890,10 @@ fn start_hotkey_loop(
             let watcher_job = Arc::clone(&uia_watcher);
             let ov_gen_job = Arc::clone(&overlay_gen);
             let target = sess.target;
-            let target_app = sess.target_app.take();
+            let target_app = sess.target_app;
             let target_ctx = sess.target_ctx;
             let privacy_logged = sess.privacy_logged;
             let use_ai = sess.use_ai;
-            let live_opt = sess.live.take();
-            let mut adaptive_seg = sess.adaptive_seg.take();
             thread::spawn(move || {
                 let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
                 let audio_name = format!("{ts}.wav");
@@ -1039,36 +903,12 @@ fn start_hotkey_loop(
                 let hotwords = dict.active_hotwords_slice();
                 let readings = dict.active_readings();
 
-                let mut encoded_wav: Option<Arc<Vec<u8>>> = None;
-                let rec_res: Result<(String, String, f64), String> = match live_opt {
-                    Some(live) if live.segment_count() > 0 => {
-                        if let Some(ref mut seg) = adaptive_seg {
-                            for c in seg.push_tagged(&tail_samples) {
-                                live.submit_with_cut(c.samples, c.cut);
-                            }
-                            if let Some(c) = seg.flush() {
-                                live.submit_with_cut(c, CutKind::End);
-                            }
-                        } else if tail_samples.len() >= 1600 {
-                            live.submit_with_cut(tail_samples, CutKind::End);
-                        }
-                        live.finish()
-                            .map(|r| (r.text, r.backend, r.wait_ms.max(r.asr_ms_total)))
-                    }
-                    other_live => {
-                        if let Some(mut live) = other_live {
-                            live.cancel();
-                        }
-                        let norm_samples = normalize_voice_dynamics(&all_samples, 16_000);
-                        let wav = Arc::new(encode_wav(&norm_samples, 16_000));
-                        let res = ctx_job
-                            .transcriber
-                            .transcribe_wav(&cfg, &wav, hotwords, readings)
-                            .map(|r| (r.text, r.backend, r.elapsed_ms));
-                        encoded_wav = Some(wav);
-                        res
-                    }
-                };
+                let norm_samples = normalize_voice_dynamics(&all_samples, 16_000);
+                let wav = Arc::new(encode_wav(&norm_samples, 16_000));
+                let rec_res = ctx_job
+                    .transcriber
+                    .transcribe_wav(&cfg, &wav, hotwords, readings)
+                    .map(|r| (r.text, r.backend, r.elapsed_ms));
 
                 // ASR と並行して走っていた UIA パスワード欄プローブの完了をここで合流する（失敗時は保護扱い）
                 let (probed, probe_completed) = if cfg.privacy_guard {
@@ -1105,16 +945,10 @@ fn start_hotkey_loop(
                     let save_dir = ctx_job.audio_dir.clone();
                     let save_name = audio_name.clone();
                     let ctx_wav = Arc::clone(&ctx_job);
+                    let wav_save = Arc::clone(&wav);
                     thread::spawn(move || {
                         let _ = std::fs::create_dir_all(&save_dir);
-                        let wrote = if let Some(wav) = encoded_wav {
-                            std::fs::write(save_dir.join(&save_name), wav.as_slice()).is_ok()
-                        } else {
-                            let norm = normalize_voice_dynamics(&all_samples, 16_000);
-                            let wav = encode_wav(&norm, 16_000);
-                            std::fs::write(save_dir.join(&save_name), &wav).is_ok()
-                        };
-                        if wrote {
+                        if std::fs::write(save_dir.join(&save_name), wav_save.as_slice()).is_ok() {
                             if let Ok(mut h) = ctx_wav.history.lock() {
                                 h.bump_revision();
                             }
@@ -1486,10 +1320,7 @@ fn start_hotkey_loop(
                         }
                         HotkeyEvent::Cancel => {
                             last_short_tap = None;
-                            if let Some(mut sess) = active.take() {
-                                if let Some(mut live) = sess.live.take() {
-                                    live.cancel();
-                                }
+                            if let Some(sess) = active.take() {
                                 let _ = sess.handle.stop();
                                 drop(sess._mute_guard);
                                 let beep_enabled =
@@ -1503,36 +1334,19 @@ fn start_hotkey_loop(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(sess) = active.as_mut() {
+                    if let Some(sess) = active.as_ref() {
                         // 最長録音時間（max_duration_sec）に達したら自動停止
                         let max_dur = ctx
                             .config
                             .lock()
                             .map(|c| c.max_duration_sec.max(5.0))
                             .unwrap_or(180.0);
-                        let total_elapsed = (sess.submitted_samples.len() as f64 / 16_000.0)
-                            + sess.handle.elapsed_sec();
-                        if total_elapsed >= max_dur {
+                        if sess.handle.elapsed_sec() >= max_dur {
                             append_log(
                                 &ctx.root_dir,
                                 &format!("最長録音時間 ({max_dur:.0}s) に達したため自動停止"),
                             );
                             finish_rec(&ctx, &overlay, &mut active);
-                            continue;
-                        }
-                        // 適応型ノイズフロア＋末尾 200ms 余白のセグメンタで自然な無音区切りごとに先行文字起こし
-                        if sess.live.is_some() && sess.handle.elapsed_sec() >= 0.4 {
-                            let chunk = sess.handle.drain_16k();
-                            if !chunk.is_empty() {
-                                sess.submitted_samples.extend_from_slice(&chunk);
-                                if let Some(ref mut seg) = sess.adaptive_seg {
-                                    for ready_seg in seg.push_tagged(&chunk) {
-                                        if let Some(ref live) = sess.live {
-                                            live.submit_with_cut(ready_seg.samples, ready_seg.cut);
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }

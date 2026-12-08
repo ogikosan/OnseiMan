@@ -629,24 +629,6 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["text"], json!("OnseiManのテスト"));
 
-    // /suggest-vocabulary はサーバー固定の語彙分析プロンプトで動く
-    let (status, body) = TestServer::finish(
-        ureq::post(&s.url("/suggest-vocabulary"))
-            .set("Content-Type", "application/json")
-            .send_json(json!({
-                "input": "音声認識: ラスト\n修正後: Rust"
-            })),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert!(body["content"].is_string());
-    {
-        let calls = captured_chat.lock().unwrap();
-        let last_sys = calls.last().unwrap()["messages"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(last_sys.contains("カスタム語彙"), "{last_sys}");
-    }
-
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }

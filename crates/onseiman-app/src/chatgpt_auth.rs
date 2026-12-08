@@ -374,16 +374,6 @@ pub fn refine_dictation_with_mode(
     Ok(res)
 }
 
-/// 任意の固定システムプロンプト＋ユーザー入力で Responses API を呼び出す（語彙提案等）。
-pub fn complete_prompt(
-    root: &Path,
-    model: &str,
-    system_prompt: &str,
-    user_content: &str,
-) -> Result<LlmResult, String> {
-    call_responses_sse(root, model, system_prompt, user_content, 60)
-}
-
 fn call_responses_sse(
     root: &Path,
     model: &str,
