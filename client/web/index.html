@@ -22,36 +22,40 @@
     <span>ONSEIMAN</span>
   </div>
 
-  <nav class="seg" role="tablist">
-    <button type="button" class="seg-btn" data-tab="history" aria-pressed="true">認識履歴</button>
-    <button type="button" class="seg-btn" data-tab="candidates" aria-pressed="false">学習候補 <span class="count" id="cand-count">0</span></button>
-    <button type="button" class="seg-btn" data-tab="dict" aria-pressed="false">辞書</button>
-    <button type="button" class="seg-btn" data-tab="settings" aria-pressed="false">設定</button>
-    <button type="button" class="seg-btn" data-tab="help" aria-pressed="false">使い方</button>
+  <nav class="seg" role="tablist" aria-label="メイン画面">
+    <button type="button" class="seg-btn" id="tab-history" role="tab" data-tab="history" aria-selected="true" aria-controls="view-history">認識履歴</button>
+    <button type="button" class="seg-btn" id="tab-candidates" role="tab" data-tab="candidates" aria-selected="false" aria-controls="view-candidates">学習候補 <span class="count" id="cand-count">0</span></button>
+    <button type="button" class="seg-btn" id="tab-dict" role="tab" data-tab="dict" aria-selected="false" aria-controls="view-dict">辞書</button>
+    <button type="button" class="seg-btn" id="tab-settings" role="tab" data-tab="settings" aria-selected="false" aria-controls="view-settings">設定</button>
+    <button type="button" class="seg-btn" id="tab-help" role="tab" data-tab="help" aria-selected="false" aria-controls="view-help">使い方</button>
   </nav>
 
   <div class="spacer"></div>
 
-  <div class="hotkey-pill" title="録音キー">
-    <span>キー</span>
+  <button type="button" class="hotkey-pill" id="hotkey-btn" title="録音キーの設定を開く">
+    <span class="pill-lbl">キー</span>
     <kbd id="hdr-hotkey">ralt</kbd>
-  </div>
-
-  <button type="button" class="hotkey-pill ver-pill" id="ver-btn" title="押すと「新しい版にする」を開きます">版 <b id="ver-pill-text">-</b></button>
-
-  <button type="button" class="icon-btn" id="theme-btn" title="ライト / ダーク切替">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
   </button>
 
-  <div class="conn" id="conn" data-state="ok"><i></i><span id="hdr-backend">接続確認中…</span></div>
+  <button type="button" class="hotkey-pill ver-pill" id="ver-btn" title="押すと「新しい版」を開きます"><span class="pill-lbl">版</span><b id="ver-pill-text">-</b></button>
+
+  <button type="button" class="icon-btn" id="theme-btn" title="ライト / ダーク切替" aria-label="ライト / ダーク切替">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path class="ico-moon" d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>
+      <circle class="ico-sun" cx="12" cy="12" r="4"/>
+      <path class="ico-sun" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>
+    </svg>
+  </button>
+
+  <button type="button" class="conn" id="conn" data-state="idle" title="声を文字にする場所の設定を開く"><i aria-hidden="true"></i><span id="hdr-backend">接続確認中…</span></button>
 </header>
 
 <main class="main">
   <div class="update-banner glass" id="server-old-banner" hidden>
     <div class="ub-text">
-      <b id="sob-title">認識役のパソコンが古い版です</b>
+      <b id="sob-title">サーバーが古い版です</b>
       <details>
-        <summary>更新のしかた（認識役のパソコンの前で）</summary>
+        <summary>更新のしかた（サーバーの前で）</summary>
         <div class="ub-notes">
           <p><b>Mac のとき</b>：GitHub の Releases から Mac 用の zip（OnseiMan-…-Mac.zip）を取ってきて、
           中身を Mac の OnseiMan フォルダに上書きし、<code>server_mac.command</code> をダブルクリック。認識用のデータは取り直しません。</p>
@@ -95,61 +99,69 @@
       <button type="button" class="btn sm" id="btn-update-later">あとで</button>
     </div>
   </div>
+
   <!-- ==================== 認識履歴 ==================== -->
-  <section class="view" id="view-history">
+  <section class="view" id="view-history" role="tabpanel" aria-labelledby="tab-history">
     <div class="stats-row" id="stats-row" hidden></div>
     <div class="history-grid">
       <div class="panel glass">
         <div class="panel-head">
           <label class="search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input id="hist-search" type="search" placeholder="認識履歴を検索…">
+            <input id="hist-search" type="search" placeholder="認識履歴を検索…（ / で移動 ）">
           </label>
-          <button type="button" class="btn sm" id="btn-revert-ai" hidden title="直前に AI 整形して貼り付けた文章を、AI 整形前の原文へ差し戻します（音声で「そのままに戻して」でも同じ操作ができます）">直前の AI を原文に戻す</button>
-          <button type="button" class="btn sm" id="btn-refresh">更新</button>
+          <button type="button" class="btn sm" id="btn-revert-ai" hidden title="直前に AI 整形して貼り付けた文章を、AI 整形前の原文に戻します（音声で「そのままに戻して」でも可）">直前の AI 整形を取り消す</button>
+          <button type="button" class="btn sm" id="btn-refresh">読み直す</button>
         </div>
-        <div class="scroll" id="hist-list"></div>
+        <div class="scroll" id="hist-list" role="listbox" aria-label="認識履歴一覧"></div>
       </div>
 
       <div class="panel glass detail-panel">
         <div class="panel-head">
-          <h2 class="panel-title">詳細・辞書登録・手動学習</h2>
+          <h2 class="panel-title">選んだ履歴</h2>
           <div class="spacer"></div>
-          <span class="muted" style="font-size:12px" id="detail-meta">左から履歴を選択</span>
+          <span class="muted meta-sm" id="detail-meta">履歴を選んでください</span>
         </div>
 
         <div>
-          <label class="field-label" for="detail-raw">聞き取ったままの文（間違えた言葉を選んで「辞書に登録」できます）</label>
-          <textarea id="detail-raw" class="inp" rows="3" readonly placeholder="履歴を選ぶと AI が生で聞き取った文字が出ます"></textarea>
+          <div class="field-head">
+            <label class="field-label" for="detail-raw">聞き取ったまま</label>
+            <button type="button" class="btn sm" id="btn-quick-dict" title="選んだ言葉を正しい言葉と一緒に辞書へ登録します">辞書に登録</button>
+          </div>
+          <textarea id="detail-raw" class="inp" rows="3" readonly placeholder="履歴を選ぶと、ここに出ます"></textarea>
+          <p class="field-hint">間違えた言葉を選ぶと、辞書に登録できます</p>
         </div>
 
         <div class="detail-final-box">
-          <label class="field-label" for="detail-final">入力した文（ここを正しく直して「直した所を学習」を押すと、学習候補になります）</label>
-          <textarea id="detail-final" class="inp" style="flex:1;min-height:70px" placeholder="変換・貼り付けされたテキスト"></textarea>
+          <div class="field-head">
+            <label class="field-label" for="detail-final">入力した文</label>
+            <button type="button" class="btn sm" id="btn-learn-manual" title="文を正しく直してから押すと、直した所を学習候補に入れます">直した所を学習</button>
+          </div>
+          <textarea id="detail-final" class="inp detail-final-inp" placeholder="変換・貼り付けされた文"></textarea>
+          <p class="field-hint">直してから「直した所を学習」を押すと候補に入ります</p>
         </div>
 
-        <div class="btn-row">
+        <div class="detail-footer">
           <button type="button" class="btn primary" id="btn-copy">コピー</button>
           <button type="button" class="btn" id="btn-play-sel" title="このときの録音を聞きます">▶ 録音を聞く</button>
-          <button type="button" class="btn" id="btn-quick-dict" title="上の「聞き取ったままの文」で選んだ言葉を、正しい言葉と一緒に辞書に登録します">辞書に登録</button>
-          <button type="button" class="btn" id="btn-learn-manual" title="下の「入力した文」を正しく直してから押すと、直した所を学習候補に入れます">直した所を学習</button>
-          <button type="button" class="btn" id="btn-retry-sel" title="辞書を直したあとなどに。保存してあるこの録音を、いまの辞書でもう一度文字にして、結果をコピーします">もう一度文字にする</button>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="btn-retry-sel" title="保存してある録音を、いまの辞書でもう一度文字にして結果をコピーします">もう一度文字にする</button>
         </div>
       </div>
     </div>
   </section>
 
   <!-- ==================== 学習候補 ==================== -->
-  <section class="view" id="view-candidates" hidden>
-    <div class="panel glass" style="flex:1">
+  <section class="view" id="view-candidates" role="tabpanel" aria-labelledby="tab-candidates" hidden>
+    <div class="panel glass panel-fill">
       <div class="panel-head">
-        <h2 class="panel-title">貼り付け後の手直しから見つかった学習候補</h2>
+        <h2 class="panel-title">学習候補</h2>
         <div class="spacer"></div>
-        <button type="button" class="btn sm" id="btn-cand-refresh">更新</button>
+        <button type="button" class="btn sm" id="btn-cand-refresh">読み直す</button>
       </div>
-      <div class="muted" style="font-size:12.5px">音声入力の直後に手で直した語句を自動で拾っています。「辞書に登録」を押すと次回から自動で置換されます。</div>
+      <div class="muted dict-note">入力のあとに直した言葉です。「辞書に登録」を押すと、次から自動で直します。</div>
       <details class="adv" id="dismissed-box" hidden>
-        <summary>消した候補（<span id="dismissed-count">0</span> 件）　間違えて消したものは「戻す」で戻せます</summary>
+        <summary>消した候補（<span id="dismissed-count">0</span> 件）</summary>
         <div id="dismissed-list" class="dismissed-list"></div>
       </details>
       <div class="scroll" id="cand-list"></div>
@@ -157,61 +169,66 @@
   </section>
 
   <!-- ==================== 辞書 ==================== -->
-  <section class="view" id="view-dict" hidden>
-    <div class="panel glass" style="flex:1">
+  <section class="view" id="view-dict" role="tabpanel" aria-labelledby="tab-dict" hidden>
+    <div class="panel glass panel-fill">
       <div class="panel-head">
-        <div class="subtabs">
-          <button type="button" class="seg-btn" data-dtab="rep" aria-pressed="true">言葉</button>
-          <button type="button" class="seg-btn" data-dtab="snip" aria-pressed="false">定型文</button>
-          <button type="button" class="seg-btn" data-dtab="fil" aria-pressed="false">言いよどみ</button>
+        <div class="subtabs" role="tablist" aria-label="辞書の区分">
+          <button type="button" class="seg-btn" id="dtab-btn-rep" role="tab" data-dtab="rep" aria-selected="true" aria-controls="dtab-rep">言葉 <span class="count" id="dict-count-rep">0</span></button>
+          <button type="button" class="seg-btn" id="dtab-btn-snip" role="tab" data-dtab="snip" aria-selected="false" aria-controls="dtab-snip">定型文 <span class="count" id="dict-count-snip">0</span></button>
+          <button type="button" class="seg-btn" id="dtab-btn-fil" role="tab" data-dtab="fil" aria-selected="false" aria-controls="dtab-fil">言いよどみ <span class="count" id="dict-count-fil">0</span></button>
         </div>
         <div class="spacer"></div>
-        <span class="muted save-state" id="dict-save-state"></span>
+        <span class="muted save-state" id="dict-save-state" role="status" aria-live="polite"></span>
       </div>
 
       <!-- 置き換え -->
-      <div id="dtab-rep" class="dict-pane">
-        <div class="dict-guide">
-          <div class="dg ok">
-            <b>登録するもの</b>
-            <span>音声認識が知らない言葉。人の名前・サービス名・専門用語・略語</span>
-            <em>例: 山田さん　ComfyUI　LAN</em>
+      <div id="dtab-rep" class="dict-pane" role="tabpanel" aria-labelledby="dtab-btn-rep">
+        <details class="dict-guide-box" id="dict-guide-box">
+          <summary>登録のコツ：固有名詞・専門用語だけを登録（ふつうの言葉は登録しない）</summary>
+          <div class="dict-guide">
+            <div class="dg ok">
+              <b>登録するもの</b>
+              <span>音声認識が知らない言葉。人の名前・サービス名・専門用語・略語</span>
+              <em>例: 山田さん　ComfyUI　LAN</em>
+            </div>
+            <div class="dg">
+              <b>それでも間違うとき</b>
+              <span>同じ間違い方をくり返すときだけ、その言い方を横に足す。必ず直ります。
+              カタカナで足した言い方は、聞き取るときのヒント（読み）にもなります</span>
+              <em>例: LAN ← ランク</em>
+            </div>
+            <div class="dg ng">
+              <b>登録しないもの</b>
+              <span>ふつうの言葉。登録すると、ほかの言葉の邪魔になります</span>
+              <em>例: はい　どれか　生成</em>
+            </div>
           </div>
-          <div class="dg">
-            <b>それでも間違うとき</b>
-            <span>同じ間違い方をくり返すときだけ、その言い方を横に足す。必ず直ります。
-            カタカナで足した言い方は、聞き取るときのヒント（読み）にもなります</span>
-            <em>例: LAN ← ランク</em>
-          </div>
-          <div class="dg ng">
-            <b>登録しないもの</b>
-            <span>ふつうの言葉。登録すると、ほかの言葉の邪魔になります</span>
-            <em>例: はい　どれか　生成</em>
-          </div>
-        </div>
+        </details>
         <div class="btn-row">
           <input id="rep-dst" class="inp inp-grow" placeholder="正しい言葉（例: LAN、山田さん）">
-          <input id="rep-src" class="inp inp-grow" placeholder="聞き間違えた言い方（わかれば。例: ランク）">
+          <input id="rep-src" class="inp inp-grow" placeholder="聞き間違えた言い方（なくても大丈夫。例: ランク）">
           <button type="button" class="btn primary" id="btn-rep-add">登録</button>
         </div>
+        <details class="dict-test-box" id="dict-test-box">
+          <summary>ためし変換</summary>
+          <div class="preview-box">
+            <input id="rep-test-in" class="inp" placeholder="文を入れると、今のルールでの変換結果が出ます">
+            <span class="muted">→</span>
+            <span class="preview-out is-empty" id="rep-test-out">（結果）</span>
+          </div>
+        </details>
         <div class="rep-head">
-          <span>正しい言葉</span><span>聞き間違えた言い方（なくても大丈夫）</span>
+          <span>正しい言葉（クリックで編集）</span><span>聞き間違えた言い方（なくても大丈夫）</span>
           <label class="search rep-search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input id="rep-filter" type="search" placeholder="さがす">
           </label>
         </div>
         <div class="scroll" id="rep-list"></div>
-        <div class="preview-box">
-          <span class="muted" style="font-size:12px;white-space:nowrap">ためし変換</span>
-          <input id="rep-test-in" class="inp" placeholder="ここに文章を入れると今のルールで変換結果を確認できます">
-          <span class="muted">→</span>
-          <span class="preview-out" id="rep-test-out">（結果）</span>
-        </div>
       </div>
 
       <!-- 定型文 -->
-      <div id="dtab-snip" class="dict-pane" hidden>
+      <div id="dtab-snip" class="dict-pane" role="tabpanel" aria-labelledby="dtab-btn-snip" hidden>
         <div class="dict-guide one">
           <div class="dg ok">
             <b>合言葉だけを言うと、登録した文が入ります</b>
@@ -228,7 +245,8 @@
       </div>
 
       <!-- 言いよどみ -->
-      <div id="dtab-fil" class="dict-pane" hidden>
+      <div id="dtab-fil" class="dict-pane" role="tabpanel" aria-labelledby="dtab-btn-fil" hidden>
+        <p class="muted dict-note">ここにある言葉を文から消します（設定の「文の仕上げ」でオンのとき）。</p>
         <div class="btn-row">
           <input id="fil-in" class="inp inp-grow" placeholder="例: えーと">
           <button type="button" class="btn" id="btn-fil-add">追加</button>
@@ -240,12 +258,12 @@
   </section>
 
   <!-- ==================== 設定 ==================== -->
-  <section class="view" id="view-settings" hidden>
-    <div class="panel glass" style="flex:1">
+  <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+    <div class="panel glass panel-fill">
       <div class="panel-head">
         <h2 class="panel-title">設定</h2>
         <div class="spacer"></div>
-        <span class="muted" id="settings-saved-note">変えるとすぐに保存されます</span>
+        <span class="muted" id="settings-saved-note" role="status" aria-live="polite">変えるとすぐに保存されます</span>
       </div>
       <div class="set-layout">
         <nav class="set-nav" aria-label="設定の項目">
@@ -254,228 +272,164 @@
           <button type="button" data-sec="rec">録音</button>
           <button type="button" data-sec="finish">文の仕上げ</button>
           <button type="button" data-sec="ai">AI で整える</button>
-          <button type="button" data-sec="view">表示と学習</button>
+          <button type="button" data-sec="display">表示</button>
+          <button type="button" data-sec="learn">学習と履歴</button>
           <button type="button" data-sec="sync">辞書の共有</button>
           <button type="button" data-sec="update">新しい版</button>
         </nav>
-      <div class="scroll">
-        <div class="settings-grid">
-          <div class="setting-card" data-sec="basic">
-            <h3>基本</h3>
-            <div class="form-row key-row">
-              <label class="lbl">録音キー</label>
-              <strong id="set-hotkey" style="white-space:nowrap">ralt</strong>
-              <span class="key-btns">
-                <button type="button" class="btn sm" id="btn-cap-hk">変更（次に押すキー）</button>
-              </span>
-            </div>
-            <div class="form-row key-row">
-              <label class="lbl">2 つ目のキー</label>
-              <strong id="set-hotkey-extra" style="white-space:nowrap">なし</strong>
-              <span class="key-btns">
-                <button type="button" class="btn sm" id="btn-cap-hk2" title="次に押したキーかマウスのボタン（戻る・進む・ホイールクリック）を、2 つ目の録音キーにします">設定（次に押す）</button>
-                <button type="button" class="btn sm" id="btn-clr-hk2" hidden>外す</button>
-              </span>
-            </div>
-            <p class="muted" style="margin:-4px 0 6px;font-size:12px">録音キーをもう 1 つ。キーボードのキーでも、マウスのボタン（戻る・進む・ホイールクリック）でも選べます</p>
-            <div class="form-row">
-              <label class="lbl">押し方</label>
-              <div class="radio-row">
-                <label><input type="radio" name="hotkey_mode" value="toggle"> 1回押して開始、もう1回で入力</label>
-                <label><input type="radio" name="hotkey_mode" value="hold"> 押している間だけ録音</label>
+        <div class="scroll">
+          <div class="settings-grid">
+            <div class="setting-card" data-sec="basic">
+              <h3>基本</h3>
+              <div class="ai-sec-hd first-hd">録音キーと押し方</div>
+              <div class="form-row key-row">
+                <label class="lbl">録音キー</label>
+                <kbd class="keycap" id="set-hotkey">ralt</kbd>
+                <span class="key-btns">
+                  <button type="button" class="btn sm" id="btn-cap-hk">キーを変える</button>
+                </span>
               </div>
-            </div>
-            <label class="switch" id="double-tap-row" hidden><input type="checkbox" id="set-double-tap"><span class="track"></span><span>2 回素早く押したら離しても録音し続ける（ハンズフリー）</span></label>
-            <div class="form-row">
-              <label class="lbl">マイク</label>
-              <select id="set-mic" class="inp"></select>
-              <button type="button" class="btn sm" id="btn-mic-test" title="5 秒だけ録って、声の大きさと聞き取った文を見せます" style="flex:none">試す（5 秒）</button>
-            </div>
-            <div class="form-row">
-              <label class="lbl" for="set-mic-gain">マイク音量補正</label>
-              <input type="range" id="set-mic-gain" min="-20" max="20" step="1" value="0" style="flex:1">
-              <span id="set-mic-gain-val" class="muted" style="width:62px;text-align:right;font-variant-numeric:tabular-nums">0 dB</span>
-            </div>
-            <div class="mic-test" id="mic-test" hidden>
-              <div class="mic-test-head"><span id="mt-state"></span><span class="mt-meter"><i id="mt-level"></i></span></div>
-              <div class="mt-verdict" id="mt-verdict"></div>
-              <div class="mt-text" id="mt-text"></div>
-            </div>
-            <div class="form-row">
-              <label class="lbl">表示の場所</label>
-              <div class="radio-row">
-                <label><input type="radio" name="overlay_place" value="bottom"> 画面下の中央</label>
-                <label><input type="radio" name="overlay_place" value="caret"> カーソルの左上</label>
+              <div class="form-row key-row">
+                <label class="lbl">2 つ目のキー</label>
+                <kbd class="keycap" id="set-hotkey-extra">なし</kbd>
+                <span class="key-btns">
+                  <button type="button" class="btn sm" id="btn-cap-hk2" title="次に押したキーかマウスのボタン（戻る・進む・ホイールクリック）を、2 つ目の録音キーにします">キーを変える</button>
+                  <button type="button" class="btn sm" id="btn-clr-hk2" hidden>外す</button>
+                </span>
               </div>
-            </div>
-            <label class="switch"><input type="checkbox" id="set-strip-period"><span class="track"></span><span>文末の「。」をつけない</span></label>
-            <label class="switch"><input type="checkbox" id="set-mute-other"><span class="track"></span><span>録音している間、動画や音楽の音を消す</span></label>
-            <label class="switch"><input type="checkbox" id="set-beep"><span class="track"></span><span>録音の開始・終了で音を鳴らす</span></label>
-            <label class="switch"><input type="checkbox" id="set-startup"><span class="track"></span><span>Windows を起動したら自動で始める</span></label>
-          </div>
+              <p class="muted field-note">キーボードでも、マウスのボタン（戻る・進む・ホイールクリック）でも選べます。</p>
+              <div class="form-row">
+                <label class="lbl" id="lbl-hotkey-mode">押し方</label>
+                <div class="radio-row" role="radiogroup" aria-labelledby="lbl-hotkey-mode">
+                  <label><input type="radio" name="hotkey_mode" value="toggle"> 1回押して開始、もう1回で入力</label>
+                  <label><input type="radio" name="hotkey_mode" value="hold"> 押している間だけ録音</label>
+                </div>
+              </div>
+              <label class="switch" id="double-tap-row" hidden><input type="checkbox" id="set-double-tap"><span class="track"></span><span>2 回素早く押したら、離しても録音し続ける（ハンズフリー）</span></label>
 
-          <div class="setting-card" data-sec="place">
-            <h3>声を文字にする場所</h3>
-            <div class="place-choice">
-              <label class="place-opt">
-                <input type="radio" name="rec_place" value="local">
-                <span><b>このパソコン</b><small>おすすめ。設定はいりません</small></span>
-              </label>
-              <label class="place-opt">
-                <input type="radio" name="rec_place" value="server">
-                <span><b>別のパソコン</b><small>詳しい人向け。速いパソコンにサーバーを立てている場合</small></span>
-              </label>
+              <div class="ai-sec-hd">マイクと音量</div>
+              <div class="form-row">
+                <label class="lbl" for="set-mic">マイク</label>
+                <select id="set-mic" class="inp"></select>
+                <button type="button" class="btn sm btn-fixed" id="btn-mic-test" title="5 秒だけ録って、声の大きさと聞き取った文を見せます">試す（5 秒）</button>
+              </div>
+              <div class="form-row">
+                <label class="lbl" for="set-mic-gain">マイクの音の大きさ</label>
+                <input type="range" id="set-mic-gain" class="range-inp" min="-20" max="20" step="1" value="0">
+                <span id="set-mic-gain-val" class="muted range-val">0 dB</span>
+              </div>
+              <div class="mic-test" id="mic-test" hidden>
+                <div class="mic-test-head"><span id="mt-state"></span><span class="mt-meter"><i id="mt-level"></i></span></div>
+                <div class="mt-verdict" id="mt-verdict"></div>
+                <div class="mt-text" id="mt-text"></div>
+              </div>
+
+              <div class="ai-sec-hd">起動</div>
+              <label class="switch"><input type="checkbox" id="set-startup"><span class="track"></span><span>Windows を起動したら自動で始める</span></label>
             </div>
-            <div id="local-model-fields" class="sub-fields">
-              <label class="field-label">音声認識モデル</label>
+
+            <div class="setting-card" data-sec="place">
+              <h3>声を文字にする場所</h3>
               <div class="place-choice">
                 <label class="place-opt">
-                  <input type="radio" name="local_model" value="haas-ja-v1.0">
-                  <span><b>Haas-ja-v1.0</b><small>日本語特化・超高速・約 0.66 GB・辞書ブースト対応</small><small class="model-status" id="local-model-st-haas"></small></span>
+                  <input type="radio" name="rec_place" value="local">
+                  <span><b>このパソコン</b><small>おすすめ。設定はいりません</small></span>
                 </label>
                 <label class="place-opt">
-                  <input type="radio" name="local_model" value="cohere-transcribe-2.0">
-                  <span><b>Cohere Transcribe 2.0</b><small>高精度・14言語・約 2.29 GB・辞書ブースト非対応</small><small class="model-status" id="local-model-st-cohere"></small></span>
+                  <input type="radio" name="rec_place" value="server">
+                  <span><b>別のパソコン（サーバー）</b><small>詳しい人向け。速いパソコンにサーバーを立てている場合</small></span>
                 </label>
               </div>
-              <div class="find-row" id="local-model-setup-row" hidden>
-                <button type="button" class="btn primary sm" id="btn-local-model-setup">このモデルを用意する</button>
-                <span class="muted" id="local-model-setup-status"></span>
-              </div>
-            </div>
-            <div id="server-fields" class="sub-fields" hidden>
-              <div class="find-row">
-                <button type="button" class="btn primary" id="btn-find-servers">サーバーをさがす</button>
-                <span class="muted" id="find-status">Tailscale と家のネットワークから、OnseiMan のサーバーを探して、見つかったものを自動で使います。名前はクリックで変えられます</span>
-              </div>
-              <div id="found-servers" class="found-list"></div>
-              <div id="server-model-box" class="sub-fields" hidden>
-                <label class="field-label" id="server-model-label">サーバーの音声認識モデル</label>
-                <div id="server-model-choices" class="place-choice"></div>
-                <span class="muted" id="server-model-status"></span>
-              </div>
-              <details class="adv server-guide" id="server-guide">
-                <summary>相手のパソコンの準備のしかた（はじめて使うとき）</summary>
-                <div class="guide-body">
-                  <p>声を文字にする役のパソコンには、OnseiMan のサーバーと、聞き取りの部品（約0.7GB）が要ります。</p>
-                  <p class="guide-warn"><b>このパソコンから、相手のパソコンに入れることはしません。</b>
-                  相手のパソコンの前で、そのパソコンを使っている人（自分のパソコンなら自分）が、次の準備をしてください。
-                  ほかの人のパソコンを使うときは、先にその人に聞いてください。</p>
-                  <ol>
-                    <li>相手のパソコンに OnseiMan を置く。GitHub の「Releases」から、Windows なら <code>OnseiMan-…-Windows.zip</code>、
-                      Mac なら <code>OnseiMan-…-Mac.zip</code> を取ってきて展開する（このフォルダをコピーしても同じ）</li>
-                    <li><b>Windows のとき</b>：<code>server_windows.bat</code> をダブルクリック。
-                      はじめては、そのパソコンに必要なものと聞き取りの部品（約0.7GB）をダウンロードするので、数分〜10分かかります。「ファイアウォール」の確認が出たら「許可」。
-                      <b>使うあいだは、出てきた黒い窓を閉じないでください。</b></li>
-                    <li><b>Mac のとき</b>：<code>server_mac.command</code> をダブルクリック（Python は要りません）。
-                      データのダウンロードを含めて 10分ほどかかります。「開けません」と出たら、右クリック→「開く」。
-                      一度済めば、Mac を起動するたびに自動で動きます。やめるときは <code>server_mac_remove.command</code>。</li>
-                    <li>こちらに戻って「サーバーをさがす」を押す</li>
-                  </ol>
-                  <p class="muted">見つからないとき：2 台が同じ Wi-Fi（または同じ Tailscale）につながっているか、
-                  相手のパソコンが起動していて、サーバーの窓が開いているかを確かめてください。
-                  「準備中」と出るときは、データを読み込んでいるところです。少し待ってからもう一度さがしてください。</p>
+              <div id="local-model-fields" class="sub-fields">
+                <label class="field-label">音声認識モデル</label>
+                <div class="place-choice">
+                  <label class="place-opt">
+                    <input type="radio" name="local_model" value="haas-ja-v1.0">
+                    <span><b>Haas-ja-v1.0</b><small>日本語特化・超高速・約 0.66 GB・辞書の言葉を聞き取りやすくできる</small><small class="model-status" id="local-model-st-haas"></small></span>
+                  </label>
+                  <label class="place-opt">
+                    <input type="radio" name="local_model" value="cohere-transcribe-2.0">
+                    <span><b>Cohere Transcribe 2.0</b><small>高精度・14言語・約 2.29 GB・辞書は置き換えだけ</small><small class="model-status" id="local-model-st-cohere"></small></span>
+                  </label>
                 </div>
-              </details>
-              <details class="adv">
-                <summary>アドレスを自分で書く</summary>
-                <div class="sub-fields">
-                  <label class="field-label" for="set-servers">サーバーのアドレス（1行に1つ。上から順に使います）</label>
-                  <textarea id="set-servers" class="inp" rows="3" placeholder="http://192.168.1.50:8765"></textarea>
+                <div class="find-row" id="local-model-setup-row" hidden>
+                  <button type="button" class="btn primary sm" id="btn-local-model-setup">このモデルを用意する</button>
+                  <span class="muted" id="local-model-setup-status"></span>
                 </div>
-              </details>
-              <label class="switch"><input type="checkbox" id="set-local-fb"><span class="track"></span><span>つながらないときは、このパソコンで認識する</span></label>
-            </div>
-          </div>
-
-          <div class="setting-card" data-sec="sync">
-            <h3>辞書をほかのパソコンと合わせる</h3>
-            <p class="muted">どれか 1 台で登録した言葉（辞書・定型文）が、ほかのパソコンにも自動で入ります。ほかのパソコンでも同じ設定にしてください。</p>
-            <div class="place-choice">
-              <label class="place-opt">
-                <input type="radio" name="dict_share" value="">
-                <span><b>合わせない</b><small>このパソコンだけで使う</small></span>
-              </label>
-              <label class="place-opt">
-                <input type="radio" name="dict_share" value="server">
-                <span><b>認識役のパソコンに預ける</b><small>「別のパソコン」で認識しているとき。ほかに何もいりません</small></span>
-              </label>
-            </div>
-            <details class="adv">
-              <summary>辞書の名前（1 台の認識役を何人かで使うとき）</summary>
-              <div class="sub-fields">
-                <label class="field-label" for="set-dict-name">同じ名前にしたパソコンどうしで合わせます（英数字と - _）</label>
-                <input type="text" id="set-dict-name" class="inp" style="width:160px" placeholder="shared">
               </div>
-            </details>
-            <div class="find-row">
-              <button type="button" class="btn" id="btn-dict-sync">今すぐ合わせる</button>
-              <span class="muted" id="dict-sync-status"></span>
+              <div id="server-fields" class="sub-fields" hidden>
+                <div class="find-row">
+                  <button type="button" class="btn primary" id="btn-find-servers">サーバーをさがす</button>
+                  <span class="muted" id="find-status">Tailscale と同じネットワークからサーバーを探して使います。名前はクリックで変えられます</span>
+                </div>
+                <div id="found-servers" class="found-list"></div>
+                <div id="server-model-box" class="sub-fields" hidden>
+                  <label class="field-label" id="server-model-label">サーバーの音声認識モデル</label>
+                  <div id="server-model-choices" class="place-choice"></div>
+                  <span class="muted" id="server-model-status"></span>
+                </div>
+                <details class="adv server-guide" id="server-guide">
+                  <summary>サーバーの準備のしかた（はじめて使うとき）</summary>
+                  <div class="guide-body">
+                    <p>サーバー役のパソコンには、OnseiMan のサーバーと音声認識のデータ（約 0.7GB）が要ります。</p>
+                    <p class="guide-warn"><b>このパソコンから自動で入れることはしません。</b>
+                    サーバーにするパソコンの前で、使う本人（自分のパソコンなら自分）が次の準備をしてください。</p>
+                    <ol>
+                      <li>サーバーに OnseiMan を置く。GitHub の Releases から Windows なら <code>OnseiMan-…-Windows.zip</code>、
+                        Mac なら <code>OnseiMan-…-Mac.zip</code> を取って展開する（このフォルダをコピーしても同じ）</li>
+                      <li><b>Windows のとき</b>：<code>server_windows.bat</code> をダブルクリック。
+                        初回は必要な部品とモデル（約 0.7GB）をダウンロードするため数分〜10分かかります。「ファイアウォール」の確認が出たら「許可」。
+                        <b>使うあいだは、出てきた黒い窓を閉じないでください。</b></li>
+                      <li><b>Mac のとき</b>：<code>server_mac.command</code> をダブルクリック（Python は不要です）。
+                        データのダウンロードを含め約 10分かかります。「開けません」と出たら右クリック→「開く」。
+                        一度済めば起動のたびに自動で動きます。やめるときは <code>server_mac_remove.command</code>。</li>
+                      <li>こちらに戻って「サーバーをさがす」を押す</li>
+                    </ol>
+                    <p class="muted">見つからないとき：同じ Wi-Fi または Tailscale につながっているか、サーバーが起動しているかを確かめてください。
+                    「準備中」と出るときはデータを読み込んでいる途中です。少し待ってからもう一度さがしてください。</p>
+                  </div>
+                </details>
+                <details class="adv">
+                  <summary>アドレスを自分で書く</summary>
+                  <div class="sub-fields">
+                    <label class="field-label" for="set-servers">サーバーのアドレス（1行に1つ。上から順に使います）</label>
+                    <textarea id="set-servers" class="inp" rows="3" placeholder="http://192.168.1.50:8765"></textarea>
+                  </div>
+                </details>
+                <label class="switch"><input type="checkbox" id="set-local-fb"><span class="track"></span><span>つながらないときは、このパソコンで認識する</span></label>
+              </div>
             </div>
-          </div>
 
-          <div class="setting-card" data-sec="update" id="ver-card">
-            <h3>新しい版にする</h3>
-            <p>いまの版: <b id="ver-current">-</b>　<span class="muted" id="ver-status">起動したときと、1 日 1 回確かめています</span></p>
-            <details id="ver-notes-box" hidden>
-              <summary>何が変わったか</summary>
-              <pre id="ver-notes" class="ub-notes"></pre>
-            </details>
-            <p class="muted" id="ver-dev" hidden>このフォルダは開発用（git で管理）のため、画面からの自動更新は無効です。</p>
-            <div class="find-row">
-              <button type="button" class="btn" id="btn-ver-check">更新を確認</button>
-              <button type="button" class="btn primary" id="btn-ver-run" hidden>今すぐ更新</button>
-            </div>
-            <p class="muted">設定・辞書・履歴はそのまま残ります。前の版は backup フォルダに残ります。</p>
-          </div>
             <div class="setting-card" data-sec="rec">
               <h3>録音</h3>
-              <label class="switch"><input type="checkbox" id="set-auto-stop"><span class="track"></span><span>黙ったら自動で入力する（1回押して開始のとき）</span></label>
-              <div class="form-row">
-                <label class="lbl">黙ってから</label>
-                <input type="number" step="0.2" min="0.5" max="10" id="set-silence-sec" class="inp" style="width:90px">
+              <label class="switch"><input type="checkbox" id="set-auto-stop"><span class="track"></span><span>黙ったら自動で入力する</span></label>
+              <p class="muted field-note" id="auto-stop-note" hidden>「1回押して開始」のときに使えます</p>
+              <div class="form-row" id="silence-sec-row">
+                <label class="lbl" for="set-silence-sec">黙ってから</label>
+                <input type="number" step="0.2" min="0.5" max="10" id="set-silence-sec" class="inp inp-num">
                 <span class="muted">秒で入力</span>
               </div>
               <div class="form-row">
-                <label class="lbl">やめるキー</label>
-                <input type="text" id="set-cancel-key" class="inp" style="width:120px">
+                <label class="lbl" for="set-cancel-key">やめるキー</label>
+                <input type="text" id="set-cancel-key" class="inp inp-sm">
               </div>
               <div class="form-row">
-                <label class="lbl">録音の上限</label>
-                <input type="number" min="10" max="600" id="set-max-sec" class="inp" style="width:90px">
+                <label class="lbl" for="set-max-sec">録音の上限</label>
+                <input type="number" min="10" max="600" id="set-max-sec" class="inp inp-num">
                 <span class="muted">秒</span>
               </div>
-              <label class="switch"><input type="checkbox" id="set-keep-mic"><span class="track"></span><span>マイクを開いたままにする（言い出しが欠けません。Windows の「マイク使用中」が出続けます）</span></label>
+              <label class="switch"><input type="checkbox" id="set-mute-other"><span class="track"></span><span>録音している間、動画や音楽の音を消す</span></label>
+              <label class="switch"><input type="checkbox" id="set-beep"><span class="track"></span><span>録音の開始・終了で音を鳴らす</span></label>
+              <label class="switch"><input type="checkbox" id="set-keep-mic"><span class="track"></span><span>マイクを開いたままにする</span></label>
+              <p class="muted field-note">話し始めが欠けにくくなります。オンにすると Windows の「マイク使用中」が出続けます。</p>
             </div>
 
             <div class="setting-card" data-sec="finish">
               <h3>文の仕上げ</h3>
+              <label class="switch"><input type="checkbox" id="set-strip-period"><span class="track"></span><span>文末の「。」をつけない</span></label>
               <label class="switch"><input type="checkbox" id="set-fillers"><span class="track"></span><span>「えーと」「あのー」などを消す</span></label>
               <label class="switch"><input type="checkbox" id="set-undo-cmd"><span class="track"></span><span>「今のなし」で直前の入力を消す</span></label>
-            </div>
-
-            <div class="setting-card" data-sec="view">
-              <h3>表示と学習</h3>
-              <label class="switch"><input type="checkbox" id="set-overlay"><span class="track"></span><span>録音中などの表示を出す</span></label>
-              <label class="switch"><input type="checkbox" id="set-overlay-pin"><span class="track"></span><span>ドラッグして決めた場所に出す（オフにすると元の場所に戻ります）</span></label>
-              <label class="switch"><input type="checkbox" id="set-learn-edits"><span class="track"></span><span>入力のあとに手で直した言葉を、辞書の候補に出す</span></label>
-              <div class="form-row">
-                <label class="lbl">自動で登録</label>
-                <input type="number" min="0" max="20" id="set-auto-learn" class="inp" style="width:80px">
-                <span class="muted" style="font-size:12px">回同じ直しをしたら（0＝毎回聞く・3 文字以下の短語は誤爆防止のため候補止まり）</span>
-              </div>
               <label class="switch"><input type="checkbox" id="set-restore-cb"><span class="track"></span><span>入力のあと、コピーしていた内容を元に戻す</span></label>
-              <label class="switch"><input type="checkbox" id="set-privacy-guard"><span class="track"></span><span>パスワード欄やシークレット画面では履歴・録音保存と自動学習を自動で止める</span></label>
-              <div class="form-row">
-                <label class="lbl" for="set-retention">履歴と録音の保存</label>
-                <select id="set-retention" class="inp" style="width:210px">
-                  <option value="forever">ずっと残す（既定）</option>
-                  <option value="90d">90 日で自動削除</option>
-                  <option value="14d">14 日で自動削除</option>
-                  <option value="3d">3 日で自動削除</option>
-                  <option value="never">保存しない（即時破棄）</option>
-                </select>
-              </div>
             </div>
 
             <div class="setting-card" data-sec="ai">
@@ -483,10 +437,10 @@
               <p class="muted" id="llm-intro">話した文を AI に渡して、句読点や誤変換・言い直しを整えた、読みやすい文にします。
               使うときだけ、文字（音声ではありません）を選んだ AI に送ります。</p>
               <div class="form-row">
-                <label class="lbl">頼む AI</label>
+                <label class="lbl" for="set-llm-provider">頼む AI</label>
                 <select id="set-llm-provider" class="inp">
                   <option value="">使わない</option>
-                  <option value="server" id="opt-llm-server">認識サーバーの AI を使う（Mac 等・おすすめ）</option>
+                  <option value="server" id="opt-llm-server">サーバーの AI を使う（Mac 等・おすすめ）</option>
                   <option value="chatgpt">ChatGPT（Plus / Pro サブスクでサインイン）</option>
                   <option value="openai">GPT（OpenAI API キー）</option>
                   <option value="anthropic">Claude（Anthropic）</option>
@@ -498,72 +452,154 @@
                   <label class="lbl">使うサーバー</label>
                   <span id="llm-server-status" class="muted" style="flex:1"></span>
                 </div>
-                <p class="muted field-note" id="llm-server-note" hidden>認識サーバー（Mac 等）の内部にある Ollama で整形します。Ollama を外部公開せず、サーバーの持ち主が許可したモデルだけで安全に動きます。</p>
+                <p class="muted field-note" id="llm-server-note" hidden>サーバー内部にある Ollama で整形します。Ollama を外部公開せず、許可されたモデルだけで安全に動きます。</p>
                 <div class="form-row" id="llm-chatgpt-row" hidden>
                   <label class="lbl">ChatGPT</label>
                   <span id="chatgpt-status" class="muted" style="flex:1">未サインイン</span>
-                  <button type="button" class="btn primary sm" id="btn-chatgpt-signin" style="flex:none">ChatGPT でサインイン</button>
-                  <button type="button" class="btn sm" id="btn-chatgpt-signout" style="flex:none" hidden>サインアウト</button>
+                  <button type="button" class="btn primary sm btn-fixed" id="btn-chatgpt-signin">ChatGPT でサインイン</button>
+                  <button type="button" class="btn sm btn-fixed" id="btn-chatgpt-signout" hidden>サインアウト</button>
                 </div>
                 <p class="muted field-note" id="llm-chatgpt-note" hidden>ブラウザで ChatGPT にサインインして Plus / Pro プランで利用します（API 課金不要）。トークンはこのパソコン専用に暗号化保存します。</p>
                 <div id="llm-key-wrap">
                   <div class="form-row" id="llm-key-row">
-                    <label class="lbl">API キー</label>
+                    <label class="lbl" for="set-llm-key">API キー</label>
                     <input type="password" id="set-llm-key" class="inp" autocomplete="off" spellcheck="false">
-                    <button type="button" class="btn sm" id="btn-llm-key-clear" style="flex:none" hidden>消す</button>
+                    <button type="button" class="btn sm btn-fixed" id="btn-llm-key-clear" hidden>消す</button>
                   </div>
                   <p class="muted field-note" id="llm-key-note"></p>
                 </div>
                 <div class="form-row" id="llm-model-row">
-                  <label class="lbl">モデル</label>
+                  <label class="lbl" for="set-llm-model">モデル</label>
                   <input type="text" id="set-llm-model" class="inp" list="llm-model-list" spellcheck="false">
                   <datalist id="llm-model-list"></datalist>
-                  <button type="button" class="btn sm" id="btn-llm-models" style="flex:none">一覧を取得</button>
+                  <button type="button" class="btn sm btn-fixed" id="btn-llm-models">一覧を取得</button>
                 </div>
                 <div id="llm-model-chips" class="chip-row" hidden></div>
                 <div class="form-row">
                   <label class="lbl">接続確認</label>
-                  <button type="button" class="btn primary sm" id="btn-llm-test" style="flex:none">接続テスト</button>
+                  <button type="button" class="btn primary sm btn-fixed" id="btn-llm-test">接続テスト</button>
                   <span class="muted" id="llm-test-status">設定した AI に通信できるか確認します</span>
                 </div>
                 <div class="ai-sec-hd">使い方の設定</div>
                 <div class="form-row">
-                  <label class="lbl">整え方</label>
-                  <div class="radio-row">
+                  <label class="lbl" id="lbl-llm-mode">整え方</label>
+                  <div class="radio-row" role="radiogroup" aria-labelledby="lbl-llm-mode">
                     <label><input type="radio" name="llm_refine_mode" value="restructure"> 読みやすく整理（既定）</label>
-                    <label><input type="radio" name="llm_refine_mode" value="correct"> 誤変換だけ部分修正（語順や口調を保つ）</label>
+                    <label><input type="radio" name="llm_refine_mode" value="correct"> 間違いだけ直す（話し方や語順はそのまま）</label>
                   </div>
                 </div>
                 <label class="switch"><input type="checkbox" id="set-llm-auto"><span class="track"></span><span>話し終えたら、いつも AI で整える</span></label>
                 <p class="muted field-note">オンにすると、ふだんの録音キーで話し終えるたびに自動で句読点や誤変換を整えます。</p>
                 <details class="adv">
-                  <summary>詳しい動作（保護ガード・左文脈）</summary>
+                  <summary>詳しい動作</summary>
                   <div class="sub-fields">
-                    <label class="switch"><input type="checkbox" id="set-llm-protect"><span class="track"></span><span>辞書語・英数字・絵文字・途中欠落を保護する（壊れたら原文へ戻す）</span></label>
-                    <label class="switch"><input type="checkbox" id="set-left-context"><span class="track"></span><span>カーソル直前の文章（左文脈）を AI 整形に活かす（パスワード欄・シークレット画面は自動除外）</span></label>
+                    <label class="switch"><input type="checkbox" id="set-llm-protect"><span class="track"></span><span>辞書の言葉や英数字を AI に変えさせない（壊れたら原文へ戻す）</span></label>
+                    <label class="switch"><input type="checkbox" id="set-left-context"><span class="track"></span><span>カーソルの前の文も AI に見せる（パスワード欄・シークレット画面は自動除外）</span></label>
                   </div>
                 </details>
                 <div id="llm-manual-key-wrap" class="sub-fields">
                   <div class="form-row key-row">
-                    <label class="lbl">1 回だけ AI で整えるキー（任意）</label>
-                    <strong id="set-ai-hotkey" style="white-space:nowrap">なし</strong>
+                    <label class="lbl">AI で整えるキー</label>
+                    <kbd class="keycap" id="set-ai-hotkey">なし</kbd>
                     <span class="key-btns">
-                      <button type="button" class="btn sm" id="btn-cap-ai">設定する</button>
+                      <button type="button" class="btn sm" id="btn-cap-ai">キーを変える</button>
                       <button type="button" class="btn sm" id="btn-clr-ai">外す</button>
                     </span>
                   </div>
-                  <p class="muted field-note">「いつも AI で整える」がオフのときに、このキーで録音した 1 回だけ AI で整えるショートカットです（常時オンなら「なし」のままで構いません）。</p>
+                  <p class="muted field-note">「いつも AI で整える」がオフのときに、このキーで録音した 1 回だけ AI で整えるショートカットです。</p>
                 </div>
               </div>
             </div>
+
+            <div class="setting-card" data-sec="display">
+              <h3>表示</h3>
+              <label class="switch"><input type="checkbox" id="set-overlay"><span class="track"></span><span>録音中などの表示（カプセル）を出す</span></label>
+              <div id="overlay-sub-fields" class="sub-fields">
+                <div class="form-row">
+                  <label class="lbl" id="lbl-overlay-place">録音中の表示の場所</label>
+                  <div class="radio-row" role="radiogroup" aria-labelledby="lbl-overlay-place">
+                    <label><input type="radio" name="overlay_place" value="bottom"> 画面下の中央</label>
+                    <label><input type="radio" name="overlay_place" value="caret"> カーソルの左上</label>
+                  </div>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-overlay-pin"><span class="track"></span><span>ドラッグして決めた場所に出す</span></label>
+                <p class="muted field-note">カプセルをドラッグすると位置が固定されます。オフにすると元の場所に戻ります。</p>
+              </div>
+            </div>
+
+            <div class="setting-card" data-sec="learn">
+              <h3>学習と履歴</h3>
+              <label class="switch"><input type="checkbox" id="set-learn-edits"><span class="track"></span><span>入力のあとに手で直した言葉を、学習候補に出す</span></label>
+              <div id="auto-learn-row" class="sub-fields">
+                <div class="form-row">
+                  <label class="lbl" for="set-auto-learn">自動で辞書に登録</label>
+                  <input type="number" min="0" max="20" id="set-auto-learn" class="inp inp-num">
+                  <span class="muted">回同じ直しをしたら</span>
+                </div>
+                <p class="muted field-note">0 なら自動では登録しません。3 文字以下の短い言葉は誤登録を防ぐため毎回確認します。</p>
+              </div>
+              <label class="switch"><input type="checkbox" id="set-privacy-guard"><span class="track"></span><span>パスワード欄やシークレット画面では、履歴と録音を残さない</span></label>
+              <div class="form-row">
+                <label class="lbl" for="set-retention">履歴と録音の保存</label>
+                <select id="set-retention" class="inp inp-md">
+                  <option value="forever">ずっと残す</option>
+                  <option value="90d">90 日で自動削除</option>
+                  <option value="14d">14 日で自動削除</option>
+                  <option value="3d">3 日で自動削除</option>
+                  <option value="never">残さない（即時破棄）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-card" data-sec="sync">
+              <h3>辞書の共有</h3>
+              <p class="muted">どれか 1 台で登録した言葉（辞書・定型文）を、ほかのパソコンと自動でそろえます。</p>
+              <div class="place-choice">
+                <label class="place-opt">
+                  <input type="radio" name="dict_share" value="">
+                  <span><b>合わせない</b><small>このパソコンだけで使う</small></span>
+                </label>
+                <label class="place-opt">
+                  <input type="radio" name="dict_share" value="server">
+                  <span><b>サーバーに預ける</b><small>「別のパソコン（サーバー）」で認識しているとき。ほかに何もいりません</small></span>
+                </label>
+              </div>
+              <details class="adv">
+                <summary>辞書の名前（1 台のサーバーを何人かで使うとき）</summary>
+                <div class="sub-fields">
+                  <label class="field-label" for="set-dict-name">同じ名前にしたパソコンどうしで合わせます（英数字と - _）</label>
+                  <input type="text" id="set-dict-name" class="inp inp-sm" placeholder="shared">
+                </div>
+              </details>
+              <div class="find-row">
+                <button type="button" class="btn" id="btn-dict-sync">今すぐ合わせる</button>
+                <span class="muted" id="dict-sync-status"></span>
+              </div>
+            </div>
+
+            <div class="setting-card" data-sec="update" id="ver-card">
+              <h3>新しい版</h3>
+              <p>いまの版: <b id="ver-current">-</b>　<span class="muted" id="ver-status">起動したときと、1 日 1 回確かめています</span></p>
+              <details id="ver-notes-box" hidden>
+                <summary>何が変わったか</summary>
+                <pre id="ver-notes" class="ub-notes"></pre>
+              </details>
+              <p class="muted" id="ver-dev" hidden>このフォルダは開発用（git で管理）のため、画面からの自動更新は無効です。</p>
+              <div class="find-row">
+                <button type="button" class="btn" id="btn-ver-check">更新を確認</button>
+                <button type="button" class="btn primary" id="btn-ver-run" hidden>今すぐ更新</button>
+              </div>
+              <p class="muted">設定・辞書・履歴はそのまま残ります。前の版は backup フォルダに残ります。</p>
+            </div>
           </div>
-      </div>
+        </div>
       </div>
     </div>
   </section>
+
   <!-- ==================== 使い方 ==================== -->
-  <section class="view" id="view-help" hidden>
-    <div class="panel glass" style="flex:1">
+  <section class="view" id="view-help" role="tabpanel" aria-labelledby="tab-help" hidden>
+    <div class="panel glass panel-fill">
       <div class="scroll">
         <div class="hp">
 
@@ -578,19 +614,21 @@
             <li>
               <div class="hp-num">2</div>
               <div class="hp-key"><kbd class="help-hk">右Alt</kbd></div>
-              <p>押して離して<br>話す</p>
+              <p id="hp-step2-text">押して離して<br>話す</p>
             </li>
             <li>
               <div class="hp-num">3</div>
               <div class="hp-key"><kbd class="help-hk">右Alt</kbd></div>
-              <p>もう一度押すと<br>入力</p>
+              <p id="hp-step3-text">もう一度押すと<br>入力</p>
             </li>
           </ol>
+
+          <p class="hp-cancel-note" id="hp-cancel-note">途中でやめたいときは <kbd class="help-cancel-hk">Esc</kbd> キーで録音を取り消せます</p>
 
           <div class="hp-states">
             <figure>
               <img data-light="/img/pill_rec.png" data-dark="/img/pill_rec_dark.png" loading="lazy" alt="録音中のカプセル">
-              <figcaption>聞いています<span>固定録音・保護録音・AI 録音を色で区別。ドラッグで位置固定</span></figcaption>
+              <figcaption>聞いています<span>色や表示で録音の種類がわかります。ドラッグで位置固定</span></figcaption>
             </figure>
             <figure>
               <img data-light="/img/pill_busy.png" data-dark="/img/pill_busy_dark.png" loading="lazy" alt="文字にしているカプセル">
@@ -603,7 +641,6 @@
           </div>
 
           <h3 class="hp-h">声で言えること</h3>
-          <p class="hp-sub">「今のなし」は、設定の「文の仕上げ」でオンにしたときに使えます。</p>
           <div class="hp-cmds">
             <div class="hp-cmd">
               <div class="hp-cmd-row"><b>「今のなし」</b><span>直前の入力を消す</span></div>
@@ -632,18 +669,21 @@
             <details>
               <summary>メールアドレスや住所を毎回言うのが面倒</summary>
               <p>「辞書」→「定型文」で合言葉と文を登録すると、合言葉だけを言ったときにその文が入ります。</p>
+              <div class="faq-link-row"><button type="button" class="btn sm" data-goto="dict:snip">定型文を開く</button></div>
             </details>
             <details>
               <summary>同じ言葉をいつも間違える</summary>
               <p>「辞書」で、正しい言葉と聞き間違えた言い方を登録します。「認識履歴」で間違えた行を選んで「辞書に登録」もできます。</p>
+              <div class="faq-link-row"><button type="button" class="btn sm" data-goto="dict:rep">辞書を開く</button></div>
             </details>
             <details>
               <summary>うまくいかなかった録音をやり直したい</summary>
-              <p>「認識履歴」で行を選んで「もう一度文字にする」を押します。失敗した行は「再試行」でも同じです。</p>
+              <p>「認識履歴」で行を選んで「もう一度文字にする」を押します。</p>
             </details>
             <details>
-              <summary>左の印が赤い</summary>
+              <summary>カプセルの左の印が赤い</summary>
               <p>マイクの音が来ていません。ミュートや「設定」のマイクを確かめてください。</p>
+              <div class="faq-link-row"><button type="button" class="btn sm" data-goto="settings:basic">マイク設定を開く</button></div>
             </details>
             <details>
               <summary>表示の場所を変えたい</summary>
@@ -652,6 +692,7 @@
             <details>
               <summary>動画や音楽の音が消える</summary>
               <p>録音中だけ、ほかのアプリの音を消しています。「設定」でオフにできます。</p>
+              <div class="faq-link-row"><button type="button" class="btn sm" data-goto="settings:rec">録音設定を開く</button></div>
             </details>
           </div>
 
@@ -663,28 +704,28 @@
 
 <!-- クイック辞書登録モーダル -->
 <!-- 確認の窓（ブラウザの確認の窓は「127.0.0.1:18765 の内容」と出て分かりにくいので、自前で出す） -->
-<dialog class="modal" id="confirm-modal">
-  <h3 id="cm-title" style="margin:0 0 10px;font-size:16px"></h3>
-  <p id="cm-msg" style="margin:0 0 16px;white-space:pre-wrap;font-size:14px;line-height:1.7"></p>
-  <div class="btn-row" style="justify-content:flex-end">
+<dialog class="modal" id="confirm-modal" aria-labelledby="cm-title">
+  <h3 id="cm-title" class="modal-title"></h3>
+  <p id="cm-msg" class="modal-msg"></p>
+  <div class="btn-row modal-actions">
     <button type="button" class="btn" id="cm-cancel">キャンセル</button>
     <button type="button" class="btn primary" id="cm-ok">OK</button>
   </div>
 </dialog>
 
-<dialog class="modal" id="quick-modal">
-  <h3 style="margin:0 0 12px;font-size:16px">辞書に登録</h3>
-  <div style="display:flex;flex-direction:column;gap:10px">
+<dialog class="modal" id="quick-modal" aria-labelledby="qm-title">
+  <h3 id="qm-title" class="modal-title">辞書に登録</h3>
+  <div class="modal-body">
     <div>
-      <label class="field-label" for="qm-src">誤認識された言葉</label>
+      <label class="field-label" for="qm-src">聞き間違えた言い方</label>
       <input id="qm-src" class="inp">
     </div>
     <div>
       <label class="field-label" for="qm-dst">正しい言葉</label>
       <input id="qm-dst" class="inp">
     </div>
-    <label class="switch"><input type="checkbox" id="qm-hot" checked><span class="track"></span><span>優先語（ホットワード）にも追加する</span></label>
-    <div class="btn-row" style="justify-content:flex-end;margin-top:6px">
+    <label class="switch"><input type="checkbox" id="qm-hot" checked><span class="track"></span><span>この言葉を聞き取りやすくする（優先語に追加）</span></label>
+    <div class="btn-row modal-actions">
       <button type="button" class="btn" id="qm-cancel">キャンセル</button>
       <button type="button" class="btn primary" id="qm-ok">登録する</button>
     </div>

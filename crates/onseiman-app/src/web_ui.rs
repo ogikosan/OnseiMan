@@ -744,6 +744,8 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
                 "server_name": server_name,
                 "active_model": active_model,
                 "hotkey_info": hotkey_info,
+                "hotkey_mode": cfg.hotkey_mode,
+                "cancel_key": cfg.cancel_key,
                 "hotkey": cfg.hotkey,
                 "ai_hotkey": cfg.ai_hotkey,
                 "hotkey_extra": cfg.hotkey_extra,
@@ -833,6 +835,8 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
     obj.insert("server_name".into(), json!(server_name));
     obj.insert("active_model".into(), json!(active_model));
     obj.insert("hotkey_info".into(), json!(hotkey_info));
+    obj.insert("hotkey_mode".into(), json!(cfg.hotkey_mode));
+    obj.insert("cancel_key".into(), json!(cfg.cancel_key));
     obj.insert("hotkey".into(), json!(cfg.hotkey));
     obj.insert("ai_hotkey".into(), json!(cfg.ai_hotkey));
     obj.insert("hotkey_extra".into(), json!(cfg.hotkey_extra));

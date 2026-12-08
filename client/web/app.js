@@ -4,14 +4,19 @@
 
   let state = { history: [], candidates: [] };
   let selectedIdx = -1;
+  let selectedKey = "";
+  let detailDirty = false;
+  let lastDetailSel = "";
   let dictData = { replacements: {}, snippets: {}, hotwords: [], fillers: [], default_fillers: [] };
 
-  function toast(msg, kind = "ok") {
+  function toast(msg, kind = "ok", ms = null) {
+    const duration = ms ?? (kind === "err" ? 6000 : 2800);
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
     $("#toasts").appendChild(el);
-    setTimeout(() => el.remove(), 2600);
+    setTimeout(() => el.classList.add("is-leaving"), Math.max(0, duration - 220));
+    setTimeout(() => el.remove(), duration);
   }
 
   // 確認の窓。押されたボタンで true / false を返す（Esc・外側は「キャンセル」と同じ）
@@ -41,6 +46,15 @@
   }
   const confirmOpen = () => $("#confirm-modal").open;
 
+  function bindModalBackdrop(dlg) {
+    if (!dlg) return;
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg && dlg.open) dlg.close();
+    });
+  }
+  bindModalBackdrop($("#confirm-modal"));
+  bindModalBackdrop($("#quick-modal"));
+
   // ボタンつきのお知らせ（「元に戻す」など）。少し長めに出す
   function toastAction(msg, label, onClick, ms = 6000) {
     const el = document.createElement("div");
@@ -57,6 +71,7 @@
     });
     el.append(span, btn);
     $("#toasts").appendChild(el);
+    setTimeout(() => el.classList.add("is-leaving"), Math.max(0, ms - 220));
     setTimeout(() => el.remove(), ms);
   }
 
@@ -124,10 +139,10 @@
       el.classList.remove("ok-text", "err-text");
       if (!m) { el.textContent = ""; return; }
       if (m.ready) {
-        el.textContent = "✓ このパソコンで使用可能";
+        el.textContent = "✓ 使えます";
         el.classList.add("ok-text");
       } else {
-        el.textContent = "未導入（下のボタンから用意できます）";
+        el.textContent = "まだ入っていません（下のボタンから用意できます）";
       }
     };
     applyBadge("#local-model-st-haas", "haas-ja-v1.0");
@@ -179,7 +194,7 @@
       if (r.setup && r.setup.running) {
         localSetupTimer = setTimeout(pollLocalSetup, 600);
       } else if (wasRunning && r.setup && !r.setup.error) {
-        toast(`✓ ${r.setup.label || "用意できました"}`);
+        toast(`${r.setup.label || "用意できました"}`);
         loadHeader();
       }
     } catch {}
@@ -312,7 +327,7 @@
         renderFound(foundServers);
         syncLlmServerUi();
         renderServerModelBox();
-        autoSaveServers("✓ 使うパソコンを変えました");
+        autoSaveServers("✓ 使うサーバーを変えました");
       });
       box.appendChild(row);
     }
@@ -382,14 +397,14 @@
       const readyList = expanded.filter((s) => s.ready);
       const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
-        st.textContent = "見つかりませんでした。相手のパソコンの準備がまだなら、下の「準備のしかた」を見てください";
+        st.textContent = "見つかりませんでした。サーバーの準備がまだなら、下の「準備のしかた」を見てください";
         $("#server-guide").open = true;
       } else if (!readyList.length) {
         st.textContent = "見つかりましたが、まだ準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
       } else if (newReady.length) {
-        st.textContent = `${readyList.length} 台見つかりました。使うパソコンにチェックを入れてください（確認なしで自動追加はしません）`;
+        st.textContent = `${readyList.length} 台見つかりました。使うサーバーにチェックを入れてください（確認なしで自動追加はしません）`;
       } else {
-        st.textContent = "登録済みのパソコンが見つかりました";
+        st.textContent = "登録済みのサーバーが見つかりました";
       }
     } catch (e) {
       st.textContent = "さがせませんでした: " + e.message;
@@ -404,7 +419,7 @@
     try {
       await saveSettings(true);
       syncLlmServerUi();
-      if (msg) toast(msg);
+      if (msg) noteSaved(msg);
       setTimeout(loadHeader, 600);
     } catch (e) {
       toast(e.message, "err");
@@ -421,9 +436,9 @@
   let serverModelSwitching = false;
   function serverModelDesc(id) {
     if (id === "cohere-transcribe-2.0") {
-      return "高精度・14言語・フィラー除去内蔵（辞書ブースト非対応）";
+      return "高精度・14言語・フィラー除去内蔵（辞書は置き換えだけ）";
     }
-    return "日本語特化・超高速・辞書ブースト対応";
+    return "日本語特化・超高速・辞書の言葉を聞き取りやすくできる";
   }
   function renderServerModelBox() {
     const box = $("#server-model-box");
@@ -464,7 +479,7 @@
           if (r.server_info) serverInfo = { ...r.server_info };
           statusEl.classList.add("ok-text");
           statusEl.textContent = `✓ ${m.name} に切り替えました`;
-          toast(`✓ サーバーのモデルを ${m.name} に切り替えました`);
+          toast(`サーバーのモデルを ${m.name} に切り替えました`);
         } catch (e) {
           statusEl.classList.add("err-text");
           statusEl.textContent = `切り替えられませんでした: ${e.message}`;
@@ -485,6 +500,7 @@
 
   // 設定: 左の項目を押すと、その項目だけを出す（最後に見た項目を覚えておく）
   function showSettingsSection(sec) {
+    if (sec === "view") sec = "display";
     if (!$(`.set-nav button[data-sec="${sec}"]`)) sec = "basic";
     $$(".set-nav button").forEach((b) => b.setAttribute("aria-current", String(b.dataset.sec === sec)));
     $$("#view-settings .setting-card").forEach((c) => { c.hidden = c.dataset.sec !== sec; });
@@ -532,6 +548,15 @@
   const verTag = (v) => (String(v || "").startsWith("v") ? String(v) : `v${v}`);
   let updateInProgress = false;
   let pollFailCount = 0;
+
+  function setUpdateOverlayOpen(open) {
+    const ov = $("#update-overlay");
+    if (ov) ov.hidden = !open;
+    const tb = $(".topbar");
+    const mn = $(".main");
+    if (tb) tb.inert = open;
+    if (mn) mn.inert = open;
+  }
 
   function markPollOk() {
     pollFailCount = 0;
@@ -598,7 +623,7 @@
     $("#update-banner").hidden = true;
   });
 
-  // 「今すぐ更新」（お知らせの帯と、設定の「新しい版にする」の両方から）
+  // 「今すぐ更新」（お知らせの帯と、設定の「新しい版」の両方から）
   async function runUpdate(v) {
     const targetVer = v || $("#ver-current").textContent || "";
     const ok = await askConfirm(
@@ -617,8 +642,7 @@
     $("#btn-ver-run").disabled = true;
     $("#btn-ver-check").disabled = true;
 
-    const ov = $("#update-overlay");
-    ov.hidden = false;
+    setUpdateOverlayOpen(true);
     $("#upd-ov-title").textContent = `${verTag(targetVer)} に更新しています`;
     $("#upd-ov-sub").textContent = "そのまま少しお待ちください。完了すると新しい OnseiMan の画面が自動で開きます。";
     $("#upd-ov-err").hidden = true;
@@ -664,7 +688,7 @@
         $("#btn-upd-ov-close").textContent = "閉じる";
         $("#upd-ov-actions").hidden = false;
         $("#btn-upd-ov-close").onclick = () => {
-          ov.hidden = true;
+          setUpdateOverlayOpen(false);
           updateInProgress = false;
           resetUpdateButtons();
         };
@@ -683,7 +707,7 @@
       $("#upd-ov-actions").hidden = false;
       $("#btn-upd-ov-close").onclick = () => {
         try { window.close(); } catch {}
-        ov.hidden = true;
+        setUpdateOverlayOpen(false);
         $("#disconnected-banner").hidden = false;
         toast("ブラウザの制限で閉じない場合は、右上の × でこの画面を閉じてください");
       };
@@ -707,7 +731,7 @@
       $("#btn-upd-ov-close").textContent = "閉じる";
       $("#upd-ov-actions").hidden = false;
       $("#btn-upd-ov-close").onclick = () => {
-        ov.hidden = true;
+        setUpdateOverlayOpen(false);
         updateInProgress = false;
         resetUpdateButtons();
       };
@@ -715,7 +739,7 @@
   }
   $("#btn-update-run").addEventListener("click", () => runUpdate($("#update-banner").dataset.version || ""));
 
-  // 設定の「新しい版にする」
+  // 設定の「新しい版」
   function renderVersionCard(st, checkedNow = false) {
     $("#ver-current").textContent = st.version || "-";
     const u = st.update;
@@ -739,17 +763,25 @@
       const r = await api("/api/update/check", {});
       renderVersionCard({ version: $("#ver-current").textContent, update: r.update }, true);
       if (r.update) renderUpdate(r.update);
-    } catch (e) {
+    } catch {
       $("#ver-status").textContent = "確かめられませんでした（インターネットにつながっているか確かめてください）";
     } finally {
       btn.disabled = false;
     }
   });
   $("#btn-ver-run").addEventListener("click", () => runUpdate($("#btn-ver-run").dataset.version || ""));
-  // 右上の版のボタン → 設定の「新しい版にする」へ
+  // 右上の版・キー・接続ピル → 対応する設定項目へ
   $("#ver-btn").addEventListener("click", openUpdateSection);
+  $("#hotkey-btn").addEventListener("click", () => {
+    switchTab("settings");
+    showSettingsSection("basic");
+  });
+  $("#conn").addEventListener("click", () => {
+    switchTab("settings");
+    showSettingsSection("place");
+  });
 
-  // ---- 認識役のパソコンが古い版のとき ----
+  // ---- 認識役のサーバーが古い版のとき ----
   function renderServerOutdated(list) {
     const box = $("#server-old-banner");
     const key = (list || []).map((s) => `${s.url}@${s.version}`).join(",");
@@ -759,7 +791,7 @@
     box.hidden = false;
     box.dataset.key = key;
     const names = list.map((s) => `${s.name}（${s.version}）`).join("、");
-    $("#sob-title").textContent = `認識役のパソコンが古い版です: ${names}`;
+    $("#sob-title").textContent = `サーバーが古い版です: ${names}`;
   }
   $("#btn-server-old-later").addEventListener("click", () => {
     try { sessionStorage.setItem("onseiman.serverOldLater", $("#server-old-banner").dataset.key || ""); } catch {}
@@ -799,9 +831,15 @@
     } catch (e) { toast(e.message, "err"); }
   });
 
-  // ---- Navigation ----
+  // ---- Navigation & Accessibility ----
+  let saveTimer = null;
   function switchTab(tab) {
-    $$("nav .seg-btn").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tab === tab)));
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      saveDict();
+    }
+    $$("nav .seg-btn").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
     $$(".view").forEach((v) => { v.hidden = v.id !== `view-${tab}`; });
     if (tab === "dict") loadDict();
     if (tab === "settings") loadSettings();
@@ -821,10 +859,50 @@
   }
   $$("nav .seg-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
+  function switchDictTab(k) {
+    $$("[data-dtab]").forEach((x) => x.setAttribute("aria-selected", String(x.dataset.dtab === k)));
+    for (const key of ["rep", "snip", "fil"]) {
+      const el = $(`#dtab-${key}`);
+      if (el) el.hidden = key !== k;
+    }
+  }
+  $$("[data-dtab]").forEach((b) => b.addEventListener("click", () => switchDictTab(b.dataset.dtab)));
+
+  function bindTablistKeys(containerSel, onActivate) {
+    const bar = $(containerSel);
+    if (!bar) return;
+    bar.addEventListener("keydown", (ev) => {
+      const tabs = Array.from(bar.querySelectorAll('[role="tab"]'));
+      if (!tabs.length) return;
+      const cur = tabs.indexOf(document.activeElement);
+      if (cur < 0) return;
+      let next = null;
+      if (ev.key === "ArrowRight") next = (cur + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") next = (cur - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = tabs.length - 1;
+      if (next !== null) {
+        ev.preventDefault();
+        tabs[next].focus();
+        onActivate(tabs[next]);
+      }
+    });
+  }
+  bindTablistKeys("nav.seg", (b) => switchTab(b.dataset.tab));
+  bindTablistKeys(".subtabs", (b) => switchDictTab(b.dataset.dtab));
+
+  document.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-goto]");
+    if (!btn) return;
+    const [tab, sub] = String(btn.dataset.goto || "").split(":");
+    if (!tab) return;
+    switchTab(tab);
+    if (tab === "settings" && sub) showSettingsSection(sub);
+    if (tab === "dict" && sub) switchDictTab(sub);
+  });
+
   // ---- State / History / Candidates ----
   // 上の表示（接続・録音キー・候補の数・お知らせ）
-  // この画面を読み込んだときの OnseiMan の版。起動し直して版が変わっていたら、画面を読み直す
-  // （開きっぱなしの古い画面のままだと、新しい版の仕組みとかみ合わずにボタンが空振りする）
   let pageVersion = "";
   let pollInFlightCount = 0;
   let lastHistoryRev = null;
@@ -848,15 +926,25 @@
   }
   function renderHeader(st) {
     reloadIfVersionChanged(st.version);
-    const isLan = String(st.backend || "").startsWith("LAN");
-    const isLoc = String(st.backend || "").startsWith("Local");
+    const b = String(st.backend || "");
+    const isLan = b.startsWith("LAN");
+    const isLoc = b.startsWith("Local");
+    const isDown = b === "未接続" || b.includes("失敗") || b.includes("エラー");
     const mTag = st.active_model && (isLan || isLoc) ? `（${shortModelLabel(st.active_model)}）` : "";
     $("#hdr-backend").textContent = st.server_name && isLan
       ? `${st.server_name} で認識${mTag}` : `${friendlyStatus(st.backend)}${mTag}`;
-    $("#conn").title = st.backend ? `くわしく: ${st.backend}` : "";
-    $("#conn").dataset.state = isLan ? "ok" : "local";
+    $("#conn").title = st.backend ? `認識先の設定を開く（いま: ${st.backend}）` : "認識先の設定を開く";
+    $("#conn").dataset.state = (isLan || isLoc) ? "ok" : isDown ? "down" : "idle";
     $("#hdr-hotkey").textContent = friendlyKey(st.hotkey || "ralt") + (st.hotkey_extra ? ` / ${friendlyKey(st.hotkey_extra)}` : "");
     $$(".help-hk").forEach((k) => { k.textContent = friendlyKey(st.hotkey || "ralt"); });
+    const isHold = String(st.hotkey_mode || "").toLowerCase() === "hold"
+      || String(st.hotkey_info || "").includes("長押し");
+    const s2 = $("#hp-step2-text");
+    const s3 = $("#hp-step3-text");
+    if (s2) s2.innerHTML = isHold ? "押している間<br>話す" : "押して離して<br>話す";
+    if (s3) s3.innerHTML = isHold ? "離すと<br>入力" : "もう一度押すと<br>入力";
+    $$(".help-cancel-hk").forEach((k) => { k.textContent = friendlyKey(st.cancel_key || "esc"); });
+
     const cc = $("#cand-count");
     const candCount = typeof st.candidates_count === "number" ? st.candidates_count : (st.candidates || []).length;
     cc.textContent = String(candCount);
@@ -869,7 +957,7 @@
     const pill = $("#ver-btn");
     pill.classList.toggle("has-update", !!st.update);
     $("#ver-pill-text").textContent = st.update ? `${st.version} → ${st.update.version}` : (st.version || "-");
-    pill.title = st.update ? "新しい版があります。押すと「新しい版にする」を開きます" : "押すと「新しい版にする」を開きます（更新を確認できます）";
+    pill.title = st.update ? "新しい版があります。押すと「新しい版」を開きます" : "押すと「新しい版」を開きます（更新を確認できます）";
   }
   async function loadHeader() {
     pollInFlightCount++;
@@ -955,11 +1043,11 @@
     if (s === "未接続") return "つながっていません";
     return s || "準備中";
   }
-  function friendlyBackend(b) {
+  function friendlyBackend(b, stripAi = false) {
     b = b || "";
-    let label = b.startsWith("LAN") ? "サーバー" : b.startsWith("Local") ? "このPC" : b.split(/[+×]/)[0];
+    let label = b.startsWith("LAN") ? "サーバー" : b.startsWith("Local") ? "このパソコン" : b.split(/[+×]/)[0];
     if (b.includes("整えずに")) label += "（AI を待たずに入力）";
-    else if (b.includes("+AI")) label += "＋AI整形";
+    else if (!stripAi && b.includes("+AI")) label += "＋AI整形";
     else if (b.includes("整理")) label += "＋言い直し整理";
     return label;
   }
@@ -980,10 +1068,10 @@
     const n = (v) => Number(v || 0).toLocaleString("ja-JP");
     const saved = s.saved_min >= 60 ? `${Math.floor(s.saved_min / 60)}<small>時間</small>${s.saved_min % 60}<small>分</small>` : `${n(s.saved_min)}<small>分</small>`;
     const tiles = [
-      [`${n(s.chars)}<small>文字</small>`, "声で入力した文字数"],
-      [saved, "節約できた時間（キーボードで打つのと比べて）"],
+      [`${n(s.chars)}<small>文字</small>`, "声で入力した文字"],
+      [saved, "キーボード入力比の節約"],
       [`${n(s.chars_per_min)}<small>文字/分</small>`, "話す速さ"],
-      [`${n(s.active_days)}<small>日</small>`, `使った日数（いま ${n(s.streak)} 日連続）`],
+      [`${n(s.active_days)}<small>日</small>`, `使った日数（連続 ${n(s.streak)} 日）`],
     ];
     row.innerHTML = tiles.map(([v, l]) => `<div class="stat"><div class="stat-v">${v}</div><div class="stat-l">${esc(l)}</div></div>`).join("");
   }
@@ -996,38 +1084,111 @@
     el.addEventListener("compositionend", () => { clearTimeout(tid); fn(); });
   }
 
+  function historyKey(h) {
+    if (!h) return "";
+    return `${h.timestamp || ""}|${h.audio || ""}|${h.raw_text || h.text || ""}`;
+  }
+
+  function clearDetailSelection() {
+    lastDetailSel = "";
+    const btn = $("#btn-quick-dict");
+    if (btn) btn.textContent = "辞書に登録";
+  }
+
+  function setDetailEmpty(empty) {
+    $("#detail-raw").disabled = empty;
+    $("#detail-final").disabled = empty;
+    $("#btn-copy").disabled = empty;
+    $("#btn-quick-dict").disabled = empty;
+    $("#btn-learn-manual").disabled = empty;
+    if (empty) {
+      $("#detail-meta").textContent = "履歴を選んでください";
+      $("#detail-raw").value = "";
+      $("#detail-final").value = "";
+      $("#btn-play-sel").disabled = true;
+      $("#btn-retry-sel").disabled = true;
+      clearDetailSelection();
+    }
+  }
+
   function renderHistory() {
     const q = ($("#hist-search").value || "").trim().toLowerCase();
     const list = $("#hist-list");
+    const hadFocus = list.contains(document.activeElement);
     const entries = state.history || [];
+    if (selectedKey) {
+      selectedIdx = entries.findIndex((h) => historyKey(h) === selectedKey);
+    } else if (selectedIdx >= entries.length) {
+      selectedIdx = -1;
+    }
+
     const filtered = entries.map((h, i) => ({ ...h, _idx: i }))
       .filter((h) => !q || h.text.toLowerCase().includes(q) || h.raw_text.toLowerCase().includes(q));
-    if (selectedIdx >= entries.length) selectedIdx = -1;
     if (!filtered.length) {
-      list.innerHTML = '<div class="empty">認識履歴はまだありません</div>';
+      list.innerHTML = `<div class="empty">${q ? `「${esc(q)}」は見つかりません` : "認識履歴はまだありません"}</div>`;
+      selectedIdx = -1;
+      selectedKey = "";
+      detailDirty = false;
+      setDetailEmpty(true);
       syncPlayButtons();
       return;
     }
+
+    const visibleMatch = filtered.some((h) => h._idx === selectedIdx);
+    if (!visibleMatch && !(detailDirty && selectedIdx >= 0)) {
+      selectedIdx = filtered[0]._idx;
+      selectedKey = historyKey(entries[selectedIdx]);
+      detailDirty = false;
+    }
+
     const frag = document.createDocumentFragment();
     for (const h of filtered) {
+      const isSel = h._idx === selectedIdx;
+      const isAi = !h.failed && String(h.backend || "").includes("+AI");
       const div = document.createElement("div");
-      div.className = "hist-item" + (h._idx === selectedIdx ? " selected" : "");
+      div.className = "hist-item" + (isSel ? " selected" : "") + (h.failed ? " is-failed" : "");
       div.dataset.idx = String(h._idx);
+      div.setAttribute("role", "option");
+      div.setAttribute("aria-selected", String(isSel));
+      div.tabIndex = isSel ? 0 : -1;
       div.innerHTML = `
         <div class="hist-meta">
-          ${h.has_audio ? `<button type="button" class="play-btn" data-audio="${esc(h.audio)}" title="録音を聞く">▶</button>` : ""}
+          ${h.has_audio ? `<button type="button" class="play-btn" data-audio="${esc(h.audio)}" title="録音を聞く" aria-label="録音を聞く">▶</button>` : ""}
           <span>${esc(h.timestamp)}</span>
-          ${h.failed ? "" : `<span class="tag" title="${esc(h.backend)}">${esc(friendlyBackend(h.backend))} · ${secs(h.elapsed_ms)}</span>`}
+          ${isAi ? '<span class="tag ai" title="AI で整えました">AI</span>' : ""}
+          ${h.failed ? "" : `<span class="tag" title="${esc(h.backend)}">${esc(friendlyBackend(h.backend, true))} · ${secs(h.elapsed_ms)}</span>`}
         </div>
         ${h.failed
-          ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? '<button type="button" class="btn sm retry-btn">再試行</button>' : ""}</div>`
+          ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? '<button type="button" class="btn sm retry-btn">もう一度文字にする</button>' : ""}</div>`
           : `<div class="hist-text">${esc(h.text)}</div>`}`;
       frag.appendChild(div);
     }
     list.replaceChildren(frag);
-    if (selectedIdx === -1 && filtered.length) selectHistory(filtered[0]._idx);
+    if (selectedIdx >= 0) {
+      syncDetailPanel(entries[selectedIdx]);
+    }
     syncPlayButtons();
+    if (hadFocus) {
+      list.querySelector(".hist-item.selected")?.focus({ preventScroll: true });
+    }
   }
+
+  function syncDetailPanel(h) {
+    if (!h) {
+      setDetailEmpty(true);
+      return;
+    }
+    setDetailEmpty(false);
+    $("#detail-meta").textContent = h.failed ? h.timestamp : `${h.timestamp} · ${friendlyBackend(h.backend)}（${secs(h.elapsed_ms)}）`;
+    $("#btn-retry-sel").disabled = !h.has_audio;
+    if (!detailDirty) {
+      $("#detail-raw").value = h.raw_text || h.text;
+      if (document.activeElement !== $("#detail-final")) {
+        $("#detail-final").value = h.text;
+      }
+    }
+  }
+
   $("#hist-list").addEventListener("click", (ev) => {
     const pb = ev.target.closest(".play-btn");
     if (pb) { ev.stopPropagation(); togglePlay(pb.dataset.audio || ""); return; }
@@ -1046,6 +1207,31 @@
     if (ev.target.closest(".play-btn, .retry-btn")) { ev.stopPropagation(); return; }
     const item = ev.target.closest(".hist-item");
     if (item && item.dataset.idx != null) { selectHistory(Number(item.dataset.idx)); copyCurrent(); }
+  });
+  $("#hist-list").addEventListener("keydown", (ev) => {
+    if (ev.target.closest("button")) return;
+    const items = $$("#hist-list .hist-item");
+    if (!items.length) return;
+    const cur = ev.target.closest(".hist-item") || $("#hist-list .hist-item.selected");
+    const pos = Math.max(0, items.indexOf(cur));
+    let nextPos = null;
+    if (ev.key === "ArrowDown") nextPos = Math.min(items.length - 1, pos + 1);
+    else if (ev.key === "ArrowUp") nextPos = Math.max(0, pos - 1);
+    else if (ev.key === "Home") nextPos = 0;
+    else if (ev.key === "End") nextPos = items.length - 1;
+    else if (ev.key === "Enter" && !ev.isComposing) {
+      ev.preventDefault();
+      copyCurrent();
+      return;
+    }
+    if (nextPos !== null) {
+      ev.preventDefault();
+      const nextEl = items[nextPos];
+      if (nextEl && nextEl.dataset.idx != null) {
+        selectHistory(Number(nextEl.dataset.idx));
+        nextEl.focus({ preventScroll: false });
+      }
+    }
   });
 
   // ---- 録音を聞く（録音は音が小さいので、聞きやすい大きさに上げて再生する） ----
@@ -1089,6 +1275,7 @@
       const on = b.dataset.audio === now;
       b.textContent = on ? "■" : "▶";
       b.classList.toggle("playing", on);
+      b.setAttribute("aria-label", on ? "再生を止める" : "録音を聞く");
     });
     const sel = state.history[selectedIdx];
     const btn = $("#btn-play-sel");
@@ -1099,44 +1286,82 @@
   }
 
   function selectHistory(idx) {
-    selectedIdx = idx;
     const h = state.history[idx];
     if (!h) return;
+    selectedIdx = idx;
+    selectedKey = historyKey(h);
+    detailDirty = false;
+    clearDetailSelection();
+    setDetailEmpty(false);
     $("#detail-meta").textContent = h.failed ? h.timestamp : `${h.timestamp} · ${friendlyBackend(h.backend)}（${secs(h.elapsed_ms)}）`;
     $("#detail-raw").value = h.raw_text || h.text;
     $("#detail-final").value = h.text;
     $("#btn-retry-sel").disabled = !h.has_audio;
     syncPlayButtons();
     const list = $("#hist-list");
-    list.querySelector(".hist-item.selected")?.classList.remove("selected");
-    list.querySelector(`.hist-item[data-idx="${idx}"]`)?.classList.add("selected");
+    const prev = list.querySelector(".hist-item.selected");
+    if (prev) {
+      prev.classList.remove("selected");
+      prev.setAttribute("aria-selected", "false");
+      prev.tabIndex = -1;
+    }
+    const next = list.querySelector(`.hist-item[data-idx="${idx}"]`);
+    if (next) {
+      next.classList.add("selected");
+      next.setAttribute("aria-selected", "true");
+      next.tabIndex = 0;
+    }
   }
+
+  function captureDetailSelection(el) {
+    const raw = el.value.substring(el.selectionStart || 0, el.selectionEnd || 0).replace(/\s+/g, " ").trim();
+    if (raw && raw.length <= 30) {
+      lastDetailSel = raw;
+      const short = raw.length > 10 ? raw.slice(0, 10) + "…" : raw;
+      $("#btn-quick-dict").textContent = `「${short}」を辞書に登録`;
+    } else if (!raw) {
+      clearDetailSelection();
+    }
+  }
+  for (const id of ["#detail-raw", "#detail-final"]) {
+    const el = $(id);
+    el.addEventListener("select", () => captureDetailSelection(el));
+    el.addEventListener("mouseup", () => captureDetailSelection(el));
+    el.addEventListener("keyup", () => captureDetailSelection(el));
+  }
+  $("#detail-final").addEventListener("input", () => {
+    if (selectedIdx >= 0) detailDirty = true;
+  });
 
   async function retryEntry(h) {
     if (!h || !h.has_audio) return toast("この履歴の音声は残っていません", "err");
-    await api("/api/retry", { timestamp: h.timestamp, audio: h.audio });
-    toast("もう一度文字にしています…（できたらコピーします）");
-    setTimeout(loadState, 1500);
-    setTimeout(loadState, 4000);
+    try {
+      await api("/api/retry", { timestamp: h.timestamp, audio: h.audio });
+      toast("もう一度文字にしています…（できたらコピーします）");
+      setTimeout(loadState, 1500);
+      setTimeout(loadState, 4000);
+    } catch (e) { toast(e.message, "err"); }
   }
 
   async function copyCurrent() {
     const txt = $("#detail-final").value;
     if (!txt) return;
-    await api("/api/copy", { text: txt });
-    toast("クリップボードにコピーしました");
+    try {
+      await api("/api/copy", { text: txt });
+      toast("コピーしました");
+    } catch (e) { toast(e.message, "err"); }
   }
 
   bindDebouncedSearch($("#hist-search"), renderHistory, 120);
-  $("#btn-refresh").addEventListener("click", () => loadState(true).then(() => toast("更新しました")));
+  $("#btn-refresh").addEventListener("click", () => loadState(true).then(() => toast("読み直しました")));
   $("#btn-revert-ai").addEventListener("click", async () => {
     try {
       await api("/api/revert_last_ai", {});
-      toast("直前の AI 整形を原文に差し戻しました");
+      toast("元の文に戻しました");
       loadState();
     } catch (e) { toast(e.message, "err"); }
   });
-  $("#btn-cand-refresh").addEventListener("click", () => loadState(true).then(() => toast("更新しました")));
+  $("#btn-cand-refresh").addEventListener("click", () => loadState(true).then(() => toast("読み直しました")));
   $("#btn-copy").addEventListener("click", copyCurrent);
   $("#btn-play-sel").addEventListener("click", () => { const h = state.history[selectedIdx]; if (h) togglePlay(h.audio); });
   $("#btn-retry-sel").addEventListener("click", () => retryEntry(state.history[selectedIdx]));
@@ -1144,12 +1369,17 @@
   // Quick dictionary modal
   const qm = $("#quick-modal");
   $("#btn-quick-dict").addEventListener("click", () => {
-    const rawEl = $("#detail-raw");
-    const sel = rawEl.value.substring(rawEl.selectionStart, rawEl.selectionEnd).trim();
-    $("#qm-src").value = sel || rawEl.value.trim().slice(0, 20);
+    if (selectedIdx < 0) return;
+    $("#qm-src").value = lastDetailSel;
     $("#qm-dst").value = "";
     qm.showModal();
     setTimeout(() => ($("#qm-src").value ? $("#qm-dst") : $("#qm-src")).focus(), 40);
+  });
+  $("#qm-src").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("#qm-dst").focus(); }
+  });
+  $("#qm-dst").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("#qm-ok").click(); }
   });
   $("#qm-cancel").addEventListener("click", () => qm.close());
   $("#qm-ok").addEventListener("click", async () => {
@@ -1170,10 +1400,11 @@
     try {
       const r = await api("/api/learn_manual", { before: h.text, after });
       if (r.added > 0) {
+        detailDirty = false;
         toast(`学習候補に追加しました (${r.added}件)`);
         loadState();
       } else {
-        toast("差分が見つかりませんでした（誤認識語を直してから押してください）", "err");
+        toast("直した所が見つかりません。「入力した文」を直してから押してください", "err");
       }
     } catch (e) { toast(e.message, "err"); }
   });
@@ -1208,12 +1439,21 @@
     }
   }
 
+  function highlightDiff(text, needle, cls) {
+    const src = String(text || "");
+    const ndl = String(needle || "");
+    if (!ndl) return esc(src);
+    const idx = src.indexOf(ndl);
+    if (idx < 0) return esc(src);
+    return `${esc(src.slice(0, idx))}<mark class="${cls}">${esc(ndl)}</mark>${esc(src.slice(idx + ndl.length))}`;
+  }
+
   function renderCandidates() {
     renderDismissed();
     const box = $("#cand-list");
     box.innerHTML = "";
     if (!state.candidates.length) {
-      box.innerHTML = '<div class="empty">学習候補はありません（貼り付け後に手で直すと自動でここに出ます）</div>';
+      box.innerHTML = '<div class="empty">学習候補はありません<br><span class="muted meta-sm">貼り付け後に直した語句が自動で出ます。認識履歴で「直した所を学習」からも追加できます。</span></div>';
       return;
     }
     for (const c of state.candidates) {
@@ -1227,54 +1467,95 @@
             <span class="dst">${esc(c.dst)}</span>
             <span class="tag">${Number(c.count) || 0}回</span>
           </div>
-          ${c.example_before ? `<div class="cand-ex">${esc(c.example_before)} → ${esc(c.example_after)}</div>` : ""}
+          ${c.example_before ? `<div class="cand-ex">${highlightDiff(c.example_before, c.src, "hl-src")} → ${highlightDiff(c.example_after, c.dst, "hl-dst")}</div>` : ""}
         </div>
         <div class="btn-row">
           <button type="button" class="btn primary sm" data-act="ok">辞書に登録</button>
           <button type="button" class="btn sm" data-act="later">あとで</button>
-          <button type="button" class="btn sm" data-act="no" title="この候補を消します（同じ直しをまたしたら、もう一度出します。自動では登録しません）" aria-label="この候補を消す">×</button>
+          <button type="button" class="icon-x" data-act="no" title="この候補を消します（同じ直しをまたしたら、もう一度出します）" aria-label="この候補を消す">×</button>
         </div>`;
       card.querySelector('[data-act="ok"]').addEventListener("click", async () => {
-        await api("/api/candidates/approve", { src: c.src, dst: c.dst });
-        toast(`辞書に登録しました: ${c.src} → ${c.dst}`);
-        loadState();
+        try {
+          await api("/api/candidates/approve", { src: c.src, dst: c.dst });
+          toast(`辞書に登録しました: ${c.src} → ${c.dst}`);
+          loadState();
+        } catch (e) { toast(e.message, "err"); }
       });
       card.querySelector('[data-act="later"]').addEventListener("click", () => {
         card.remove();
+        if (!box.querySelector(".cand-card")) {
+          box.innerHTML = '<div class="empty">いま表示中の候補はありません（再読み込みでまた確認できます）</div>';
+        }
         toast("あとで、もう一度出します");
       });
       card.querySelector('[data-act="no"]').addEventListener("click", async () => {
-        await api("/api/candidates/reject", { src: c.src, dst: c.dst });
-        loadState();
-        toastAction(`候補から消しました: ${c.src} → ${c.dst}`, "元に戻す", async () => {
-          try {
-            await api("/api/candidates/restore", c);
-            toast(`元に戻しました: ${c.src} → ${c.dst}`);
-            loadState();
-          } catch (e) {
-            toast(e.message, "err");
-          }
-        });
+        try {
+          await api("/api/candidates/reject", { src: c.src, dst: c.dst });
+          loadState();
+          toastAction(`候補から消しました: ${c.src} → ${c.dst}`, "元に戻す", async () => {
+            try {
+              await api("/api/candidates/restore", c);
+              toast(`元に戻しました: ${c.src} → ${c.dst}`);
+              loadState();
+            } catch (e) {
+              toast(e.message, "err");
+            }
+          });
+        } catch (e) { toast(e.message, "err"); }
       });
       box.appendChild(card);
     }
   }
 
   // ---- Dictionary ----
-  $$("[data-dtab]").forEach((b) => {
-    b.addEventListener("click", () => {
-      $$("[data-dtab]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-      for (const k of ["rep", "snip", "fil"]) { const el = $(`#dtab-${k}`); if (el) el.hidden = k !== b.dataset.dtab; }
+  function updateDictCounts() {
+    const groups = new Set([...Object.values(dictData.replacements || {}), ...(dictData.hotwords || [])]);
+    const rc = $("#dict-count-rep");
+    const sc = $("#dict-count-snip");
+    const fc = $("#dict-count-fil");
+    if (rc) rc.textContent = String(groups.size);
+    if (sc) sc.textContent = String(Object.keys(dictData.snippets || {}).length);
+    if (fc) fc.textContent = String((dictData.fillers || []).length);
+  }
+
+  function initDictGuideState() {
+    const box = $("#dict-guide-box");
+    if (!box || box.dataset.inited) return;
+    box.dataset.inited = "1";
+    let saved = null;
+    try { saved = localStorage.getItem("onseiman.dictGuideOpen"); } catch {}
+    if (saved === "1" || saved === "0") {
+      box.open = saved === "1";
+    } else {
+      const count = Object.keys(dictData.replacements || {}).length + (dictData.hotwords || []).length;
+      box.open = count === 0;
+    }
+    box.addEventListener("toggle", () => {
+      try { localStorage.setItem("onseiman.dictGuideOpen", box.open ? "1" : "0"); } catch {}
     });
-  });
+  }
 
   async function loadDict() {
-    dictData = await api("/api/dict");
-    renderDict();
+    try {
+      dictData = await api("/api/dict");
+      renderDict();
+      initDictGuideState();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  function sizeSrcInput(inp, text) {
+    let ch = 0;
+    for (const c of String(text || "")) {
+      ch += /[\u0020-\u007e]/.test(c) ? 1.05 : 1.95;
+    }
+    inp.style.width = `${Math.max(3.2, Math.ceil(ch * 10) / 10 + 0.8)}ch`;
   }
 
   // 置き換えは「正しい言葉」ごとにまとめて表示する。どこを直しても、少し待つと自動で保存する
   function renderReplacements() {
+    updateDictCounts();
     const list = $("#rep-list");
     const q = ($("#rep-filter").value || "").trim().toLowerCase();
     // 並び順: 新しく登録した言葉が上（登録すると優先語の末尾に入るので、優先語の順をあとに数える）
@@ -1286,15 +1567,15 @@
     const groups = new Map();
     for (const dst of srcs.keys()) groups.set(dst, srcs.get(dst));
     for (const w of dictData.hotwords || []) {
-      const list = srcs.get(w) || [];
+      const wlist = srcs.get(w) || [];
       groups.delete(w);
-      groups.set(w, list);
+      groups.set(w, wlist);
     }
     list.innerHTML = "";
     const keys = [...groups.keys()].reverse().filter((dst) => !q || dst.toLowerCase().includes(q)
       || groups.get(dst).some((s) => s.toLowerCase().includes(q)));
     if (!keys.length) {
-      list.innerHTML = `<div class="empty">${q ? "見つかりません" : "まだ登録がありません"}</div>`;
+      list.innerHTML = `<div class="empty">${q ? `「${esc(q)}」は見つかりません` : "まだ登録がありません"}</div>`;
       return;
     }
     const frag = document.createDocumentFragment();
@@ -1302,17 +1583,20 @@
       const row = document.createElement("div");
       row.className = "rep-row";
       row.innerHTML = `
-        <input class="rep-dst" value="${esc(dst)}" title="ここを書き換えると、まとめて直ります">
+        <input class="rep-dst" value="${esc(dst)}" title="ここを書き換えると、まとめて直ります" aria-label="正しい言葉">
         <div class="rep-srcs"></div>
-        <button type="button" class="icon-x" title="この行を全部消す">×</button>`;
+        <button type="button" class="icon-x" title="この行を全部消す" aria-label="この行を削除">×</button>`;
       const srcBox = row.querySelector(".rep-srcs");
       for (const src of groups.get(dst)) {
         const chip = document.createElement("span");
         chip.className = "src-chip";
-        chip.innerHTML = `<span class="src-text" contenteditable="plaintext-only" spellcheck="false" title="クリックで直せます">${esc(src)}</span><button type="button" title="消す">×</button>`;
+        chip.innerHTML = `<input type="text" class="src-text" spellcheck="false" title="クリックで直せます" aria-label="聞き間違えた言い方を編集"><button type="button" title="消す" aria-label="${esc(src)} を消す">×</button>`;
         const txt = chip.querySelector(".src-text");
+        txt.value = src;
+        sizeSrcInput(txt, src);
+        txt.addEventListener("input", () => sizeSrcInput(txt, txt.value));
         const commitSrc = () => {
-          const v = txt.textContent.trim();
+          const v = txt.value.trim();
           if (v === src) return;
           delete dictData.replacements[src];
           if (v) dictData.replacements[v] = dst;
@@ -1320,8 +1604,8 @@
         };
         txt.addEventListener("blur", commitSrc);
         txt.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") { e.preventDefault(); txt.blur(); }
-          if (e.key === "Escape") { txt.textContent = src; txt.blur(); }
+          if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); txt.blur(); }
+          if (e.key === "Escape") { txt.value = src; sizeSrcInput(txt, src); txt.blur(); }
         });
         chip.querySelector("button").addEventListener("click", () => {
           delete dictData.replacements[src];
@@ -1333,7 +1617,7 @@
       add.className = "src-add";
       add.placeholder = "＋ 言い方を追加";
       add.addEventListener("keydown", async (e) => {
-        if (e.key !== "Enter") return;
+        if (e.key !== "Enter" || e.isComposing) return;
         const v = add.value.trim();
         if (!v || !(await okToReplace(v, dst))) return;
         add.value = "";
@@ -1358,13 +1642,18 @@
       };
       dstIn.addEventListener("blur", commitDst);
       dstIn.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") dstIn.blur();
+        if (e.key === "Enter" && !e.isComposing) dstIn.blur();
         if (e.key === "Escape") { dstIn.value = dst; dstIn.blur(); }
       });
       row.querySelector(".icon-x").addEventListener("click", () => {
+        const prev = structuredClone(dictData);
         for (const s of groups.get(dst)) delete dictData.replacements[s];
         dictData.hotwords = (dictData.hotwords || []).filter((w) => w !== dst);
         changed(false, "rep");
+        toastAction(`「${dst}」を消しました`, "元に戻す", () => {
+          dictData = prev;
+          changed(false, "rep");
+        });
       });
       frag.appendChild(row);
     }
@@ -1380,8 +1669,9 @@
       "登録する", "やめる");
   }
 
-  let saveTimer = null;
+  let dictSaveStateTimer = null;
   function renderFillerChips() {
+    updateDictCounts();
     renderChips("#fil-chips", dictData.fillers, (w) => {
       dictData.fillers = dictData.fillers.filter((x) => x !== w);
       changed(false, "fil");
@@ -1403,12 +1693,16 @@
       const row = [...$$(".rep-row")].find((r) => r.querySelector(".rep-dst").value === focusDst);
       row?.querySelector(".src-add")?.focus();
     }
-    $("#dict-save-state").textContent = "保存しています…";
+    clearTimeout(dictSaveStateTimer);
+    const st = $("#dict-save-state");
+    st.classList.remove("err-text");
+    st.textContent = "保存しています…";
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveDict, 600);
   }
 
   async function saveDict() {
+    const st = $("#dict-save-state");
     try {
       await api("/api/dict", {
         replacements: dictData.replacements,
@@ -1416,15 +1710,21 @@
         hotwords: dictData.hotwords,
         fillers: dictData.fillers,
       });
-      $("#dict-save-state").textContent = "✓ 保存しました";
+      st.classList.remove("err-text");
+      const msg = "✓ 保存しました";
+      st.textContent = msg;
+      clearTimeout(dictSaveStateTimer);
+      dictSaveStateTimer = setTimeout(() => { if (st.textContent === msg) st.textContent = ""; }, 2500);
     } catch (e) {
-      $("#dict-save-state").textContent = "";
+      st.textContent = "保存できませんでした";
+      st.classList.add("err-text");
       toast(e.message, "err");
     }
   }
 
   // 定型文: 合言葉だけを言うと、登録した文を入れる
   function renderSnippets() {
+    updateDictCounts();
     const list = $("#snip-list");
     list.innerHTML = "";
     const entries = Object.entries(dictData.snippets || {});
@@ -1435,9 +1735,9 @@
     for (const [key, body] of entries) {
       const row = document.createElement("div");
       row.className = "snip-row";
-      row.innerHTML = `<input class="rep-dst snip-k" title="合言葉"><span class="muted">→</span>
-        <textarea class="inp snip-b" rows="1" title="入れる文"></textarea>
-        <button type="button" class="icon-x" title="消す">×</button>`;
+      row.innerHTML = `<input class="rep-dst snip-k" title="合言葉" aria-label="合言葉"><span class="muted">→</span>
+        <textarea class="inp snip-b" rows="1" title="入れる文" aria-label="入れる文"></textarea>
+        <button type="button" class="icon-x" title="消す" aria-label="${esc(key)} を消す">×</button>`;
       const k = row.querySelector(".snip-k");
       const b = row.querySelector(".snip-b");
       k.value = key;
@@ -1459,8 +1759,13 @@
       b.addEventListener("blur", commit);
       k.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) k.blur(); });
       row.querySelector(".icon-x").addEventListener("click", () => {
+        const prev = structuredClone(dictData);
         delete dictData.snippets[key];
         changed(false, "snip");
+        toastAction(`定型文「${key}」を消しました`, "元に戻す", () => {
+          dictData = prev;
+          changed(false, "snip");
+        });
       });
       list.appendChild(row);
     }
@@ -1480,7 +1785,7 @@
     for (const w of arr || []) {
       const span = document.createElement("span");
       span.className = "chip";
-      span.innerHTML = `${esc(w)} <button type="button" title="削除">×</button>`;
+      span.innerHTML = `${esc(w)} <button type="button" title="削除" aria-label="${esc(w)} を削除">×</button>`;
       span.querySelector("button").addEventListener("click", () => onRemove(w));
       box.appendChild(span);
     }
@@ -1513,9 +1818,19 @@
     $("#fil-in").value = "";
     changed(false, "fil");
   });
-  $("#btn-fil-reset").addEventListener("click", () => {
+  $("#btn-fil-reset").addEventListener("click", async () => {
+    const ok = await askConfirm(
+      "言いよどみを初期一覧に戻します",
+      "いま登録されている「言いよどみ」を初期の一覧に戻します。\nよろしいですか？",
+      "戻す", "やめる");
+    if (!ok) return;
+    const prev = structuredClone(dictData);
     dictData.fillers = [...(dictData.default_fillers || [])];
     changed(false, "fil");
+    toastAction("言いよどみを初期一覧に戻しました", "元に戻す", () => {
+      dictData = prev;
+      changed(false, "fil");
+    });
   });
   $("#btn-snip-add").addEventListener("click", () => {
     const k = $("#snip-key").value.trim();
@@ -1538,21 +1853,37 @@
 
   function updatePreview() {
     const sample = $("#rep-test-in").value;
-    if (!sample) { $("#rep-test-out").textContent = "（結果）"; return; }
+    const outEl = $("#rep-test-out");
+    if (!sample) {
+      outEl.textContent = "（結果）";
+      outEl.classList.add("is-empty");
+      return;
+    }
     let out = sample;
     const entries = Object.entries(dictData.replacements || {}).sort((a, b) => b[0].length - a[0].length);
     for (const [src, dst] of entries) {
       out = out.split(src).join(dst);
     }
-    $("#rep-test-out").textContent = out;
+    outEl.textContent = out;
+    outEl.classList.remove("is-empty");
   }
 
-
-
   // ---- Settings ----
+  var settingsLoaded = false;
+  var settingsLoading = false;
+  function syncSettingsDeps() {
+    const isHold = ($('input[name="hotkey_mode"]:checked') || {}).value === "hold";
+    $("#double-tap-row").hidden = !isHold;
+    $("#set-auto-stop").disabled = isHold;
+    $("#auto-stop-note").hidden = !isHold;
+    $("#silence-sec-row").hidden = isHold || !$("#set-auto-stop").checked;
+    $("#overlay-sub-fields").hidden = !$("#set-overlay").checked;
+    $("#auto-learn-row").hidden = !$("#set-learn-edits").checked;
+  }
+
   async function loadSettings() {
     settingsLoading = true;
-    try { await loadSettingsInner(); } finally { settingsLoading = false; }
+    try { await loadSettingsInner(); } catch (e) { toast(e.message, "err"); } finally { settingsLoading = false; }
   }
   async function loadSettingsInner() {
     const s = await api("/api/settings");
@@ -1564,7 +1895,6 @@
     $("#btn-clr-ai").hidden = !currentAiHotkey;
     $$('input[name="hotkey_mode"]').forEach((r) => { r.checked = r.value === s.hotkey_mode; });
     $("#set-double-tap").checked = s.double_tap_handsfree !== false;
-    $("#double-tap-row").hidden = s.hotkey_mode !== "hold";
     $("#set-auto-stop").checked = !!s.auto_stop_on_silence;
     $("#set-silence-sec").value = s.silence_stop_sec;
     $("#set-cancel-key").value = s.cancel_key;
@@ -1628,6 +1958,8 @@
     });
     $("#set-llm-key").value = "";
     renderLlmFields();
+    syncSettingsDeps();
+    settingsLoaded = true;
   }
 
   // ---- AI で整える ----
@@ -1747,14 +2079,14 @@
       opt.textContent = meta.aiAvailable
         ? `${meta.aiName} の AI（Ollama）を使う（おすすめ）`
         : (meta.place === "server" && meta.target)
-          ? `${meta.name}（認識サーバー）の AI を使う（おすすめ）`
-          : "認識サーバーの AI を使う（Mac 等・おすすめ）";
+          ? `${meta.name}（サーバー）の AI を使う（おすすめ）`
+          : "サーバーの AI を使う（Mac 等・おすすめ）";
     }
     const el = $("#llm-server-status");
     if (el) {
       el.classList.remove("ok-text", "err-text");
       if (meta.place !== "server" || !meta.target) {
-        el.textContent = "先に「声を文字にする場所」で「別のパソコン」を設定してください";
+        el.textContent = "先に「声を文字にする場所」で「別のパソコン（サーバー）」を設定してください";
         el.classList.add("err-text");
       } else if (meta.aiAvailable) {
         el.textContent = `✓ ${meta.aiName} の AI（${meta.aiModel || "設定済み"}）を使えます`;
@@ -1773,7 +2105,7 @@
     const isChatgpt = p === "chatgpt";
     const isServer = p === "server";
     $("#llm-intro").textContent = isServer
-      ? "話した文を、認識役のパソコン（Mac 等）のサーバー内部にある AI で整えます。音声も文字も外部の会社に送られず、Ollama の外部公開も不要です。"
+      ? "話した文を、サーバー（Mac 等）の内部にある AI で整えます。音声も文字も外部の会社に送られず、Ollama の外部公開も不要です。"
       : "話した文を外部の AI サーバーに送って、句読点や誤変換・言い直しを整えます。送るのは文字だけで、音声は送りません。";
     $("#llm-fields").hidden = !p;
     $("#llm-server-row").hidden = !isServer;
@@ -1896,89 +2228,117 @@
     } finally { btn.disabled = false; }
   });
 
-  $("#btn-cap-hk").addEventListener("click", async () => {
-    await api("/api/capture_hotkey", {});
-    toast("割り当てたいキー／マウスボタンを押してください（Escで中止）");
-    setTimeout(loadSettings, 2500);
-  });
-  // 次に押したキーが設定されるまで、少しのあいだ設定を読み直す（押すのが遅くても表示が追いつくように）
+  // 次に押したキーが設定されるまで待つ
   async function waitForKeyChange(field, before) {
     for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      const s = await api("/api/state?header_only=1");
-      if ((s[field] || "") !== (before || "")) { loadSettings(); loadHeader(); return; }
+      await sleep(500);
+      try {
+        const s = await api("/api/state?header_only=1");
+        if ((s[field] || "") !== (before || "")) {
+          await loadSettings();
+          await loadHeader();
+          return true;
+        }
+      } catch {}
     }
-    loadSettings();
-  }
-  $("#btn-cap-hk2").addEventListener("click", async () => {
-    const before = (await api("/api/state?header_only=1")).hotkey_extra;
-    await api("/api/capture_extra_hotkey", {});
-    toast("もう 1 つの録音キーにしたいキーか、マウスのボタンを押してください（Escで中止）");
-    waitForKeyChange("hotkey_extra", before);
-  });
-  $("#btn-clr-hk2").addEventListener("click", async () => {
-    await api("/api/clear_extra_hotkey", {});
-    toast("もう 1 つの録音キーを外しました");
-    loadSettings();
-    loadHeader();
-  });
-  $("#btn-cap-ai").addEventListener("click", async () => {
-    const before = currentAiHotkey;
-    await api("/api/capture_ai_hotkey", {});
-    toast("10 秒以内に割り当てたいキーを押してください（Esc で中止）");
-    waitForKeyChange("ai_hotkey", before);
-  });
-  $("#btn-clr-ai").addEventListener("click", async () => {
-    await api("/api/clear_ai_hotkey", {});
-    currentAiHotkey = "";
-    toast("AI 整形キーを外しました");
     await loadSettings();
-    updateManualAiKeyVisibility();
+    return false;
+  }
+
+  async function captureKey(btn, apiPath, field, promptMsg, beforeOverride = null) {
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("is-capturing");
+    btn.textContent = "キーを押してください…";
+    try {
+      let before = beforeOverride;
+      if (before === null) {
+        const s = await api("/api/state?header_only=1");
+        before = s[field] || "";
+      }
+      await api(apiPath, {});
+      toast(promptMsg);
+      await waitForKeyChange(field, before);
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.textContent = origLabel;
+      btn.disabled = false;
+      btn.classList.remove("is-capturing");
+    }
+  }
+
+  $("#btn-cap-hk").addEventListener("click", () => captureKey(
+    $("#btn-cap-hk"), "/api/capture_hotkey", "hotkey",
+    "割り当てたいキー／マウスボタンを押してください（Esc で中止）"));
+  $("#btn-cap-hk2").addEventListener("click", () => captureKey(
+    $("#btn-cap-hk2"), "/api/capture_extra_hotkey", "hotkey_extra",
+    "もう 1 つの録音キーにしたいキー／マウスボタンを押してください（Esc で中止）"));
+  $("#btn-clr-hk2").addEventListener("click", async () => {
+    try {
+      await api("/api/clear_extra_hotkey", {});
+      toast("もう 1 つの録音キーを外しました");
+      loadSettings();
+      loadHeader();
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("#btn-cap-ai").addEventListener("click", () => captureKey(
+    $("#btn-cap-ai"), "/api/capture_ai_hotkey", "ai_hotkey",
+    "10 秒以内に割り当てたいキーを押してください（Esc で中止）", currentAiHotkey));
+  $("#btn-clr-ai").addEventListener("click", async () => {
+    try {
+      await api("/api/clear_ai_hotkey", {});
+      currentAiHotkey = "";
+      toast("AI 整形キーを外しました");
+      await loadSettings();
+      updateManualAiKeyVisibility();
+    } catch (e) { toast(e.message, "err"); }
   });
 
   async function saveSettings(quiet = false, extra = {}) {
+    if (!settingsLoaded) return;
     const modeEl = $('input[name="hotkey_mode"]:checked');
     await api("/api/settings", {
-        hotkey_mode: modeEl ? modeEl.value : "toggle",
-        double_tap_handsfree: $("#set-double-tap").checked,
-        mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
-        retention_policy: $("#set-retention").value || "forever",
-        privacy_guard: $("#set-privacy-guard").checked,
-        auto_stop_on_silence: $("#set-auto-stop").checked,
-        silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
-        cancel_key: $("#set-cancel-key").value.trim(),
-        max_duration_sec: parseInt($("#set-max-sec").value || "120", 10),
-        microphone: $("#set-mic").value,
-        startup_enabled: $("#set-startup").checked,
-        strip_trailing_period: $("#set-strip-period").checked,
-        remove_fillers: $("#set-fillers").checked,
-        undo_voice_command: $("#set-undo-cmd").checked,
-        keep_mic_open: $("#set-keep-mic").checked,
-        overlay_pinned: $("#set-overlay-pin").checked,
-        mute_other_audio: $("#set-mute-other").checked,
-        overlay_place: ($('input[name="overlay_place"]:checked') || {}).value || "bottom",
-        learn_from_edits: $("#set-learn-edits").checked,
-        auto_learn_after_count: parseInt($("#set-auto-learn").value || "2", 10),
-        restore_clipboard: $("#set-restore-cb").checked,
-        beep_enabled: $("#set-beep").checked,
-        show_overlay: $("#set-overlay").checked,
-        server_urls: $("#set-servers").value,
-        server_names: Object.fromEntries(serverLines().filter((u) => serverNames[u]).map((u) => [u, serverNames[u]])),
-        preferred_server: serverLines().includes(preferredServer) ? preferredServer : "",
-        recognition_place: ($('input[name="rec_place"]:checked') || {}).value || "local",
-        local_model: ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0",
-        local_fallback: $("#set-local-fb").checked,
-        dict_share: dictShareValue(),
-        dict_share_name: $("#set-dict-name").value.trim() || "shared",
-        llm_provider: $("#set-llm-provider").value,
-        llm_auto_refine: $("#set-llm-auto").checked,
-        llm_protect_terms: $("#set-llm-protect").checked,
-        use_left_context: $("#set-left-context").checked,
-        llm_refine_mode: ($('input[name="llm_refine_mode"]:checked') || {}).value || "restructure",
-        llm_model: $("#set-llm-model").value.trim(),
-        llm_api_key: $("#set-llm-key").value.trim(),
-        ...extra,
-      });
+      hotkey_mode: modeEl ? modeEl.value : "toggle",
+      double_tap_handsfree: $("#set-double-tap").checked,
+      mic_gain_db: parseFloat($("#set-mic-gain").value || "0"),
+      retention_policy: $("#set-retention").value || "forever",
+      privacy_guard: $("#set-privacy-guard").checked,
+      auto_stop_on_silence: $("#set-auto-stop").checked,
+      silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
+      cancel_key: $("#set-cancel-key").value.trim(),
+      max_duration_sec: parseInt($("#set-max-sec").value || "120", 10),
+      microphone: $("#set-mic").value,
+      startup_enabled: $("#set-startup").checked,
+      strip_trailing_period: $("#set-strip-period").checked,
+      remove_fillers: $("#set-fillers").checked,
+      undo_voice_command: $("#set-undo-cmd").checked,
+      keep_mic_open: $("#set-keep-mic").checked,
+      overlay_pinned: $("#set-overlay-pin").checked,
+      mute_other_audio: $("#set-mute-other").checked,
+      overlay_place: ($('input[name="overlay_place"]:checked') || {}).value || "bottom",
+      learn_from_edits: $("#set-learn-edits").checked,
+      auto_learn_after_count: parseInt($("#set-auto-learn").value || "2", 10),
+      restore_clipboard: $("#set-restore-cb").checked,
+      beep_enabled: $("#set-beep").checked,
+      show_overlay: $("#set-overlay").checked,
+      server_urls: $("#set-servers").value,
+      server_names: Object.fromEntries(serverLines().filter((u) => serverNames[u]).map((u) => [u, serverNames[u]])),
+      preferred_server: serverLines().includes(preferredServer) ? preferredServer : "",
+      recognition_place: ($('input[name="rec_place"]:checked') || {}).value || "local",
+      local_model: ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0",
+      local_fallback: $("#set-local-fb").checked,
+      dict_share: dictShareValue(),
+      dict_share_name: $("#set-dict-name").value.trim() || "shared",
+      llm_provider: $("#set-llm-provider").value,
+      llm_auto_refine: $("#set-llm-auto").checked,
+      llm_protect_terms: $("#set-llm-protect").checked,
+      use_left_context: $("#set-left-context").checked,
+      llm_refine_mode: ($('input[name="llm_refine_mode"]:checked') || {}).value || "restructure",
+      llm_model: $("#set-llm-model").value.trim(),
+      llm_api_key: $("#set-llm-key").value.trim(),
+      ...extra,
+    });
     if ($("#set-llm-key").value.trim()) {
       // 保存したら欄は空に戻す（キーを画面に残さない）
       $("#set-llm-key").value = "";
@@ -1990,7 +2350,6 @@
   }
   // 設定は、変えたらすぐ保存する（「保存」ボタンの押し忘れで戻らないように）
   let settingsTimer = null;
-  var settingsLoading = false;   // var: 先に呼ばれても使えるように
   function noteSaved(text, err = false) {
     const el = $("#settings-saved-note");
     el.textContent = text;
@@ -2002,10 +2361,8 @@
     $("#set-mic-gain-val").textContent = `${v > 0 ? "+" : ""}${v} dB`;
   });
   $("#view-settings").addEventListener("change", (e) => {
-    if (settingsLoading) return;
-    if (e.target.name === "hotkey_mode") {
-      $("#double-tap-row").hidden = e.target.value !== "hold";
-    }
+    if (settingsLoading || !settingsLoaded) return;
+    syncSettingsDeps();
     // サーバーの一覧・名前・アドレス・モデル切替の欄は、それぞれ自分で通信している
     if (e.target.closest("#found-servers") || e.target.closest("#server-model-box") || e.target.id === "set-servers") return;
     clearTimeout(settingsTimer);
@@ -2013,13 +2370,41 @@
       try {
         await saveSettings(true);
         noteSaved("✓ 保存しました");
-        if (e.target.name === "rec_place") setTimeout(loadHeader, 600);
+        if (e.target.name === "rec_place" || e.target.name === "hotkey_mode" || e.target.id === "set-cancel-key") {
+          setTimeout(loadHeader, 400);
+        }
       } catch (err) {
         noteSaved(`保存できませんでした: ${err.message}`, true);
         toast(err.message, "err");
       }
     }, 300);
   });
+
+  // ---- Global keyboard shortcuts (/ to search, Esc to clear search) ----
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector("dialog[open]") || ($("#update-overlay") && !$("#update-overlay").hidden)) return;
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
+    if (e.key === "/") {
+      if (!$("#view-history").hidden) { e.preventDefault(); $("#hist-search").focus(); }
+      else if (!$("#view-dict").hidden && !$("#dtab-rep").hidden) { e.preventDefault(); $("#rep-filter").focus(); }
+    }
+  });
+  for (const [sel, refresh] of [["#hist-search", renderHistory], ["#rep-filter", renderReplacements]]) {
+    const inp = $(sel);
+    if (!inp) continue;
+    inp.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (inp.value) {
+        e.preventDefault();
+        inp.value = "";
+        refresh();
+      } else {
+        inp.blur();
+      }
+    });
+  }
 
   // 使い方ページ用: 設定のキー名を読みやすい名前にする
   function friendlyKey(name) {
@@ -2038,6 +2423,7 @@
   }
 
   // Initial load + live polling every 3s for history/candidates
+  setDetailEmpty(true);
   const initialTab = (location.hash || "#history").replace("#", "");
   if (initialTab === "update") {
     openUpdateSection();
