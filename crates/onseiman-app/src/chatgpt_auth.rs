@@ -635,19 +635,120 @@ struct IdClaims {
     iss: String,
     aud: serde_json::Value,
     exp: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
     nonce: Option<String>,
     sub: String,
     email: Option<String>,
 }
 
-fn check_id_token(id_token: &str, client_id: &str, nonce: &str) -> Result<IdClaims, String> {
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-    let header =
-        jsonwebtoken::decode_header(id_token).map_err(|_| "IDトークンのヘッダーが不正です")?;
-    if header.alg != Algorithm::RS256 {
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: Option<String>,
+    kid: Option<String>,
+}
+
+fn parse_id_token_header(id_token: &str) -> Result<(String, &str, &str, &str), String> {
+    let mut parts = id_token.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("IDトークンの形式が不正です".into());
+    };
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .map_err(|_| "IDトークンのヘッダーが不正です".to_string())?;
+    let header: JwtHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| "IDトークンのヘッダーが不正です".to_string())?;
+    if header.alg.as_deref() != Some("RS256") {
         return Err("想定外のIDトークン署名方式です".into());
     }
-    let kid = header.kid.ok_or("IDトークンの署名鍵IDがありません")?;
+    let kid = header
+        .kid
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "IDトークンの署名鍵IDがありません".to_string())?;
+    Ok((kid, header_b64, payload_b64, sig_b64))
+}
+
+fn trim_leading_zeroes(bytes: &[u8]) -> &[u8] {
+    let idx = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    &bytes[idx..]
+}
+
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_rs256_id_token_with_jwk(
+    id_token: &str,
+    n_b64: &str,
+    e_b64: &str,
+    client_id: &str,
+    expected_nonce: &str,
+    now: u64,
+) -> Result<IdClaims, String> {
+    let (_kid, header_b64, payload_b64, sig_b64) = parse_id_token_header(id_token)?;
+    let n_bytes = URL_SAFE_NO_PAD
+        .decode(n_b64)
+        .map_err(|_| "署名鍵を解析できません".to_string())?;
+    let e_bytes = URL_SAFE_NO_PAD
+        .decode(e_b64)
+        .map_err(|_| "署名鍵を解析できません".to_string())?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "IDトークンの署名が不正です".to_string())?;
+    let n = trim_leading_zeroes(&n_bytes);
+    let e = trim_leading_zeroes(&e_bytes);
+    if n.is_empty() || e.is_empty() {
+        return Err("署名鍵を解析できません".into());
+    }
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    ring::signature::RsaPublicKeyComponents { n, e }
+        .verify(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            signing_input.as_bytes(),
+            &sig_bytes,
+        )
+        .map_err(|_| "IDトークンの署名検証に失敗しました".to_string())?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "IDトークンの本文が不正です".to_string())?;
+    let claims: IdClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| "IDトークンの本文が不正です".to_string())?;
+    let aud_ok = match &claims.aud {
+        serde_json::Value::String(a) => a == client_id,
+        serde_json::Value::Array(a) => a.iter().any(|v| v == client_id),
+        _ => false,
+    };
+    let nbf_ok = claims.nbf.is_none_or(|nbf| nbf <= now.saturating_add(60));
+    let nonce_ok = claims
+        .nonce
+        .as_deref()
+        .is_some_and(|n| ct_str_eq(n, expected_nonce));
+    if claims.iss != ISSUER
+        || !aud_ok
+        || claims.exp <= now
+        || !nbf_ok
+        || !nonce_ok
+        || claims.sub.is_empty()
+    {
+        return Err("ID トークンの検証に失敗しました".into());
+    }
+    Ok(claims)
+}
+
+fn check_id_token(id_token: &str, client_id: &str, nonce: &str) -> Result<IdClaims, String> {
+    let (kid, _, _, _) = parse_id_token_header(id_token)?;
     let jwks_resp = shared_agent()
         .get(JWKS_URL)
         .timeout(Duration::from_secs(15))
@@ -670,28 +771,7 @@ fn check_id_token(id_token: &str, client_id: &str, nonce: &str) -> Result<IdClai
         key["n"].as_str().ok_or("署名鍵が不正です")?,
         key["e"].as_str().ok_or("署名鍵が不正です")?,
     );
-    let decoding_key =
-        DecodingKey::from_rsa_components(n, e).map_err(|_| "署名鍵を解析できません")?;
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.set_audience(&[client_id]);
-    validation.set_issuer(&[ISSUER]);
-    let claims = jsonwebtoken::decode::<IdClaims>(id_token, &decoding_key, &validation)
-        .map_err(|_| "IDトークンの署名・有効期限の検証に失敗しました")?
-        .claims;
-    let aud_ok = match &claims.aud {
-        serde_json::Value::String(a) => a == client_id,
-        serde_json::Value::Array(a) => a.iter().any(|v| v == client_id),
-        _ => false,
-    };
-    if claims.iss != ISSUER
-        || !aud_ok
-        || claims.exp <= now_sec()
-        || claims.nonce.as_deref() != Some(nonce)
-        || claims.sub.is_empty()
-    {
-        return Err("ID トークンの検証に失敗しました".into());
-    }
-    Ok(claims)
+    verify_rs256_id_token_with_jwk(id_token, n, e, client_id, nonce, now_sec())
 }
 
 fn post_form<T: serde::de::DeserializeOwned>(form: &[(&str, &str)]) -> Result<T, String> {
@@ -802,7 +882,7 @@ fn open_auth_url(url: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     }
 }
 
@@ -872,5 +952,36 @@ mod tests {
         let query = wait_for_callback(&listener, "goodstate", port, Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
         assert_eq!(query.get("code").map(String::as_str), Some("okcode"));
+    }
+
+    #[test]
+    fn verify_rs256_id_token_validates_signature_and_claims() {
+        const N: &str = "6utSIfjk2C_DlnO8MV1UyM9oiRwEDVH8vtEusOnUVqNpljcWhUn7P_CpMRMiwag79SsqB6chTDjQ5lCuRchNWQvrdaQCkrcigWzHcOVYftMgIVrUzK4DRUwM9o6tKPX2_zeItdetIs9broZN7-0fuGL-1yPZSUP87nemDryfrLrkyX7gYpm4M7fxy90AFTsvEf0U5t8VjkC_yHEM34kgxjmABdmw-vjsorVBhSSLWpFlhSQ7O5NRE-NOQfZSoL13iE-qBdUWIc2FbHNUmfdqpIt2OmRckDCVTIpAq9YVcFUKZGOT5cGsmd-iZnIEEyv48Oor1iE-N6O3RyjiEEXsOQ";
+        const E: &str = "AQAB";
+        const VALID: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MjAwMDAwMDAwMCwibmJmIjoxOTk5OTk5MDAwLCJub25jZSI6Im5vbmNlLW9rIiwic3ViIjoidXNlci0xIiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.2Sh9fNp4j8cTRsi2VAksNG9RbgjOZNvINZHjLpkMbVfaMkYj-uuZXFd_BYI6uS8NCpV-w-sIG58K6kEs63rlONYqcgOF7txfVjJ2SRZl4SPv8_FVyLWBiso99WUwQo1Y8jdupHDUlT6Xp78rsdg1uooATRBmgDHCnKCOBxm0so0fbwYefQwaic3KtXmuLLqGlamjeEa2EPibgZrH2e-voyQo-eR5-Hbb67pAUqB6RF1QUv706UQJJzt1UdKJVjlH0f2KJlBMu76kYbn50Mf6p5lLhHbfb_c3ILPFNfjflb1RgK1_hCEUrB5GwdS_xjfXzZWur9VnK84QPZ_KMj7QLA";
+        const EXPIRED: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MTAwMCwibm9uY2UiOiJub25jZS1vayIsInN1YiI6InVzZXItMSJ9.FUnbhyvzUPf1t2dvAn8Kw06LLZEV6wuRTVN0GCO-H9cvlojp1vjSkd23AZooedfoXkutYPoOBD6JRUgyuOEs-bQMAF5dr79CoJMm43VI9szX7pzDvlS4-sGxmx7m7TDGeb_nlv7jNsUlPt6bl_pULP5q45VC9f6PJq3vXl6XVaYV9_YVh1quKd0HuMhTB80kzeJ54aE3E_X3IelE5M1757SrQEYKvMezQRA8VjGO6z9Su6_JjkuFV8vGKNDyLh4DdbSQWQvwpPu_CUUTw-wYxz66EMeJSH165NAKiKuU6l1iAp8ff9bvVouI791Bp3m2tF9ZdG--SANOqzD0kfW5LA";
+        const BAD_ALG: &str = "eyJhbGciOiJIUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MjAwMDAwMDAwMCwibm9uY2UiOiJub25jZS1vayIsInN1YiI6InVzZXItMSJ9.2PDCcTXE09SPXcFOITpfsP03ntmuklyEWUH4VqH4czqx2z8dj14OOzM6zWMfOUnf7fzPEiSSmuFAosjFepv1XRvpDr-hXDQkBLqLORgSr_MMTO601g-vObVIOOx4C2-A7YLDt3UtA27S5-zMfGt4agWNy0wFHxb83pPz6iROR1vuPXfMDrV2stM5GMfNE8UA2paAS7dHIPOUgBHpIyss1qy4dhirs5IFK0QF6JqEgGaXMCIIFvvGFJsx4AE1BJjuyCwhla5X47coxKH-gau68qzFvh5yD3NduNUttcUUL9fMZ2Sqe7zksK0KK5VDuzxNd0K_8deS35TQMryiENwMow";
+        const BAD_AUD: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6Im90aGVyIiwiZXhwIjoyMDAwMDAwMDAwLCJub25jZSI6Im5vbmNlLW9rIiwic3ViIjoidXNlci0xIn0.3GaxxhrNlQfin1u1R9fzXKJEOBeVsoeBUejAzCAimnqCDdmVXY9LGC-end0nO-NhKXfAQH_mQxmZ64Q3XRbhDZARHz_GWy5KTvb0jKgUYiJUeZ_fBCPyFbMO5kaBxzsxj9g5N9lAUQBPlYm2J3P1HDls_HoIcjWv-uWdNcsr38z-lGxlHNiQTRG90o1vy8sOm5xZwQUQDccaHDzgDZbzJWGDP4pEAzpQC_ZcUE4jDSXSoyY6-bSvSdHwu5nvrqnTyoJUJ2nDG0hJbJELw0zux-IyHShIwNjgKWSZkDeFNKNVZOgCoG-k9BEy5q4TINWk4lpah77pwxrmzr6wQwlPwg";
+        const BAD_ISS: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2V2aWwuZXhhbXBsZSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MjAwMDAwMDAwMCwibm9uY2UiOiJub25jZS1vayIsInN1YiI6InVzZXItMSJ9.dPBVLdI55HOpuWUFi42h9ISs5V1qm3WBi7IEoZLCZ0PnYD69K9Qck2-NPnoobwidnEtOf3PMxrTaDF7MmPx9ljpXAUipeddmGvU819z6-8cTXY-Fk-l09VKZy5b_7Hd0wyYsdJ65R2XDqDu0QZdUrAFtl1iDJ0sCW51qqFvIWIrPuHlruu-bV3ajYiEJCVLUk6sHw_PzjnJe_nQpxsyNFM3cESFXoOcDOlL0er4y6yBsonkTr9M22lOE77ODQeWYokQAf9PnndR5YovEF-ehvur4qzeBKeWtWehDdrKqfPPqBnWr5ArYKWjTPGEUT2MzYphH3shzttYICn6gYTZCjA";
+        const BAD_NONCE: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MjAwMDAwMDAwMCwibm9uY2UiOiJ3cm9uZyIsInN1YiI6InVzZXItMSJ9.rXmly7iVB2-lnp3a7L-2Lku3gh3uhoHXBiH_NOZPjJqKh7W-IpbelWS8nW6vpzcTphnbFXY1lpn4ktASzcLueLCEeRG10U_epy_u_Lerz0SuC-DbbWSsKHCiZNCPq6xN83saqMzUzczgN0sPvrD0hl8qRnls08Tv5JjFAjKwYIEhlmFAifAhasNWDM7JsGMVD95zvsm2dK4utZTWxWKOuHt_4U5kshBR0zEoJQhXilLT8jslAeyaTVefXYsu1MvDmzwCNSB3Lonk2xdpz6jDoLuG_PSVSJ4nNkiMuriXym1-bg7CuU_NmDS1gvljhZwD8cQPaNd3wu_rgzXb4ETCIg";
+        const FUTURE_NBF: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6ImFwcDEyMyIsImV4cCI6MjAwMDAwMDAwMCwibmJmIjoyMDAwMDAwMDAwLCJub25jZSI6Im5vbmNlLW9rIiwic3ViIjoidXNlci0xIn0.mHLlmXe31e7G45aw1ouc5WxW84gqZBYfhx3-8T7IcgfFeNu7tyo7B4TI5AlgWRXPyQK2Lu_qrZjKGoWocWqr1o1btqY43-zmQUJTSlMJGM6a2KRr076mlCrNoVgSkRI_qFrhWWLSZ-7023q0-kWaujaS7VXgQgm5qo-6wYKU3B3oCMVMZuBLnQLkzvF3XSfxgeRy7etHZOn-_OzREwp7OR_Occbrp35qffsQYGKa8MAQ6-iqRDDlYX83LdaXzAz5Gjg2xa1lrgE_MAEZ1mRGv9jLNJGkxtAyAY2tf3zpJK4s7YmfVbNrKG4Ru_cVaYe7EeTcTxeoFST9ghF01GGtew";
+
+        let now = 1_999_999_500u64;
+        let claims =
+            verify_rs256_id_token_with_jwk(VALID, N, E, "app123", "nonce-ok", now).unwrap();
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(claims.email.as_deref(), Some("a@example.com"));
+
+        // 改ざんした署名・ペイロードは拒否されること
+        let mut tampered = VALID.to_string();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(verify_rs256_id_token_with_jwk(&tampered, N, E, "app123", "nonce-ok", now).is_err());
+
+        for bad in [EXPIRED, BAD_ALG, BAD_AUD, BAD_ISS, BAD_NONCE, FUTURE_NBF] {
+            assert!(
+                verify_rs256_id_token_with_jwk(bad, N, E, "app123", "nonce-ok", now).is_err()
+            );
+        }
     }
 }

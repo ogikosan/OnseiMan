@@ -13,8 +13,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, SetLastError, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -537,6 +537,10 @@ mod imp {
                 return false;
             }
             let ok = unsafe {
+                if !hwnd.is_null() && GetClipboardOwner() != hwnd {
+                    CloseClipboard();
+                    return false;
+                }
                 let seq_matches = expected_seq
                     .map(|exp| GetClipboardSequenceNumber() == exp)
                     .unwrap_or(true);
@@ -597,7 +601,13 @@ mod imp {
         if !open_retry_hwnd(hwnd) {
             return false;
         }
-        let ok = unsafe { EmptyClipboard() != 0 };
+        let ok = unsafe {
+            if !hwnd.is_null() && GetClipboardOwner() != hwnd {
+                false
+            } else {
+                EmptyClipboard() != 0
+            }
+        };
         unsafe {
             CloseClipboard();
         }

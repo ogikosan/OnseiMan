@@ -12,6 +12,23 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
+fn request_bootstrap_code(port: u16, token: &str) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .redirects(0)
+        .build();
+    let url = format!("http://127.0.0.1:{port}/api/auth/bootstrap_code");
+    let resp = agent
+        .post(&url)
+        .set("X-OnseiMan-Token", token)
+        .set("Content-Type", "application/json")
+        .send_string("{}")
+        .ok()?;
+    let v: serde_json::Value = onseiman_core::http_util::read_json_limited(resp, 4 * 1024).ok()?;
+    let code = v.get("code").and_then(|c| c.as_str())?;
+    (code.len() == 64 && code.bytes().all(|b| b.is_ascii_hexdigit())).then(|| code.to_string())
+}
+
 /// 録音開始・終了・キャンセル・エラーの効果音をバックグラウンドで鳴らす。
 fn play_beep(enabled: bool, freq: u32, duration_ms: u32) {
     if !enabled {
@@ -237,10 +254,13 @@ async fn main() {
                             let tok = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
                             if p > 0 && tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())
                             {
-                                let url =
-                                    format!("http://127.0.0.1:{p}/auth?token={tok}&tab=history");
-                                let profile = ctx.root_dir.join("logs").join("browser_profile");
-                                open_browser(&url, Some(&profile));
+                                if let Some(code) = request_bootstrap_code(p, tok) {
+                                    let url = format!(
+                                        "http://127.0.0.1:{p}/auth?code={code}&tab=history"
+                                    );
+                                    let profile = ctx.root_dir.join("logs").join("browser_profile");
+                                    open_browser(&url, Some(&profile));
+                                }
                             }
                         }
                     }
@@ -1184,7 +1204,7 @@ fn start_hotkey_loop(
                             if !formatted.text.is_empty() {
                                 let pr = paste_text(
                                     &formatted.text,
-                                    cfg.restore_clipboard,
+                                    cfg.restore_clipboard || private_session,
                                     cfg.paste_delay_ms,
                                     cfg.clipboard_restore_delay_ms,
                                     target,

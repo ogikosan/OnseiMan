@@ -268,9 +268,11 @@ struct AppState {
     /// 起動ごとの番号（さがす側が「同じパソコンが 2 つの行き方で見つかった」と分かるように）
     server_id: String,
     transcribe_slots: Arc<Semaphore>,
+    transcribe_queue: Arc<Semaphore>,
     refine_slots: Arc<Semaphore>,
     dict_slots: Arc<Semaphore>,
     dict_lock: Mutex<()>,
+    model_switch_lock: Arc<Mutex<()>>,
 }
 
 type Shared = Arc<AppState>;
@@ -425,22 +427,34 @@ async fn switch_model_handler(State(st): State<Shared>, Json(body): Json<Value>)
             ),
         );
     }
+    let Ok(queue_permit) = st.transcribe_queue.clone().try_acquire_owned() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
+    };
     let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
+        let _queue = queue_permit;
         let _slot = slot;
-        state.engine.switch_model(target)
+        let _switch_guard = state
+            .model_switch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state
+            .engine
+            .switch_model(target)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref p) = state.cfg.asr_config_path {
+            if let Err(e) = AsrConfig::save_model(p, target) {
+                log!("ASR モデル設定を保存できませんでした: {e}");
+            }
+        }
+        Ok::<(), String>(())
     })
     .await;
     match done {
         Ok(Ok(())) => {
-            if let Some(ref p) = st.cfg.asr_config_path {
-                if let Err(e) = AsrConfig::save_model(p, target) {
-                    log!("ASR モデル設定を保存できませんでした: {e}");
-                }
-            }
             log!("音声認識モデルを切り替えました: {}", target.display_name());
             Json(json!({
                 "ok": true,
@@ -692,6 +706,13 @@ fn recognize(
 }
 
 async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
+    // 大きな音声データを RAM に読み込む前にキュー上限と実行枠を確保し、未認証クライアントの OOM DoS を防ぐ
+    let Ok(queue_permit) = st.transcribe_queue.clone().try_acquire_owned() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
+    };
+    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
     let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
     let mut keywords_alpha: Option<f32> = None;
     let mut transcript_mode: Option<TranscriptMode> = None;
@@ -777,11 +798,9 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
         hotwords = hotwords.chars().take(limits.max_hotwords_chars).collect();
     }
     let readings = parse_readings(&keywords, limits.max_hotwords_chars);
-    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
-    };
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
+        let _queue = queue_permit;
         let _slot = slot;
         recognize(
             &state,
@@ -1223,9 +1242,13 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         engine,
         server_id: new_id(),
         transcribe_slots: Arc::new(Semaphore::new(limits.max_concurrent_transcribe)),
+        transcribe_queue: Arc::new(Semaphore::new(
+            limits.max_concurrent_transcribe.saturating_mul(2).max(2),
+        )),
         refine_slots: Arc::new(Semaphore::new(limits.max_concurrent_refine)),
         dict_slots: Arc::new(Semaphore::new(4)),
         dict_lock: Mutex::new(()),
+        model_switch_lock: Arc::new(Mutex::new(())),
         cfg,
     });
     Router::new()

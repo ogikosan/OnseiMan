@@ -14,7 +14,7 @@ axum = "0.8"
 base64 = "0.22"
 chrono = "0.4"
 getrandom = "0.2"
-jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
+ring = "0.17"
 onseiman-core = { path = "../onseiman-core" }
 onseiman-platform = { path = "../onseiman-platform" }
 onseiman-speech = { path = "../onseiman-speech" }

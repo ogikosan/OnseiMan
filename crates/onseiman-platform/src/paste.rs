@@ -261,7 +261,7 @@ mod imp {
                     ));
                 }
             } else {
-                let _ = clipboard::set_text(&ctx.text);
+                let _ = clipboard::set_text_for_paste(&ctx.text);
             }
         } else if ctx.restore_clipboard {
             emit_paste_log(&format!(

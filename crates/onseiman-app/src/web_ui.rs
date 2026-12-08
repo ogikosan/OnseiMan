@@ -284,6 +284,7 @@ pub struct AppContext {
     pub ui_ever_connected: AtomicBool,
     pub is_dev: bool,
     health_check_in_flight: Arc<AtomicBool>,
+    bootstrap_codes: Mutex<HashMap<String, std::time::Instant>>,
     pub just_updated_from: Mutex<Option<String>>,
 }
 
@@ -327,7 +328,49 @@ impl AppContext {
             ui_ever_connected: AtomicBool::new(false),
             is_dev,
             health_check_in_flight: Arc::new(AtomicBool::new(false)),
+            bootstrap_codes: Mutex::new(HashMap::new()),
             just_updated_from: Mutex::new(None),
+        }
+    }
+
+    /// ブラウザ起動時に一度だけ使える短命（30秒）の認可コードを発行する。
+    pub fn issue_bootstrap_code(&self) -> String {
+        let code = generate_auth_token();
+        let now = std::time::Instant::now();
+        let exp = now + std::time::Duration::from_secs(30);
+        if let Ok(mut map) = self.bootstrap_codes.lock() {
+            map.retain(|_, v| *v > now);
+            if map.len() >= 32 {
+                if let Some(oldest) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(code.clone(), exp);
+        }
+        code
+    }
+
+    /// ワンタイムの認可コードを検証して即時に無効化する。
+    pub fn consume_bootstrap_code(&self, code: &str) -> bool {
+        if code.len() != 64 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(mut map) = self.bootstrap_codes.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        map.retain(|_, exp| *exp > now);
+        let mut matched: Option<String> = None;
+        for k in map.keys() {
+            if ct_eq(k, code) && matched.is_none() {
+                matched = Some(k.clone());
+            }
+        }
+        if let Some(k) = matched {
+            map.remove(&k);
+            true
+        } else {
+            false
         }
     }
 
@@ -505,6 +548,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/chatgpt/status", get(get_chatgpt_status))
         .route("/api/chatgpt/signin", post(post_chatgpt_signin))
         .route("/api/chatgpt/signout", post(post_chatgpt_signout))
+        .route("/api/auth/bootstrap_code", post(post_auth_bootstrap_code))
         .route("/auth", get(get_auth_bootstrap))
         .route("/", get(get_index))
         .route("/{*path}", get(get_static))
@@ -513,12 +557,19 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .with_state(ctx)
 }
 
+async fn post_auth_bootstrap_code(State(ctx): State<Arc<AppContext>>) -> Response {
+    json_no_store(
+        StatusCode::OK,
+        json!({ "ok": true, "code": ctx.issue_bootstrap_code() }),
+    )
+}
+
 async fn get_auth_bootstrap(
     State(ctx): State<Arc<AppContext>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let token = params.get("token").map(String::as_str).unwrap_or("");
-    if !ct_eq(token, &ctx.auth_token) {
+    let code = params.get("code").map(String::as_str).unwrap_or("");
+    if !ctx.consume_bootstrap_code(code) {
         return with_security_headers(StatusCode::FORBIDDEN.into_response());
     }
     ctx.mark_ui_connected();
@@ -3467,10 +3518,11 @@ pub fn open_or_focus_browser(
             std::thread::sleep(std::time::Duration::from_millis(180));
         }
     }
+    let code = ctx.issue_bootstrap_code();
     let target = if tab.is_empty() {
-        format!("{base_url}/auth?token={}", ctx.auth_token)
+        format!("{base_url}/auth?code={code}")
     } else {
-        format!("{base_url}/auth?token={}&tab={tab}", ctx.auth_token)
+        format!("{base_url}/auth?code={code}&tab={tab}")
     };
     open_browser(&target, profile_dir);
 }
@@ -3523,7 +3575,7 @@ pub fn open_browser(url: &str, profile_dir: Option<&FsPath>) {
     #[cfg(target_os = "macos")]
     {
         let _ = profile_dir;
-        let _ = Command::new("open").arg(url).spawn();
+        let _ = Command::new("/usr/bin/open").arg(url).spawn();
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -3542,6 +3594,7 @@ mod tests {
         let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
         ctx.set_port(18765);
         let token = ctx.auth_token.clone();
+        let code = ctx.issue_bootstrap_code();
         let app = router(ctx);
 
         // 未認証の GET /api/state は 401 Unauthorized になること
@@ -3574,12 +3627,12 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
 
-        // /auth?token=... が HttpOnly Cookie を発行してリダイレクトすること
+        // /auth?code=... が HttpOnly Cookie を発行してリダイレクトすること
         let auth_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/auth?token={token}&tab=settings"))
+                    .uri(format!("/auth?code={code}&tab=settings"))
                     .header(header::HOST, "127.0.0.1:18765")
                     .body(Body::empty())
                     .unwrap(),
@@ -3896,11 +3949,53 @@ mod tests {
         let token = ctx.auth_token.clone();
         let app = router(ctx.clone());
 
-        let resp = app
+        // 長期トークンを URL クエリへ直渡しする旧形式は拒否されること
+        let raw_token_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri(format!("/auth?token={token}&tab=update"))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_token_resp.status(), StatusCode::FORBIDDEN);
+        assert!(!ctx.has_ever_connected_ui());
+
+        // /api/auth/bootstrap_code で単回コードを取得し、初回のみ Cookie 発行 + リダイレクトすること
+        let mint_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/bootstrap_code")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint_resp.status(), StatusCode::OK);
+        let mint_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(mint_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let code = mint_json["code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 64);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/auth?code={code}&tab=update"))
                     .header(header::HOST, "127.0.0.1:18765")
                     .body(Body::empty())
                     .unwrap(),
@@ -3914,7 +4009,28 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("/#update")
         );
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
         assert!(ctx.has_ever_connected_ui());
+
+        // 同じコードの再利用は拒否されること
+        let replay = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/auth?code={code}&tab=update"))
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

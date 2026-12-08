@@ -352,11 +352,31 @@
     try {
       const r = await api("/api/find_servers", {});
       const list = r.servers || [];
+      // 偽サーバーが自称 id 衝突で正規サーバーを隠せないよう、aliases の別 URL も候補として展開する
+      const expanded = [];
+      const seenFound = new Set();
+      for (const s of list) {
+        if (s.url && !seenFound.has(s.url)) {
+          seenFound.add(s.url);
+          expanded.push(s);
+        }
+        for (const aliasUrl of (s.aliases || [])) {
+          if (aliasUrl && !seenFound.has(aliasUrl)) {
+            seenFound.add(aliasUrl);
+            expanded.push({
+              ...s,
+              url: aliasUrl,
+              via: s.via || "別経路",
+              aliases: [],
+            });
+          }
+        }
+      }
       // 見つかったサーバーを候補として表示するだけにし、ユーザーの確認（チェック）なしに自動登録・保存はしない
       const existing = serverLines();
       const using = new Set(existing);
-      const displayList = [...list];
-      const seenUrls = new Set(list.map((s) => s.url));
+      const displayList = [...expanded];
+      const seenUrls = new Set(expanded.map((s) => s.url));
       for (const u of existing) {
         if (!seenUrls.has(u)) {
           displayList.push({
@@ -368,7 +388,7 @@
           });
         }
       }
-      for (const s of list) {
+      for (const s of expanded) {
         serverInfo[s.url] = {
           ...(serverInfo[s.url] || {}),
           name: s.name,
@@ -384,7 +404,7 @@
       renderFound(displayList);
       syncLlmServerUi();
       renderServerModelBox();
-      const readyList = list.filter((s) => s.ready);
+      const readyList = expanded.filter((s) => s.ready);
       const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
         st.textContent = "見つかりませんでした。相手のパソコンの準備がまだなら、下の「準備のしかた」を見てください";

@@ -714,3 +714,32 @@ fn model_can_be_switched_and_cohere_sends_transcript_mode_without_keywords() {
     assert_eq!(body2["engine"], json!("haas"));
     assert_eq!(body2["max_segment_sec"], json!(9.0));
 }
+
+#[test]
+fn transcribe_rejects_excess_concurrent_requests_with_503() {
+    let limits = Limits {
+        max_concurrent_transcribe: 1,
+        ..Limits::default()
+    };
+    let s = Arc::new(start_with(&["slow"], limits));
+    let audio = wav(1.0);
+    // Warm up the worker before launching concurrent requests
+    let (warm_status, _) = s.post_audio(&audio, &[]);
+    assert_eq!(warm_status, 200);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let srv = Arc::clone(&s);
+        let a = audio.clone();
+        handles.push(std::thread::spawn(move || srv.post_audio(&a, &[]).0));
+    }
+    let statuses: Vec<u16> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        statuses.contains(&200),
+        "at least one request should succeed: {statuses:?}"
+    );
+    assert!(
+        statuses.contains(&503),
+        "excess queued requests must be rejected with 503: {statuses:?}"
+    );
+}

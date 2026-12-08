@@ -563,28 +563,48 @@ impl CustomDictionary {
             return text.to_string();
         }
         let mut result = text.to_string();
+        let max_result_bytes = text.len().saturating_mul(4).saturating_add(64 * 1024);
         let mut has_katakana = result.chars().any(is_katakana_word_char);
         let apply_one = |rule: &ReplaceRule, res: &mut String, has_kata: &mut bool| -> bool {
             match rule {
                 ReplaceRule::Exact { src, dst, .. } => {
-                    if res.contains(src.as_str()) {
-                        let next = res.replace(src, dst);
-                        if next != *res {
-                            *res = next;
-                            *has_kata = res.chars().any(is_katakana_word_char);
-                            return true;
+                    let count = res.matches(src.as_str()).count();
+                    if count == 0 {
+                        return false;
+                    }
+                    if let Some(delta) = dst.len().checked_sub(src.len()) {
+                        let projected = res.len().saturating_add(count.saturating_mul(delta));
+                        if projected > max_result_bytes {
+                            return false;
                         }
+                    }
+                    let next = res.replace(src, dst);
+                    if next != *res {
+                        *res = next;
+                        *has_kata = res.chars().any(is_katakana_word_char);
+                        return true;
                     }
                     false
                 }
                 ReplaceRule::KatakanaWord { kata, dst, .. } => {
-                    if *has_kata && res.contains(kata.as_str()) {
-                        let next = replace_katakana_word(res, kata, dst);
-                        if next != *res {
-                            *res = next;
-                            *has_kata = res.chars().any(is_katakana_word_char);
-                            return true;
+                    if !*has_kata {
+                        return false;
+                    }
+                    let count = res.matches(kata.as_str()).count();
+                    if count == 0 {
+                        return false;
+                    }
+                    if let Some(delta) = dst.len().checked_sub(kata.len()) {
+                        let projected = res.len().saturating_add(count.saturating_mul(delta));
+                        if projected > max_result_bytes {
+                            return false;
                         }
+                    }
+                    let next = replace_katakana_word(res, kata, dst);
+                    if next != *res {
+                        *res = next;
+                        *has_kata = res.chars().any(is_katakana_word_char);
+                        return true;
                     }
                     false
                 }
@@ -858,5 +878,31 @@ mod tests {
             dict.apply_replacements("ア ダミーごい42"),
             "Alpha Dummy42"
         );
+    }
+
+    #[test]
+    fn chained_large_replacements_are_bounded_without_oom() {
+        let d_val: String = "丁".repeat(10_000);
+        let n_val: String = "七".repeat(10_000);
+        let m_val: String = "万".repeat(10_000);
+
+        let mut small_reps = serde_json::Map::new();
+        small_reps.insert("一".into(), serde_json::json!(d_val));
+        small_reps.insert("丁".into(), serde_json::json!(n_val));
+        small_reps.insert("七".into(), serde_json::json!(m_val));
+        let small_dict =
+            CustomDictionary::from_value(&serde_json::json!({ "replacements": small_reps }));
+        let out_small = small_dict.apply_replacements("一");
+        assert!(out_small.len() <= "一".len() * 4 + 64 * 1024);
+
+        let mut large_reps = small_reps;
+        for i in 0..70 {
+            large_reps.insert(format!("ダミーごい{i}"), serde_json::json!(format!("D{i}")));
+        }
+        let large_dict =
+            CustomDictionary::from_value(&serde_json::json!({ "replacements": large_reps }));
+        assert!(large_dict.inner.rules.len() > 64);
+        let out_large = large_dict.apply_replacements("一");
+        assert!(out_large.len() <= "一".len() * 4 + 64 * 1024);
     }
 }
