@@ -193,7 +193,7 @@
       </div>
 
       <!-- 置き換え -->
-      <div id="dtab-rep" style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px">
+      <div id="dtab-rep" class="dict-pane">
         <div class="dict-guide">
           <div class="dg ok">
             <b>登録するもの</b>
@@ -213,8 +213,8 @@
           </div>
         </div>
         <div class="btn-row">
-          <input id="rep-dst" class="inp" style="flex:1" placeholder="正しい言葉（例: LAN、山田さん）">
-          <input id="rep-src" class="inp" style="flex:1" placeholder="聞き間違えた言い方（わかれば。例: ランク）">
+          <input id="rep-dst" class="inp inp-grow" placeholder="正しい言葉（例: LAN、山田さん）">
+          <input id="rep-src" class="inp inp-grow" placeholder="聞き間違えた言い方（わかれば。例: ランク）">
           <button type="button" class="btn primary" id="btn-rep-add">登録</button>
         </div>
         <div class="rep-head">
@@ -234,17 +234,17 @@
       </div>
 
       <!-- 優先語 -->
-      <div id="dtab-hot" hidden style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px">
+      <div id="dtab-hot" class="dict-pane" hidden>
         <div class="muted" style="font-size:12.5px">固有名詞や専門用語を登録すると、音声認識モデルにヒントとして渡され認識されやすくなります。</div>
         <div class="btn-row">
-          <input id="hot-in" class="inp" style="flex:1" placeholder="例: ComfyUI, 山田さん">
+          <input id="hot-in" class="inp inp-grow" placeholder="例: ComfyUI, 山田さん">
           <button type="button" class="btn" id="btn-hot-add">追加</button>
         </div>
         <div class="scroll chips" id="hot-chips"></div>
       </div>
 
       <!-- 定型文 -->
-      <div id="dtab-snip" hidden style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px">
+      <div id="dtab-snip" class="dict-pane" hidden>
         <div class="dict-guide one">
           <div class="dg ok">
             <b>合言葉だけを言うと、登録した文が入ります</b>
@@ -261,9 +261,9 @@
       </div>
 
       <!-- 言いよどみ -->
-      <div id="dtab-fil" hidden style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px">
+      <div id="dtab-fil" class="dict-pane" hidden>
         <div class="btn-row">
-          <input id="fil-in" class="inp" style="flex:1" placeholder="例: えーと">
+          <input id="fil-in" class="inp inp-grow" placeholder="例: えーと">
           <button type="button" class="btn" id="btn-fil-add">追加</button>
           <button type="button" class="btn" id="btn-fil-reset">初期一覧に戻す</button>
         </div>
@@ -271,7 +271,7 @@
       </div>
 
       <!-- 標準の変換 -->
-      <div id="dtab-std" hidden style="flex:1;min-height:0;display:flex;flex-direction:column;gap:10px">
+      <div id="dtab-std" class="dict-pane" hidden>
         <div class="muted" style="font-size:12.5px">カタカナ略語を英字にする標準ルールです。人名などで困るものだけオフにできます。</div>
         <div class="scroll">
           <table class="dict-table">

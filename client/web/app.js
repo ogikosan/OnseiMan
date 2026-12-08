@@ -1320,7 +1320,7 @@
       const card = document.createElement("div");
       card.className = "cand-card";
       card.innerHTML = `
-        <div style="flex:1;min-width:200px">
+        <div class="cand-main">
           <div class="cand-pair">
             <span class="src">${esc(c.src)}</span>
             <span class="muted">→</span>
