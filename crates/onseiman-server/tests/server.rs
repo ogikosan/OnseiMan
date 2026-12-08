@@ -27,6 +27,7 @@ fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
     let engine = Arc::new(SpeechEngine::new(dir.path(), "cpu", 0).with_command(cmd));
     let cfg = Config {
         dict_dir: dir.path().join("dicts"),
+        asr_config_path: Some(dir.path().join("asr_config.json")),
         server_name: "TestMac.local".into(),
         limits,
         ai,
@@ -145,12 +146,21 @@ fn health_and_unknown_paths() {
         (
             h["status"].as_str(),
             h["engine"].as_str(),
-            h["model"].as_str()
+            h["model"].as_str(),
+            h["model_id"].as_str(),
+            h["supports_keywords"].as_bool()
         ),
-        (Some("ok"), Some("haas"), Some("Haas-ja-v1.0"))
+        (
+            Some("ok"),
+            Some("haas"),
+            Some("Haas-ja-v1.0"),
+            Some("haas-ja-v1.0"),
+            Some(true)
+        )
     );
     assert_eq!(h["provider"], "speech.cpp-cpu");
     assert_eq!(h["max_segment_sec"], 9.0);
+    assert_eq!(h["available_models"].as_array().unwrap().len(), 2);
     assert_eq!(h["name"], "TestMac.local");
     assert_eq!(h["id"].as_str().unwrap().len(), 32);
     assert!(!h["version"].as_str().unwrap().is_empty());
@@ -639,4 +649,68 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn model_can_be_switched_and_cohere_sends_transcript_mode_without_keywords() {
+    let s = start();
+
+    // 不明なモデル名は 400 で拒否
+    let (status, _) = TestServer::finish(
+        ureq::post(&s.url("/model"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "model": "unknown-model" })),
+    );
+    assert_eq!(status, 400);
+
+    // Cohere Transcribe 2.0 へ切替
+    let (status, body) = TestServer::finish(
+        ureq::post(&s.url("/model"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "model": "cohere-transcribe-2.0" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["model"], json!("cohere-transcribe-2.0"));
+    assert_eq!(body["model_id"], json!("cohere-transcribe-2.0"));
+    assert_eq!(body["engine"], json!("cohere"));
+    assert_eq!(body["max_segment_sec"], json!(25.0));
+    assert_eq!(body["supports_keywords"], json!(false));
+
+    // /health と永続化ファイルが更新されていること
+    let (hstatus, h) = s.get("/health");
+    assert_eq!(hstatus, 200);
+    assert_eq!(h["model"], json!("cohere-transcribe-2.0"));
+    assert_eq!(h["model_id"], json!("cohere-transcribe-2.0"));
+    assert_eq!(h["engine"], json!("cohere"));
+    assert_eq!(h["max_segment_sec"], json!(25.0));
+    assert_eq!(h["supports_keywords"], json!(false));
+    let saved = std::fs::read_to_string(s.dir.path().join("asr_config.json")).unwrap();
+    assert!(saved.contains("cohere-transcribe-2.0"), "{saved}");
+
+    // hotwords / keywords を添えて送っても Cohere では送られず、language=ja と transcript_mode が送られること
+    let (tstatus, tbody) = s.post_audio(
+        &wav(1.0),
+        &[
+            ("hotwords", "OnseiMan"),
+            ("keywords", r#"{"OnseiMan":["オンセイマン"]}"#),
+            ("transcript_mode", "clean"),
+        ],
+    );
+    assert_eq!(tstatus, 200, "{tbody}");
+    let text = tbody["text"].as_str().unwrap();
+    assert!(text.contains("lang=ja"), "{text}");
+    assert!(text.contains("mode=clean"), "{text}");
+    assert!(!text.contains("優先語あり"), "{text}");
+    assert_eq!(tbody["model"], json!("cohere-transcribe-2.0"));
+
+    // Haas-ja-v1.0 へ戻せること
+    let (status2, body2) = TestServer::finish(
+        ureq::post(&s.url("/model"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "model": "haas-ja-v1.0" })),
+    );
+    assert_eq!(status2, 200, "{body2}");
+    assert_eq!(body2["engine"], json!("haas"));
+    assert_eq!(body2["max_segment_sec"], json!(9.0));
 }

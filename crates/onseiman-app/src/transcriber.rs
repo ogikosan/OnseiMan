@@ -10,7 +10,7 @@ use onseiman_core::config::ClientConfig;
 use onseiman_core::dict_format::sanitize_single_line;
 use onseiman_core::http_util::read_json_limited;
 use onseiman_core::segmenter::{join_segments, split_on_pauses_tagged, SegmentOptions};
-use onseiman_speech::{SpeechEngine, MAX_SEGMENT_SEC};
+use onseiman_speech::{AsrModel, SpeechEngine, TranscriptMode};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ASR_CHARS: usize = 5000;
@@ -105,12 +105,25 @@ fn strip_sil_token(s: &str) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerModelInfo {
+    pub id: String,
+    pub name: String,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub version: String,
     pub fingerprint: String,
     pub name: String,
     pub id: String,
     pub engine: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub available_models: Vec<ServerModelInfo>,
     pub max_segment_sec: Option<f64>,
     pub provider: String,
     #[serde(default)]
@@ -173,7 +186,45 @@ impl HybridTranscriber {
         let Ok(st) = self.state.lock() else {
             return String::new();
         };
-        let target = if !st.preferred.is_empty() {
+        let target = Self::resolve_target_url(&st, cfg);
+        if target.is_empty() {
+            return String::new();
+        }
+        if let Some(custom) = cfg.server_names.iter().find_map(|(k, v)| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty() && k.trim().trim_end_matches('/') == target)
+                .then(|| trimmed.to_string())
+        }) {
+            return custom;
+        }
+        Self::lookup_server_info(&st, &target)
+            .map(|i| i.name.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn active_model_label(&self, cfg: &ClientConfig) -> String {
+        if Self::uses_servers(cfg) {
+            if let Ok(st) = self.state.lock() {
+                if !st.last_backend_status.starts_with("Local") {
+                    let target = Self::resolve_target_url(&st, cfg);
+                    if let Some(info) = Self::lookup_server_info(&st, &target) {
+                        if let Some(m) = AsrModel::parse(&info.model_id) {
+                            return m.ui_label().to_string();
+                        }
+                        if !info.model.is_empty() {
+                            return info.model.clone();
+                        }
+                    }
+                }
+            }
+        }
+        AsrModel::from_config(&cfg.local_model)
+            .ui_label()
+            .to_string()
+    }
+
+    fn resolve_target_url(st: &State, cfg: &ClientConfig) -> String {
+        if !st.preferred.is_empty() {
             st.preferred.trim().trim_end_matches('/').to_string()
         } else if Self::uses_servers(cfg) && st.last_backend_status.starts_with("LAN") {
             let pref = cfg.preferred_server.trim().trim_end_matches('/');
@@ -185,28 +236,30 @@ impl HybridTranscriber {
                     .map(|u| u.trim().trim_end_matches('/').to_string())
                     .unwrap_or_default()
             }
+        } else if Self::uses_servers(cfg) {
+            let pref = cfg.preferred_server.trim().trim_end_matches('/');
+            if !pref.is_empty() {
+                pref.to_string()
+            } else {
+                cfg.server_urls
+                    .first()
+                    .map(|u| u.trim().trim_end_matches('/').to_string())
+                    .unwrap_or_default()
+            }
         } else {
             String::new()
-        };
+        }
+    }
+
+    fn lookup_server_info<'a>(st: &'a State, target: &str) -> Option<&'a ServerInfo> {
         if target.is_empty() {
-            return String::new();
+            return None;
         }
-        if let Some(custom) = cfg.server_names.iter().find_map(|(k, v)| {
-            let trimmed = v.trim();
-            (!trimmed.is_empty() && k.trim().trim_end_matches('/') == target)
-                .then(|| trimmed.to_string())
-        }) {
-            return custom;
-        }
-        st.server_info
-            .get(&target)
-            .or_else(|| {
-                st.server_info.iter().find_map(|(k, info)| {
-                    (k.trim().trim_end_matches('/') == target).then_some(info)
-                })
-            })
-            .map(|i| i.name.clone())
-            .unwrap_or_default()
+        st.server_info.get(target).or_else(|| {
+            st.server_info
+                .iter()
+                .find_map(|(k, info)| (k.trim().trim_end_matches('/') == target).then_some(info))
+        })
     }
 
     fn uses_servers(cfg: &ClientConfig) -> bool {
@@ -282,6 +335,39 @@ impl HybridTranscriber {
             .get("max_segment_sec")
             .and_then(|v| v.as_f64())
             .filter(|&f| (1.0..=120.0).contains(&f));
+        let available_models = data
+            .get("available_models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|item| {
+                        let mid = sanitize_remote_label(
+                            item.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                            64,
+                            "",
+                        );
+                        if mid.is_empty() {
+                            return None;
+                        }
+                        let mname = sanitize_remote_label(
+                            item.get("name").and_then(|x| x.as_str()).unwrap_or(&mid),
+                            64,
+                            &mid,
+                        );
+                        let ready = item
+                            .get("ready")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        Some(ServerModelInfo {
+                            id: mid,
+                            name: mname,
+                            ready,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let info = ServerInfo {
             version: sanitize_remote_label(
                 data.get("version").and_then(|v| v.as_str()).unwrap_or(""),
@@ -310,6 +396,17 @@ impl HybridTranscriber {
                 16,
                 "",
             ),
+            model: sanitize_remote_label(
+                data.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+                64,
+                "",
+            ),
+            model_id: sanitize_remote_label(
+                data.get("model_id").and_then(|v| v.as_str()).unwrap_or(""),
+                64,
+                "",
+            ),
+            available_models,
             max_segment_sec: max_seg,
             provider: sanitize_remote_label(
                 data.get("provider")
@@ -332,6 +429,34 @@ impl HybridTranscriber {
             st.server_info.insert(base_url.to_string(), info.clone());
         }
         Some(info)
+    }
+
+    pub fn switch_server_model(&self, base_url: &str, model_id: &str) -> Result<ServerInfo, String> {
+        let url = base_url.trim().trim_end_matches('/').to_string();
+        let payload = serde_json::json!({ "model": model_id }).to_string();
+        let resp = match self
+            .http_agent
+            .post(&format!("{url}/model"))
+            .timeout(Duration::from_secs(60))
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => {
+                let err_val: serde_json::Value = read_json_limited(r, MAX_HEALTH_JSON_BYTES)
+                    .unwrap_or(serde_json::Value::Null);
+                let detail = err_val
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(|s| sanitize_remote_label(s, 200, "モデルの切り替えに失敗しました"))
+                    .unwrap_or_else(|| "サーバー側のモデル切り替えに失敗しました".to_string());
+                return Err(detail);
+            }
+            Err(e) => return Err(format!("サーバーへ接続できませんでした: {e}")),
+        };
+        let _ = read_json_limited::<serde_json::Value>(resp, MAX_HEALTH_JSON_BYTES);
+        self.probe_one(&url, 2.0)
+            .ok_or_else(|| "サーバーの最新状態を再取得できませんでした".to_string())
     }
 
     pub fn check_server_health(&self, cfg: &ClientConfig) -> Option<String> {
@@ -402,6 +527,11 @@ impl HybridTranscriber {
         let mut last_err = String::new();
         let keywords_alpha =
             (cfg.keywords_alpha > 0.0).then_some(cfg.keywords_alpha.clamp(0.05, 5.0) as f32);
+        let transcript_mode = if cfg.remove_fillers {
+            TranscriptMode::Clean
+        } else {
+            TranscriptMode::Verbatim
+        };
 
         for base_url in servers {
             match self.post_transcribe(
@@ -410,6 +540,7 @@ impl HybridTranscriber {
                 hotwords,
                 readings,
                 keywords_alpha,
+                transcript_mode,
                 cfg.server_read_timeout_sec,
             ) {
                 Ok((text, provider)) => {
@@ -440,7 +571,7 @@ impl HybridTranscriber {
         }
 
         if cfg.local_fallback || !Self::uses_servers(cfg) {
-            let text = self.transcribe_local(cfg, wav_bytes, hotwords, readings)?;
+            let text = self.transcribe_local(cfg, wav_bytes, hotwords, readings, transcript_mode)?;
             if let Ok(mut st) = self.state.lock() {
                 st.last_backend_status = "Local".into();
             }
@@ -458,6 +589,7 @@ impl HybridTranscriber {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn post_transcribe(
         &self,
         base_url: &str,
@@ -465,6 +597,7 @@ impl HybridTranscriber {
         hotwords: &[String],
         readings: &HashMap<String, Vec<String>>,
         keywords_alpha: Option<f32>,
+        transcript_mode: TranscriptMode,
         timeout_sec: f64,
     ) -> Result<(String, String), String> {
         let boundary = random_multipart_boundary();
@@ -519,6 +652,13 @@ impl HybridTranscriber {
             body.extend_from_slice(b"\r\n");
         }
 
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"transcript_mode\"\r\n\r\n",
+        );
+        body.extend_from_slice(transcript_mode.as_str().as_bytes());
+        body.extend_from_slice(b"\r\n");
+
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
         let resp = self
@@ -548,17 +688,35 @@ impl HybridTranscriber {
     }
 
     fn ensure_local_engine(&self, cfg: &ClientConfig) -> Result<Arc<SpeechEngine>, String> {
+        let want = AsrModel::from_config(&cfg.local_model);
         let mut guard = self.local_engine.lock().map_err(|_| "lock poisoned")?;
         if let Some(ref eng) = *guard {
+            if eng.model() != want {
+                eng.switch_model(want)
+                    .map_err(|e| format!("ローカルモデルの切替エラー: {e}"))?;
+            }
             return Ok(Arc::clone(eng));
         }
-        let eng = Arc::new(SpeechEngine::new(
+        let eng = Arc::new(SpeechEngine::new_with_model(
             &self.root_dir,
+            want,
             &cfg.local_device,
             cfg.local_num_threads,
         ));
         *guard = Some(Arc::clone(&eng));
         Ok(eng)
+    }
+
+    pub fn stop_local_engine(&self) {
+        if let Ok(mut guard) = self.local_engine.lock() {
+            if let Some(eng) = guard.take() {
+                eng.stop_worker();
+            }
+        }
+    }
+
+    pub fn reset_local_engine(&self) {
+        self.stop_local_engine();
     }
 
     fn transcribe_local(
@@ -567,15 +725,18 @@ impl HybridTranscriber {
         wav_bytes: &[u8],
         hotwords: &[String],
         readings: &HashMap<String, Vec<String>>,
+        transcript_mode: TranscriptMode,
     ) -> Result<String, String> {
         let eng = self.ensure_local_engine(cfg)?;
         let (samples, sr) =
             decode_wav(wav_bytes, Some(300.0)).map_err(|e| format!("WAV エラー: {e:?}"))?;
+        let max_seg = eng.max_segment_sec();
         let pieces = split_on_pauses_tagged(
             &samples,
             sr,
             SegmentOptions {
-                max_segment_sec: MAX_SEGMENT_SEC,
+                max_segment_sec: max_seg,
+                min_segment_sec: (max_seg * 0.5).min(4.0),
                 ..Default::default()
             },
         );
@@ -585,7 +746,14 @@ impl HybridTranscriber {
         let mut texts = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let (t, _ms) = eng
-                .transcribe_with_alpha(&piece.samples, sr, &hw_csv, readings, keywords_alpha)
+                .transcribe_with_options(
+                    &piece.samples,
+                    sr,
+                    &hw_csv,
+                    readings,
+                    keywords_alpha,
+                    Some(transcript_mode),
+                )
                 .map_err(|e| format!("ローカル認識エラー: {e}"))?;
             texts.push((t, piece.cut));
         }
@@ -641,6 +809,9 @@ mod tests {
                     name: "AutoMac".into(),
                     id: "id-1".into(),
                     engine: "haas".into(),
+                    model: "Haas-ja-v1.0".into(),
+                    model_id: "haas-ja-v1.0".into(),
+                    available_models: Vec::new(),
                     max_segment_sec: Some(9.0),
                     provider: "speech.cpp-gpu".into(),
                     ai_available: false,

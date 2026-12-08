@@ -92,10 +92,106 @@
   applyHelpImages();
 
   $$('input[name="rec_place"]').forEach((r) => r.addEventListener("change", () => {
-    $("#server-fields").hidden = r.value !== "server" || !r.checked;
+    const isServer = r.value === "server" && r.checked;
+    $("#server-fields").hidden = !isServer;
+    $("#local-model-fields").hidden = isServer;
     syncLlmServerUi();
-    if (r.value === "server" && r.checked && !foundServers.length) renderFound(savedAsFound());
+    renderServerModelBox();
+    if (isServer && !foundServers.length) renderFound(savedAsFound());
   }));
+
+  function shortModelLabel(label) {
+    const s = String(label || "").trim();
+    if (!s) return "";
+    if (/cohere/i.test(s)) return "Cohere 2.0";
+    if (/haas/i.test(s)) return "Haas";
+    return s;
+  }
+
+  let localModels = [];
+  let lastLocalSetup = null;
+  let localSetupTimer = null;
+  function renderLocalModels(models, setupState) {
+    if (Array.isArray(models)) localModels = models;
+    if (setupState !== undefined) lastLocalSetup = setupState;
+    const findMeta = (id) => localModels.find((m) => m.id === id);
+    const applyBadge = (elId, id) => {
+      const el = $(elId);
+      if (!el) return;
+      const m = findMeta(id);
+      el.classList.remove("ok-text", "err-text");
+      if (!m) { el.textContent = ""; return; }
+      if (m.ready) {
+        el.textContent = "✓ このパソコンで使用可能";
+        el.classList.add("ok-text");
+      } else {
+        el.textContent = "未導入（下のボタンから用意できます）";
+      }
+    };
+    applyBadge("#local-model-st-haas", "haas-ja-v1.0");
+    applyBadge("#local-model-st-cohere", "cohere-transcribe-2.0");
+
+    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    const selMeta = findMeta(sel);
+    const row = $("#local-model-setup-row");
+    const btn = $("#btn-local-model-setup");
+    const stEl = $("#local-model-setup-status");
+    if (!row || !btn || !stEl) return;
+    stEl.classList.remove("err-text", "ok-text");
+
+    if (lastLocalSetup && lastLocalSetup.running) {
+      row.hidden = false;
+      btn.disabled = true;
+      btn.textContent = "用意しています…";
+      const pct = lastLocalSetup.total ? Math.min(100, Math.round((lastLocalSetup.done * 100) / lastLocalSetup.total)) : 0;
+      stEl.textContent = `${lastLocalSetup.label || "準備中"} (${pct}%)`;
+      return;
+    }
+
+    if (selMeta && !selMeta.ready) {
+      row.hidden = false;
+      btn.disabled = false;
+      btn.textContent = `${selMeta.name} を用意する（${selMeta.size_label}）`;
+      if (lastLocalSetup && lastLocalSetup.error && lastLocalSetup.model === sel) {
+        stEl.textContent = `用意できませんでした: ${lastLocalSetup.error}`;
+        stEl.classList.add("err-text");
+      } else {
+        stEl.textContent = "選ぶだけでは保存設定のみ変わります。ボタンを押すとこのパソコンにデータを用意します";
+      }
+    } else if (lastLocalSetup && lastLocalSetup.error && lastLocalSetup.model === sel) {
+      row.hidden = false;
+      btn.disabled = false;
+      btn.textContent = "もう一度用意する";
+      stEl.textContent = `用意できませんでした: ${lastLocalSetup.error}`;
+      stEl.classList.add("err-text");
+    } else {
+      row.hidden = true;
+    }
+  }
+  async function pollLocalSetup() {
+    clearTimeout(localSetupTimer);
+    try {
+      const r = await api("/api/local/setup");
+      const wasRunning = !!(lastLocalSetup && lastLocalSetup.running);
+      renderLocalModels(r.local_models, r.setup);
+      if (r.setup && r.setup.running) {
+        localSetupTimer = setTimeout(pollLocalSetup, 600);
+      } else if (wasRunning && r.setup && !r.setup.error) {
+        toast(`✓ ${r.setup.label || "用意できました"}`);
+        loadHeader();
+      }
+    } catch {}
+  }
+  $$('input[name="local_model"]').forEach((r) => r.addEventListener("change", () => {
+    renderLocalModels(localModels, lastLocalSetup);
+  }));
+  $("#btn-local-model-setup").addEventListener("click", async () => {
+    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    try {
+      await api("/api/local/setup", { model: sel });
+      pollLocalSetup();
+    } catch (e) { toast(e.message, "err"); }
+  });
 
   // ---- 辞書をほかのパソコンと合わせる ----
   function dictShareValue() {
@@ -183,7 +279,10 @@
     for (const s of list) {
       const row = document.createElement("label");
       row.className = "found-item";
+      const sInfo = findServerInfoByUrl(s.url);
       const kind = s.saved ? "" : s.ready ? (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? " ・ GPU" : " ・ CPU") : " ・ 準備中（データを読み込み中）";
+      const rawModel = s.model || (sInfo && sInfo.model) || "";
+      const modelTag = s.ready && rawModel ? shortModelLabel(rawModel) : "";
       const aiTag = !s.saved && s.ready && s.ai_available ? " ・ AI 整形あり" : "";
       const speed = s.saved ? "" : ` ・ 返事 ${Number(s.ms) || 0}ms`;
       const shown = serverNames[s.url] || s.name;
@@ -196,7 +295,7 @@
       const roleNote = !checked ? "" : isPref ? "" : "予備 ・ ";
       row.innerHTML = `<input type="checkbox" ${using.has(s.url) ? "checked" : ""}>
         <span class="srv-info"><input class="srv-name" maxlength="40" title="クリックで名前を変えられます">
-        <small>${esc([roleNote.replace(/ ・ $/, ""), s.via, kind.replace(/^ ・ /, ""), aiTag.replace(/^ ・ /, ""), speed.replace(/^ ・ /, ""), `${/^100\./.test(ipOf(s.url)) ? "Tailscale" : "家のネットワーク"} ${ipOf(s.url)}`].filter(Boolean).join(" ・ "))}</small></span>
+        <small>${esc([roleNote.replace(/ ・ $/, ""), s.via, modelTag, kind.replace(/^ ・ /, ""), aiTag.replace(/^ ・ /, ""), speed.replace(/^ ・ /, ""), `${/^100\./.test(ipOf(s.url)) ? "Tailscale" : "家のネットワーク"} ${ipOf(s.url)}`].filter(Boolean).join(" ・ "))}</small></span>
         ${role}<span class="srv-edit" aria-hidden="true">✎</span>`;
       const roleBtn = row.querySelector("button.srv-role");
       if (roleBtn) roleBtn.addEventListener("click", (e) => {
@@ -204,6 +303,7 @@
         preferredServer = s.url;
         renderFound(foundServers);
         syncLlmServerUi();
+        renderServerModelBox();
         autoSaveServers(`✓ いつも「${serverNames[s.url] || s.name}」を使います`);
       });
       const nameIn = row.querySelector(".srv-name");
@@ -234,6 +334,7 @@
         if (!e.target.checked && preferredServer === s.url) preferredServer = "";
         renderFound(foundServers);
         syncLlmServerUi();
+        renderServerModelBox();
         autoSaveServers("✓ 使うパソコンを変えました");
       });
       box.appendChild(row);
@@ -270,6 +371,9 @@
           ...(serverInfo[s.url] || {}),
           name: s.name,
           provider: s.provider,
+          engine: s.engine || "",
+          model: s.model || "",
+          model_id: s.model_id || "",
           version: s.version,
           ai_available: !!s.ai_available,
           ai_model: s.ai_model || "",
@@ -277,6 +381,7 @@
       }
       renderFound(displayList);
       syncLlmServerUi();
+      renderServerModelBox();
       const readyList = list.filter((s) => s.ready);
       const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
@@ -313,7 +418,73 @@
     const searched = foundServers.filter((s) => !s.saved);
     renderFound(searched.length ? searched : savedAsFound());
     syncLlmServerUi();
+    renderServerModelBox();
   });
+
+  let serverModelSwitching = false;
+  function serverModelDesc(id) {
+    if (id === "cohere-transcribe-2.0") {
+      return "高精度・14言語・フィラー除去内蔵（辞書ブースト非対応）";
+    }
+    return "日本語特化・超高速・辞書ブースト対応";
+  }
+  function renderServerModelBox() {
+    const box = $("#server-model-box");
+    const choices = $("#server-model-choices");
+    const statusEl = $("#server-model-status");
+    const labelEl = $("#server-model-label");
+    if (!box || !choices || !statusEl || !labelEl) return;
+    const meta = primaryServerMeta();
+    const models = meta.info && Array.isArray(meta.info.available_models) ? meta.info.available_models : [];
+    if (meta.place !== "server" || !meta.target || !models.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    labelEl.textContent = `${meta.name} で使う音声認識モデル`;
+    choices.innerHTML = "";
+    const curId = meta.info.model_id || (meta.info.engine === "cohere" ? "cohere-transcribe-2.0" : "haas-ja-v1.0");
+    for (const m of models) {
+      const opt = document.createElement("label");
+      opt.className = "place-opt" + (m.ready ? "" : " disabled");
+      const active = curId === m.id;
+      const stateText = !m.ready
+        ? "未導入（サーバー側で用意が必要です）"
+        : active
+          ? "使用中"
+          : "切り替え可能";
+      opt.innerHTML = `<input type="radio" name="server_model_choice" value="${esc(m.id)}" ${active ? "checked" : ""} ${m.ready && !serverModelSwitching ? "" : "disabled"}>
+        <span><b>${esc(m.name)}</b><small>${esc(serverModelDesc(m.id))}</small><small class="model-status ${m.ready && active ? "ok-text" : ""}">${esc(stateText)}</small></span>`;
+      const radio = opt.querySelector("input");
+      radio.addEventListener("change", async () => {
+        if (!radio.checked || serverModelSwitching || !m.ready) return;
+        serverModelSwitching = true;
+        statusEl.classList.remove("err-text", "ok-text");
+        statusEl.textContent = `${m.name} に切り替えています…`;
+        renderServerModelBox();
+        try {
+          const r = await api("/api/server/model", { url: meta.target, model: m.id });
+          if (r.server_info) serverInfo = { ...r.server_info };
+          statusEl.classList.add("ok-text");
+          statusEl.textContent = `✓ ${m.name} に切り替えました`;
+          toast(`✓ サーバーのモデルを ${m.name} に切り替えました`);
+        } catch (e) {
+          statusEl.classList.add("err-text");
+          statusEl.textContent = `切り替えられませんでした: ${e.message}`;
+          toast(e.message, "err");
+        } finally {
+          serverModelSwitching = false;
+          renderFound(foundServers.length ? foundServers : savedAsFound());
+          renderServerModelBox();
+          loadHeader();
+        }
+      });
+      choices.appendChild(opt);
+    }
+    if (!serverModelSwitching && !statusEl.textContent) {
+      statusEl.textContent = "サーバーに入っているモデルをその場で切り替えられます";
+    }
+  }
 
   // 設定: 左の項目を押すと、その項目だけを出す（最後に見た項目を覚えておく）
   function showSettingsSection(sec) {
@@ -492,10 +663,13 @@
   }
   function renderHeader(st) {
     reloadIfVersionChanged(st.version);
-    $("#hdr-backend").textContent = st.server_name && String(st.backend || "").startsWith("LAN")
-      ? `${st.server_name} で認識` : friendlyStatus(st.backend);
+    const isLan = String(st.backend || "").startsWith("LAN");
+    const isLoc = String(st.backend || "").startsWith("Local");
+    const mTag = st.active_model && (isLan || isLoc) ? `（${shortModelLabel(st.active_model)}）` : "";
+    $("#hdr-backend").textContent = st.server_name && isLan
+      ? `${st.server_name} で認識${mTag}` : `${friendlyStatus(st.backend)}${mTag}`;
     $("#conn").title = st.backend ? `くわしく: ${st.backend}` : "";
-    $("#conn").dataset.state = (st.backend || "").startsWith("LAN") ? "ok" : "local";
+    $("#conn").dataset.state = isLan ? "ok" : "local";
     $("#hdr-hotkey").textContent = friendlyKey(st.hotkey || "ralt") + (st.hotkey_extra ? ` / ${friendlyKey(st.hotkey_extra)}` : "");
     $$(".help-hk").forEach((k) => { k.textContent = friendlyKey(st.hotkey || "ralt"); });
     const cc = $("#cand-count");
@@ -1339,9 +1513,15 @@
     preferredServer = s.preferred_server || "";
     Object.keys(serverNames).forEach((u) => userNamed.add(u));
     renderFound(savedAsFound());
-    $$('input[name="rec_place"]').forEach((r) => { r.checked = r.value === (s.recognition_place || "local"); });
-    $("#server-fields").hidden = (s.recognition_place || "local") !== "server";
+    const placeVal = s.recognition_place || "local";
+    $$('input[name="rec_place"]').forEach((r) => { r.checked = r.value === placeVal; });
+    $$('input[name="local_model"]').forEach((r) => { r.checked = r.value === (s.local_model || "haas-ja-v1.0"); });
+    $("#local-model-fields").hidden = placeVal === "server";
+    $("#server-fields").hidden = placeVal !== "server";
     $("#set-local-fb").checked = !!s.local_fallback;
+    renderLocalModels(s.local_models || [], s.local_setup || null);
+    if (s.local_setup && s.local_setup.running) pollLocalSetup();
+    renderServerModelBox();
     $$('input[name="dict_share"]').forEach((r) => { r.checked = r.value === (s.dict_share || ""); });
     $("#set-dict-folder").value = s.dict_share_folder || "";
     $("#set-dict-name").value = s.dict_share_name || "shared";
@@ -1706,6 +1886,7 @@
         server_names: Object.fromEntries(serverLines().filter((u) => serverNames[u]).map((u) => [u, serverNames[u]])),
         preferred_server: serverLines().includes(preferredServer) ? preferredServer : "",
         recognition_place: ($('input[name="rec_place"]:checked') || {}).value || "local",
+        local_model: ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0",
         local_fallback: $("#set-local-fb").checked,
         dict_share: dictShareValue(),
         dict_share_folder: $("#set-dict-folder").value.trim(),
@@ -1755,8 +1936,8 @@
     }
     // 「文末の「。」をつけない」がオンなら、チャットアプリだけの設定は意味がないので出さない
     if (e.target.id === "set-strip-period") $("#app-rules-row").hidden = e.target.checked;
-    // サーバーの一覧・名前・アドレスの欄は、それぞれ自分で保存している
-    if (e.target.closest("#found-servers") || e.target.id === "set-servers") return;
+    // サーバーの一覧・名前・アドレス・モデル切替の欄は、それぞれ自分で通信している
+    if (e.target.closest("#found-servers") || e.target.closest("#server-model-box") || e.target.id === "set-servers") return;
     // 同期フォルダを選んだのに、置く場所がまだ空なら、決まるまで待つ
     if (dictShareValue() === "folder" && !$("#set-dict-folder").value.trim()) {
       noteSaved("置くフォルダを選ぶと保存します");

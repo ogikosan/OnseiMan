@@ -1,32 +1,202 @@
-//! speech.cpp（MIT）と Haas-ja-v1.0（Apache-2.0）の GGUF を、OnseiMan のフォルダの中に用意する。
+//! speech.cpp（MIT）と ASR モデル（Haas-ja-v1.0 / Cohere Transcribe 2.0、ともに Apache-2.0）の GGUF を、
+//! OnseiMan のフォルダの中に用意する。
 //!
 //! - speech.cpp: Windows は Vulkan 版（CPU でも動く）、Mac は Metal 版。置き場所は `tools/speech/`。
-//! - Haas-ja-v1.0 の Q8_0（0.66GB）: `models/haas-ja/`。
+//! - Haas-ja-v1.0 の Q8_0（約 0.66 GB）: `models/haas-ja/`。
+//! - Cohere Transcribe 2.0 の Q8_0（約 2.29 GB）: `models/cohere-transcribe-2/`。
 //! - どちらも決まった版に固定し、ダウンロードしたあと確認用の値（SHA-256）を確かめる。
 //! - パソコン全体には何も入れない（PATH も変えない）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.11.2";
+pub const VERSION: &str = "0.14.0";
+const VERSION_MARKER: &str = ".speech-version";
+
 /// 配布元（GitHub の Releases の SHA256SUMS）が示す確認用の値
 const TOOL_WINDOWS: (&str, &str) = (
-    "speech-0.11.2-windows-x64-vulkan.zip",
-    "2cf46f0351a2a90b9ce0bfb83cf63ac209ca31c88df9a5bc0126898a20a58586",
+    "speech-0.14.0-windows-x64-vulkan.zip",
+    "fab2f6b64809ac5087a157d6f886f33cf25f0180c6b4db9ea7af0109d86f09d0",
 );
 const TOOL_MAC: (&str, &str) = (
-    "speech-0.11.2-macos-arm64-metal.zip",
-    "1984a2742131bfa0048b932853c94859618bdc383e5dbbea1a1006fd8baece23",
+    "speech-0.14.0-macos-arm64-metal.zip",
+    "b1b75241d7a925b65568080520bf488e3c2664afb475ee92a6d1af0ed5c16a88",
 );
+
 pub const MODEL_FILE: &str = "Haas-616M-ja-v1.0-Q8_0.gguf";
 const MODEL_REVISION: &str = "6b965d5007ba780585de51549d57a8c1c0d67c7e";
 /// Hugging Face が示す確認用の値（LFS の oid）
 const MODEL_SHA256: &str = "cd5f60b2f1c411404b83fca4a65e3ce30a26d9e951b6a346529e65f22758afeb";
 pub const MODEL_BYTES: u64 = 656_381_472;
+
+const COHERE_MODEL_FILE: &str = "cohere-transcribe-2.1B-v2.0-Q8_0.gguf";
+const COHERE_MODEL_REVISION: &str = "2216e3e003943341daeebb0bdcd82cf9f749c188";
+const COHERE_MODEL_SHA256: &str =
+    "1c4cd29d85424305b0f9b0b16b730a153e36fd0dd80f1e66a0f2f120c31caf7a";
+const COHERE_MODEL_BYTES: u64 = 2_294_619_296;
+
+/// OnseiMan が切り替えられるローカル音声認識モデル。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AsrModel {
+    #[default]
+    HaasJa,
+    CohereTranscribe2,
+}
+
+impl AsrModel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "haas" | "haas-ja" | "haas-ja-v1.0" => Some(Self::HaasJa),
+            "cohere" | "cohere-transcribe-2" | "cohere-transcribe-2.0" => {
+                Some(Self::CohereTranscribe2)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn from_config(raw: &str) -> Self {
+        if raw.trim().is_empty() {
+            Self::HaasJa
+        } else {
+            Self::parse(raw).unwrap_or(Self::HaasJa)
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CohereTranscribe2,
+            _ => Self::HaasJa,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::HaasJa => 0,
+            Self::CohereTranscribe2 => 1,
+        }
+    }
+
+    pub const fn all() -> &'static [AsrModel] {
+        &[Self::HaasJa, Self::CohereTranscribe2]
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::HaasJa => "haas-ja-v1.0",
+            Self::CohereTranscribe2 => "cohere-transcribe-2.0",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::HaasJa => "Haas-ja-v1.0",
+            Self::CohereTranscribe2 => "cohere-transcribe-2.0",
+        }
+    }
+
+    pub const fn ui_label(self) -> &'static str {
+        match self {
+            Self::HaasJa => "Haas-ja-v1.0",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2.0",
+        }
+    }
+
+    pub const fn engine_tag(self) -> &'static str {
+        match self {
+            Self::HaasJa => "haas",
+            Self::CohereTranscribe2 => "cohere",
+        }
+    }
+
+    pub const fn max_segment_sec(self) -> f64 {
+        match self {
+            Self::HaasJa => 9.0,
+            Self::CohereTranscribe2 => 25.0,
+        }
+    }
+
+    pub const fn supports_keywords(self) -> bool {
+        match self {
+            Self::HaasJa => true,
+            Self::CohereTranscribe2 => false,
+        }
+    }
+
+    pub const fn min_speech_cpp_version(self) -> (u32, u32, u32) {
+        match self {
+            Self::HaasJa => (0, 11, 0),
+            Self::CohereTranscribe2 => (0, 14, 0),
+        }
+    }
+
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::HaasJa => "haas-ja",
+            Self::CohereTranscribe2 => "cohere-transcribe-2",
+        }
+    }
+
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::HaasJa => MODEL_FILE,
+            Self::CohereTranscribe2 => COHERE_MODEL_FILE,
+        }
+    }
+
+    pub const fn repo(self) -> &'static str {
+        match self {
+            Self::HaasJa => "sakasegawa/Haas-ja-v1.0-GGUF",
+            Self::CohereTranscribe2 => "sakasegawa/cohere-transcribe-2.0-GGUF",
+        }
+    }
+
+    pub const fn revision(self) -> &'static str {
+        match self {
+            Self::HaasJa => MODEL_REVISION,
+            Self::CohereTranscribe2 => COHERE_MODEL_REVISION,
+        }
+    }
+
+    pub const fn sha256(self) -> &'static str {
+        match self {
+            Self::HaasJa => MODEL_SHA256,
+            Self::CohereTranscribe2 => COHERE_MODEL_SHA256,
+        }
+    }
+
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::HaasJa => MODEL_BYTES,
+            Self::CohereTranscribe2 => COHERE_MODEL_BYTES,
+        }
+    }
+
+    pub const fn size_label(self) -> &'static str {
+        match self {
+            Self::HaasJa => "約 0.66 GB",
+            Self::CohereTranscribe2 => "約 2.29 GB",
+        }
+    }
+
+    pub const fn download_label(self) -> &'static str {
+        match self {
+            Self::HaasJa => "Haas-ja の聞き取りのデータ（約 0.66GB）",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2.0 の聞き取りのデータ（約 2.29GB）",
+        }
+    }
+
+    pub const fn short_desc(self) -> &'static str {
+        match self {
+            Self::HaasJa => "日本語特化・超高速・辞書ブースト対応",
+            Self::CohereTranscribe2 => "高精度・14言語・フィラー除去内蔵（辞書ブースト非対応）",
+        }
+    }
+}
 
 /// (何をしているか, 済んだバイト, 全部のバイト)
 pub type Progress<'a> = &'a mut dyn FnMut(&str, u64, u64);
@@ -46,8 +216,14 @@ pub fn tool_dir(root: &Path) -> PathBuf {
     root.join("tools").join("speech")
 }
 
+pub fn model_path_for(root: &Path, model: AsrModel) -> PathBuf {
+    root.join("models")
+        .join(model.dir_name())
+        .join(model.file_name())
+}
+
 pub fn model_path(root: &Path) -> PathBuf {
-    root.join("models").join("haas-ja").join(MODEL_FILE)
+    model_path_for(root, AsrModel::HaasJa)
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -64,50 +240,121 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub fn find_exe(root: &Path) -> Option<PathBuf> {
+pub fn find_exe_in(dir: &Path) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "speech.exe"
     } else {
         "speech"
     };
     let mut files = Vec::new();
-    walk(&tool_dir(root), &mut files);
+    walk(dir, &mut files);
     files.sort();
     files
         .into_iter()
         .find(|p| p.file_name().is_some_and(|n| n == name))
 }
 
-/// 部品が揃っているか（大きさだけ確かめる。中身はダウンロードのときに確かめてある）。
-pub fn ready(root: &Path) -> bool {
-    find_exe(root).is_some()
-        && fs::metadata(model_path(root))
-            .map(|m| m.is_file() && m.len() == MODEL_BYTES)
+pub fn find_exe(root: &Path) -> Option<PathBuf> {
+    find_exe_in(&tool_dir(root))
+}
+
+/// `"0.14.0"` や `"speech.cpp 0.11.2, C API 4.3"` から `(major, minor, patch)` を取り出す。
+pub fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    for tok in raw.split_whitespace() {
+        let cleaned = tok
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .trim_end_matches(|c: char| !c.is_ascii_digit());
+        if cleaned.is_empty() {
+            continue;
+        }
+        let mut parts = cleaned.split('.');
+        let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min), Ok(pat)) = (a.parse(), b.parse(), c.parse()) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// 配置済みの `speech.cpp` のバージョンを返す（マーカーファイル優先、なければ `--version` を照会）。
+pub fn tool_version(root: &Path) -> Option<(u32, u32, u32)> {
+    if let Ok(raw) = fs::read_to_string(tool_dir(root).join(VERSION_MARKER)) {
+        if let Some(v) = parse_version_tuple(&raw) {
+            return Some(v);
+        }
+    }
+    let exe = find_exe(root)?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        combined.push(' ');
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    parse_version_tuple(&combined)
+}
+
+/// 配置済みの `speech.cpp` が指定モデルに対応しているか判定する。
+pub fn tool_supports(root: &Path, model: AsrModel) -> bool {
+    if find_exe(root).is_none() {
+        return false;
+    }
+    if model == AsrModel::HaasJa {
+        return true;
+    }
+    tool_version(root).is_some_and(|v| v >= model.min_speech_cpp_version())
+}
+
+/// 指定モデルを使う部品が揃っているか（大きさだけ確かめる。中身はダウンロード・読込時に確かめる）。
+pub fn ready_for(root: &Path, model: AsrModel) -> bool {
+    tool_supports(root, model)
+        && fs::metadata(model_path_for(root, model))
+            .map(|m| m.is_file() && m.len() == model.bytes())
             .unwrap_or(false)
 }
 
+/// 部品が揃っているか（大きさだけ確かめる。中身はダウンロードのときに確かめてある）。
+pub fn ready(root: &Path) -> bool {
+    ready_for(root, AsrModel::HaasJa)
+}
+
 /// モデルのファイルサイズと SHA-256 を検証する（起動時の破損・改ざん検知）。
-pub fn verify_model(root: &Path) -> Result<(), String> {
-    let path = model_path(root);
+pub fn verify_model_for(root: &Path, model: AsrModel) -> Result<(), String> {
+    let path = model_path_for(root, model);
+    let label = model.display_name();
     let meta = fs::metadata(&path).map_err(|_| {
-        "Haas-ja のモデルファイルが見つかりません。セットアップをやり直してください".to_string()
+        format!("{label} のモデルファイルが見つかりません。セットアップをやり直してください")
     })?;
-    if !meta.is_file() || meta.len() != MODEL_BYTES {
+    if !meta.is_file() || meta.len() != model.bytes() {
         return Err(format!(
-            "Haas-ja のモデルファイルのサイズが一致しません（{} バイト / 期待値 {} バイト）。破損の可能性があるため再取得してください",
+            "{label} のモデルファイルのサイズが一致しません（{} バイト / 期待値 {} バイト）。破損の可能性があるため再取得してください",
             meta.len(),
-            MODEL_BYTES
+            model.bytes()
         ));
     }
     let actual = sha256_of(&path)
-        .map_err(|e| format!("Haas-ja のモデルファイルを読み込めませんでした: {e}"))?;
-    if actual != MODEL_SHA256 {
-        return Err(
-            "Haas-ja のモデルファイルの SHA-256 が一致しません。ファイルが破損しているか書き換わっています。削除して再取得してください"
-                .to_string(),
-        );
+        .map_err(|e| format!("{label} のモデルファイルを読み込めませんでした: {e}"))?;
+    if actual != model.sha256() {
+        return Err(format!(
+            "{label} のモデルファイルの SHA-256 が一致しません。ファイルが破損しているか書き換わっています。削除して再取得してください"
+        ));
     }
     Ok(())
+}
+
+/// Haas-ja のモデルファイルサイズと SHA-256 を検証する（後方互換用ラッパー）。
+pub fn verify_model(root: &Path) -> Result<(), String> {
+    verify_model_for(root, AsrModel::HaasJa)
 }
 
 fn sha256_of(path: &Path) -> std::io::Result<String> {
@@ -234,12 +481,13 @@ fn make_executable(dir: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_dir: &Path) {}
 
-/// 揃っていなければ取ってくる。この機械で使えないとき（Windows x64・Apple の Mac 以外）は Ok(false)。
-pub fn ensure(root: &Path, progress: Progress) -> Result<bool, String> {
+/// 配置済みの `speech.cpp` を必要に応じて `VERSION` へ用意・更新する。
+pub fn ensure_tool(root: &Path, progress: Progress) -> Result<bool, String> {
     let Some((name, sha)) = tool_for_this_machine() else {
         return Ok(false);
     };
-    if find_exe(root).is_none() {
+    let target_ver = parse_version_tuple(VERSION);
+    if find_exe(root).is_none() || (target_ver.is_some() && tool_version(root) != target_ver) {
         let tmp = tempfile::Builder::new()
             .prefix("onseiman-speech-")
             .tempdir()
@@ -248,29 +496,84 @@ pub fn ensure(root: &Path, progress: Progress) -> Result<bool, String> {
         let url =
             format!("https://github.com/nyosegawa/speech.cpp/releases/download/v{VERSION}/{name}");
         download(&url, &z, sha, "聞き取りの道具（speech.cpp）", progress)?;
-        let d = tool_dir(root);
-        fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-        extract_zip(&z, &d)?;
-        make_executable(&d);
-        if find_exe(root).is_none() {
+
+        let tools_parent = root.join("tools");
+        fs::create_dir_all(&tools_parent).map_err(|e| e.to_string())?;
+        let new_dir = tools_parent.join("speech.new");
+        let old_dir = tools_parent.join("speech.old");
+        let cur_dir = tool_dir(root);
+        let _ = fs::remove_dir_all(&new_dir);
+        let _ = fs::remove_dir_all(&old_dir);
+        fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
+        if let Err(e) = extract_zip(&z, &new_dir) {
+            let _ = fs::remove_dir_all(&new_dir);
+            return Err(e);
+        }
+        make_executable(&new_dir);
+        if find_exe_in(&new_dir).is_none() {
+            let _ = fs::remove_dir_all(&new_dir);
             return Err("speech.cpp の実行ファイルが見つかりません".into());
         }
+        let _ = fs::write(new_dir.join(VERSION_MARKER), VERSION);
+
+        let moved_old = if cur_dir.exists() {
+            if let Err(e) = fs::rename(&cur_dir, &old_dir) {
+                let _ = fs::remove_dir_all(&new_dir);
+                return Err(format!(
+                    "古い speech.cpp を切り替えられませんでした（使用中かもしれません）: {e}"
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        if let Err(e) = fs::rename(&new_dir, &cur_dir) {
+            if moved_old {
+                let _ = fs::rename(&old_dir, &cur_dir);
+            }
+            let _ = fs::remove_dir_all(&new_dir);
+            return Err(format!("speech.cpp を配置できませんでした: {e}"));
+        }
+        if moved_old {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
+    } else if !tool_dir(root).join(VERSION_MARKER).is_file() {
+        // 既に最新版が置かれている場合、次回の版判定で毎回プロセス起動しないよう記録する
+        let _ = fs::write(tool_dir(root).join(VERSION_MARKER), VERSION);
     }
-    let m = model_path(root);
+    Ok(true)
+}
+
+/// 指定モデルの speech.cpp と GGUF が揃っていなければ用意する。
+pub fn ensure_for(root: &Path, model: AsrModel, progress: Progress) -> Result<bool, String> {
+    if !ensure_tool(root, progress)? {
+        return Ok(false);
+    }
+    let m = model_path_for(root, model);
     if !fs::metadata(&m)
-        .map(|x| x.is_file() && x.len() == MODEL_BYTES)
+        .map(|x| x.is_file() && x.len() == model.bytes())
         .unwrap_or(false)
     {
-        let url = format!("https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/{MODEL_REVISION}/{MODEL_FILE}");
+        let url = format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            model.repo(),
+            model.revision(),
+            model.file_name()
+        );
         download(
             &url,
             &m,
-            MODEL_SHA256,
-            "Haas-ja の聞き取りのデータ（約 0.66GB）",
+            model.sha256(),
+            model.download_label(),
             progress,
         )?;
     }
     Ok(true)
+}
+
+/// 揃っていなければ取ってくる。この機械で使えないとき（Windows x64・Apple の Mac 以外）は Ok(false)。
+pub fn ensure(root: &Path, progress: Progress) -> Result<bool, String> {
+    ensure_for(root, AsrModel::HaasJa, progress)
 }
 
 #[cfg(test)]
@@ -321,6 +624,7 @@ mod tests {
     fn not_ready_when_nothing_is_there() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(!ready(tmp.path()));
+        assert!(!ready_for(tmp.path(), AsrModel::CohereTranscribe2));
         assert!(find_exe(tmp.path()).is_none());
     }
 
@@ -328,11 +632,71 @@ mod tests {
     fn verify_model_rejects_missing_or_wrong_size_file() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(verify_model(tmp.path()).is_err());
+        assert!(verify_model_for(tmp.path(), AsrModel::CohereTranscribe2).is_err());
 
         let m = model_path(tmp.path());
         fs::create_dir_all(m.parent().unwrap()).unwrap();
         fs::write(&m, b"corrupted").unwrap();
         let err = verify_model(tmp.path()).unwrap_err();
         assert!(err.contains("サイズ"));
+
+        let cm = model_path_for(tmp.path(), AsrModel::CohereTranscribe2);
+        fs::create_dir_all(cm.parent().unwrap()).unwrap();
+        fs::write(&cm, b"corrupted").unwrap();
+        let cerr = verify_model_for(tmp.path(), AsrModel::CohereTranscribe2).unwrap_err();
+        assert!(cerr.contains("サイズ"));
+        assert!(cerr.contains("cohere-transcribe-2.0"));
+    }
+
+    #[test]
+    fn asr_model_parse_and_metadata() {
+        assert_eq!(AsrModel::parse("haas"), Some(AsrModel::HaasJa));
+        assert_eq!(AsrModel::parse("haas-ja-v1.0"), Some(AsrModel::HaasJa));
+        assert_eq!(
+            AsrModel::parse("cohere-transcribe-2.0"),
+            Some(AsrModel::CohereTranscribe2)
+        );
+        assert_eq!(
+            AsrModel::parse("  COHERE "),
+            Some(AsrModel::CohereTranscribe2)
+        );
+        assert_eq!(AsrModel::parse("unknown"), None);
+        assert_eq!(AsrModel::from_config(""), AsrModel::HaasJa);
+        assert_eq!(AsrModel::from_config("bad"), AsrModel::HaasJa);
+        assert_eq!(
+            AsrModel::from_config("cohere-transcribe-2"),
+            AsrModel::CohereTranscribe2
+        );
+        assert!(AsrModel::HaasJa.supports_keywords());
+        assert!(!AsrModel::CohereTranscribe2.supports_keywords());
+        assert_eq!(AsrModel::HaasJa.max_segment_sec(), 9.0);
+        assert_eq!(AsrModel::CohereTranscribe2.max_segment_sec(), 25.0);
+    }
+
+    #[test]
+    fn parse_version_and_tool_support_work() {
+        assert_eq!(parse_version_tuple("0.14.0"), Some((0, 14, 0)));
+        assert_eq!(
+            parse_version_tuple("speech.cpp 0.11.2, C API 4.3"),
+            Some((0, 11, 2))
+        );
+        assert_eq!(parse_version_tuple("no version here"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let td = tool_dir(tmp.path());
+        fs::create_dir_all(&td).unwrap();
+        let exe = if cfg!(windows) {
+            td.join("speech.exe")
+        } else {
+            td.join("speech")
+        };
+        fs::write(&exe, b"stub").unwrap();
+        fs::write(td.join(VERSION_MARKER), "0.11.2").unwrap();
+        assert!(tool_supports(tmp.path(), AsrModel::HaasJa));
+        assert!(!tool_supports(tmp.path(), AsrModel::CohereTranscribe2));
+
+        fs::write(td.join(VERSION_MARKER), "0.14.0").unwrap();
+        assert!(tool_supports(tmp.path(), AsrModel::HaasJa));
+        assert!(tool_supports(tmp.path(), AsrModel::CohereTranscribe2));
     }
 }

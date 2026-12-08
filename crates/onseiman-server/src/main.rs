@@ -1,19 +1,19 @@
 //! 認識役を起動する。
 //!
 //! ```text
-//! onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--root <OnseiMan のフォルダ>]
-//! onseiman-server setup [--root <OnseiMan のフォルダ>]     聞き取りの部品（speech.cpp と Haas-ja）を用意する
+//! onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <OnseiMan のフォルダ>]
+//! onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <OnseiMan のフォルダ>]
 //! ```
 //!
 //! `--root` を付けなければ、この実行ファイルのあるフォルダを OnseiMan のフォルダとして使う
-//! （その中の `tools/speech`・`models/haas-ja`・`server_data` を使う）。
+//! （その中の `tools/speech`・`models/`・`server_data` を使う）。
 
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use onseiman_server::{app, is_loopback_http_url, log, AiConfig, Config, Limits};
-use onseiman_speech::{setup, SpeechEngine};
+use onseiman_server::{app, is_loopback_http_url, log, AiConfig, AsrConfig, Config, Limits};
+use onseiman_speech::{setup, AsrModel, SpeechEngine};
 
 struct Args {
     setup: bool,
@@ -21,6 +21,7 @@ struct Args {
     port: u16,
     threads: u32,
     device: String,
+    model: Option<String>,
     root: PathBuf,
     ai_model: Option<String>,
     ai_url: Option<String>,
@@ -50,6 +51,10 @@ fn parse_args() -> Result<Args, String> {
             .parse()
             .map_err(|_| "ONSEIMAN_THREADS が数字ではありません")?,
         device: env_or("ONSEIMAN_DEVICE", ""),
+        model: std::env::var("ONSEIMAN_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         root: std::env::var_os("ONSEIMAN_ROOT")
             .map(PathBuf::from)
             .unwrap_or(exe_dir),
@@ -78,6 +83,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--threads が数字ではありません")?
             }
             "--device" => a.device = value("--device")?,
+            "--model" => a.model = Some(value("--model")?),
             "--root" => a.root = PathBuf::from(value("--root")?),
             "--ai-model" => a.ai_model = Some(value("--ai-model")?),
             "--ai-url" => a.ai_url = Some(value("--ai-url")?),
@@ -88,9 +94,9 @@ fn parse_args() -> Result<Args, String> {
                 value("--provider")?;
             }
             "-h" | "--help" => {
-                println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--root <フォルダ>]");
+                println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <フォルダ>]");
                 println!("                [--ai-model <モデル名>] [--ai-url http://127.0.0.1:11434] [--ai-keep-alive 30m] [--no-ai]");
-                println!("onseiman-server setup [--root <フォルダ>]   聞き取りの部品を用意する");
+                println!("onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <フォルダ>]");
                 std::process::exit(0);
             }
             other => return Err(format!("分からない指定です: {other}")),
@@ -99,8 +105,29 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+fn resolve_setup_models(spec: Option<&str>) -> Result<Vec<AsrModel>, String> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(vec![AsrModel::HaasJa]);
+    };
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(AsrModel::all().to_vec());
+    }
+    AsrModel::parse(raw)
+        .map(|m| vec![m])
+        .ok_or_else(|| {
+            format!("不明なモデル名です: {raw}（haas-ja-v1.0 / cohere-transcribe-2.0 / all を指定してください）")
+        })
+}
+
 /// 聞き取りの部品を用意する（進み具合を 10% ごとに出す）。
-fn run_setup(root: &std::path::Path) -> i32 {
+fn run_setup(root: &std::path::Path, model_spec: Option<&str>) -> i32 {
+    let models = match resolve_setup_models(model_spec) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     let mut last = (String::new(), u64::MAX);
     let mut show = |label: &str, done: u64, total: u64| {
         let pct = (done * 100).checked_div(total).unwrap_or(0);
@@ -109,20 +136,21 @@ fn run_setup(root: &std::path::Path) -> i32 {
             println!("  {label}: {pct}%");
         }
     };
-    match setup::ensure(root, &mut show) {
-        Ok(true) => {
-            println!("用意できました");
-            0
-        }
-        Ok(false) => {
-            println!("この機械では使えません（Windows x64 か、Apple の Mac で使えます）");
-            2
-        }
-        Err(e) => {
-            println!("用意できませんでした: {e}");
-            1
+    for model in models {
+        match setup::ensure_for(root, model, &mut show) {
+            Ok(true) => {}
+            Ok(false) => {
+                println!("この機械では使えません（Windows x64 か、Apple の Mac で使えます）");
+                return 2;
+            }
+            Err(e) => {
+                println!("用意できませんでした ({}): {e}", model.display_name());
+                return 1;
+            }
         }
     }
+    println!("用意できました");
+    0
 }
 
 /// このパソコンのアドレス（つなぐ側に手で書くとき用）。(種類, IP) の一覧。
@@ -178,22 +206,54 @@ fn main() {
         }
     };
     if args.setup {
-        std::process::exit(run_setup(&args.root));
+        std::process::exit(run_setup(&args.root, args.model.as_deref()));
     }
-    if !setup::ready(&args.root) {
+    let data_dir = std::env::var_os("ONSEIMAN_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.root.join("server_data"));
+    let asr_cfg_path = data_dir.join("asr_config.json");
+
+    let startup_model = if let Some(ref raw) = args.model {
+        let Some(m) = AsrModel::parse(raw) else {
+            eprintln!("不明なモデル名です: {raw}（haas-ja-v1.0 / cohere-transcribe-2.0 を指定してください）");
+            std::process::exit(2);
+        };
+        if !setup::ready_for(&args.root, m) {
+            println!(
+                "聞き取りの部品がありません。「onseiman-server setup --model {}」で用意してください。",
+                m.id()
+            );
+            println!("（さがした場所: {}）", args.root.display());
+            std::process::exit(1);
+        }
+        m
+    } else if let Some(saved) =
+        AsrConfig::load_file(&asr_cfg_path).filter(|&m| setup::ready_for(&args.root, m))
+    {
+        saved
+    } else if let Some(found) = AsrModel::all()
+        .iter()
+        .copied()
+        .find(|&m| setup::ready_for(&args.root, m))
+    {
+        found
+    } else {
         println!("聞き取りの部品がありません。「onseiman-server setup」で用意してください。");
         println!("（さがした場所: {}）", args.root.display());
         std::process::exit(1);
-    }
-    let engine = Arc::new(SpeechEngine::new(&args.root, &args.device, args.threads));
+    };
+
+    let engine = Arc::new(SpeechEngine::new_with_model(
+        &args.root,
+        startup_model,
+        &args.device,
+        args.threads,
+    ));
     if let Err(e) = engine.load() {
         eprintln!("{e}");
         std::process::exit(1);
     }
     let server_name = gethostname::gethostname().to_string_lossy().into_owned();
-    let data_dir = std::env::var_os("ONSEIMAN_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| args.root.join("server_data"));
     let ai_cfg_path = data_dir.join("ai_config.json");
     let mut ai = match AiConfig::load_file(&ai_cfg_path) {
         Ok(c) => c,
@@ -257,6 +317,7 @@ fn main() {
     }
     let cfg = Config {
         dict_dir: data_dir.join("dicts"),
+        asr_config_path: Some(asr_cfg_path),
         server_name: server_name.clone(),
         limits: Limits::default(),
         ai,

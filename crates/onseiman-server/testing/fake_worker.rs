@@ -73,12 +73,24 @@ fn main() {
                 } else {
                     String::new()
                 };
+                let lang_suffix = if let Some(l) = field(&line, "language") {
+                    format!(" lang={l}")
+                } else {
+                    String::new()
+                };
+                let mode_suffix = if let Some(m) = field(&line, "transcript_mode") {
+                    format!(" mode={m}")
+                } else {
+                    String::new()
+                };
                 say(format!(r#"{{"type":"progress","id":"{id}","done":1}}"#));
                 say(format!(
-                    r#"{{"type":"end","id":"{id}","text":"こんにちは cpu {:.0}秒{}{}"}}"#,
+                    r#"{{"type":"end","id":"{id}","text":"こんにちは cpu {:.0}秒{}{}{}{}"}}"#,
                     secs,
                     if has_keywords { " 優先語あり" } else { "" },
-                    alpha_suffix
+                    alpha_suffix,
+                    lang_suffix,
+                    mode_suffix
                 ));
                 pcm_bytes = 0;
             }

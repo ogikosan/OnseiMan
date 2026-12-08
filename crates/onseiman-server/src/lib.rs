@@ -30,7 +30,7 @@ use onseiman_core::segmenter::{
     join_segments, split_on_pauses_tagged, AudioSegment, CutKind, SegmentOptions,
 };
 use onseiman_core::vocab_suggest::VOCAB_SUGGEST_SYSTEM_PROMPT;
-use onseiman_speech::{SpeechEngine, MAX_SEGMENT_SEC};
+use onseiman_speech::{AsrModel, SpeechEngine, TranscriptMode};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
@@ -208,9 +208,54 @@ impl Default for Limits {
     }
 }
 
+/// サーバー側 ASR モデル選択（`server_data/asr_config.json` に保存する）。
+pub struct AsrConfig;
+
+impl AsrConfig {
+    pub fn load_file(path: &FsPath) -> Option<AsrModel> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        let name = val.get("model").and_then(Value::as_str)?;
+        AsrModel::parse(name)
+    }
+
+    pub fn save_model(path: &FsPath, model: AsrModel) -> Result<(), String> {
+        use std::hash::{BuildHasher, Hasher};
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut text = serde_json::to_string_pretty(&json!({ "model": model.id() }))
+            .map_err(|e| e.to_string())?;
+        text.push('\n');
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        let suffix = format!("{:016x}", h.finish());
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asr_config.json");
+        let tmp = path.with_file_name(format!("{fname}.{suffix}.tmp"));
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+}
+
 pub struct Config {
     /// 預かった辞書を置く場所（`<これ>/<名前>.json`）。利用者のデータなので、更新しても消さない
     pub dict_dir: PathBuf,
+    /// 使用する ASR モデルの保存先（None なら永続化しない）
+    pub asr_config_path: Option<PathBuf>,
     /// このパソコンの名前（/health で返す。Host の確認にも使う）
     pub server_name: String,
     pub limits: Limits,
@@ -330,13 +375,29 @@ async fn guard_host(State(st): State<Shared>, req: Request, next: Next) -> Respo
 
 async fn health(State(st): State<Shared>) -> Json<Value> {
     let ai_ready = st.cfg.ai.is_ready();
+    let cur = st.engine.model();
+    let available: Vec<Value> = st
+        .engine
+        .available_models()
+        .into_iter()
+        .map(|(m, ready)| {
+            json!({
+                "id": m.id(),
+                "name": m.ui_label(),
+                "ready": ready,
+            })
+        })
+        .collect();
     Json(json!({
         "status": "ok",
         "model": st.engine.model_name(),
+        "model_id": cur.id(),
         "provider": st.engine.active_provider(),
-        "engine": "haas",
+        "engine": st.engine.engine_tag(),
         // つなぐ側が、一度に送る長さを決めるのに使う
-        "max_segment_sec": MAX_SEGMENT_SEC,
+        "max_segment_sec": st.engine.max_segment_sec(),
+        "supports_keywords": cur.supports_keywords(),
+        "available_models": available,
         "id": st.server_id,
         "name": st.cfg.server_name,
         // Python 版のアプリは、版が自分より古いときだけ「認識役が古い」と知らせる
@@ -345,6 +406,61 @@ async fn health(State(st): State<Shared>) -> Json<Value> {
         "ai_available": ai_ready,
         "ai_model": if ai_ready { st.cfg.ai.model.trim() } else { "" },
     }))
+}
+
+async fn switch_model_handler(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(raw) = body.get("model").and_then(Value::as_str) else {
+        return fail(StatusCode::BAD_REQUEST, "Missing model field");
+    };
+    let Some(target) = AsrModel::parse(raw) else {
+        return fail(StatusCode::BAD_REQUEST, "Unknown model");
+    };
+    if !st.engine.is_model_ready(target) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "このサーバーに {} が入っていません。サーバー側で onseiman-server setup --model {} を実行してください",
+                target.ui_label(),
+                target.id()
+            ),
+        );
+    }
+    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
+    let state = st.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        state.engine.switch_model(target)
+    })
+    .await;
+    match done {
+        Ok(Ok(())) => {
+            if let Some(ref p) = st.cfg.asr_config_path {
+                if let Err(e) = AsrConfig::save_model(p, target) {
+                    log!("ASR モデル設定を保存できませんでした: {e}");
+                }
+            }
+            log!("音声認識モデルを切り替えました: {}", target.display_name());
+            Json(json!({
+                "ok": true,
+                "model": st.engine.model_name(),
+                "model_id": target.id(),
+                "engine": st.engine.engine_tag(),
+                "max_segment_sec": st.engine.max_segment_sec(),
+                "supports_keywords": target.supports_keywords(),
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => {
+            log!("音声認識モデルの切り替えに失敗しました: {e}");
+            fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Model switch failed: {e}"),
+            )
+        }
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "Model switch failed"),
+    }
 }
 
 /// 優先語の読み（JSON の {書き方: [読み, ...]}）。おかしなものや大きすぎるものは使わない。
@@ -496,6 +612,7 @@ fn recognize(
     hotwords: &str,
     readings: &HashMap<String, Vec<String>>,
     keywords_alpha: Option<f32>,
+    transcript_mode: Option<TranscriptMode>,
 ) -> Result<Value, Failure> {
     let limits = &st.cfg.limits;
     // WAV と M4A だけを受け付ける（ほかの形式の読み取り処理に、外からのデータを渡さない）
@@ -523,15 +640,17 @@ fn recognize(
         return Err((StatusCode::BAD_REQUEST, "Unsupported sample rate"));
     }
     let provider = st.engine.active_provider();
+    let model_name = st.engine.model_name();
     if samples.is_empty() {
-        return Ok(json!({"text": "", "elapsed_ms": 0.0, "provider": provider}));
+        return Ok(json!({"text": "", "elapsed_ms": 0.0, "provider": provider, "model": model_name}));
     }
     let seconds = samples.len() as f64 / sr as f64;
+    let max_seg = st.engine.max_segment_sec();
     // OnseiMan のアプリは区切って送る。iPhone のショートカットなどから長い音声が来たら、ここで話の切れ目で区切る
-    let parts = if seconds > MAX_SEGMENT_SEC {
+    let parts = if seconds > max_seg {
         let options = SegmentOptions {
-            max_segment_sec: MAX_SEGMENT_SEC,
-            min_segment_sec: (MAX_SEGMENT_SEC * 0.5).min(4.0),
+            max_segment_sec: max_seg,
+            min_segment_sec: (max_seg * 0.5).min(4.0),
             ..SegmentOptions::default()
         };
         split_on_pauses_tagged(&samples, sr, options)
@@ -546,7 +665,14 @@ fn recognize(
     for part in &parts {
         let (text, ms) = st
             .engine
-            .transcribe_with_alpha(&part.samples, sr, hotwords, readings, keywords_alpha)
+            .transcribe_with_options(
+                &part.samples,
+                sr,
+                hotwords,
+                readings,
+                keywords_alpha,
+                transcript_mode,
+            )
             .map_err(|e| {
                 log!("聞き取れませんでした: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Recognition failed")
@@ -557,19 +683,25 @@ fn recognize(
     let text = join_segments(&texts);
     // 話した内容はログに残さない（文字数だけ）
     log!(
-        "認識完了 ({elapsed_ms:.0} ms, provider={provider}, {seconds:.2}s audio, {}文字)",
+        "認識完了 ({elapsed_ms:.0} ms, provider={provider}, model={model_name}, {seconds:.2}s audio, {}文字)",
         text.chars().count()
     );
     Ok(
-        json!({"text": text, "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0, "provider": provider}),
+        json!({"text": text, "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0, "provider": provider, "model": model_name}),
     )
 }
 
 async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
     let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
     let mut keywords_alpha: Option<f32> = None;
-    let (mut seen_audio, mut seen_hotwords, mut seen_keywords, mut seen_alpha) =
-        (false, false, false, false);
+    let mut transcript_mode: Option<TranscriptMode> = None;
+    let (
+        mut seen_audio,
+        mut seen_hotwords,
+        mut seen_keywords,
+        mut seen_alpha,
+        mut seen_transcript_mode,
+    ) = (false, false, false, false, false);
     loop {
         let field = match form.next_field().await {
             Ok(Some(f)) => f,
@@ -624,6 +756,13 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
                     }
                 }
             }
+            "transcript_mode" => {
+                if seen_transcript_mode {
+                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
+                }
+                seen_transcript_mode = true;
+                transcript_mode = TranscriptMode::parse(&String::from_utf8_lossy(&data));
+            }
             _ => {}
         }
     }
@@ -644,7 +783,14 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        recognize(&state, audio, &hotwords, &readings, keywords_alpha)
+        recognize(
+            &state,
+            audio,
+            &hotwords,
+            &readings,
+            keywords_alpha,
+            transcript_mode,
+        )
     })
     .await;
     match done {
@@ -1084,6 +1230,10 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
     });
     Router::new()
         .route("/health", get(health))
+        .route(
+            "/model",
+            post(switch_model_handler).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         // 長さを言わない送り方（chunked）でも、流れてきた量が上限を超えたところで受け取りをやめる
         .route(
             "/transcribe",

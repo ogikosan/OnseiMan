@@ -417,6 +417,8 @@ dialog.modal::backdrop { background: rgba(15, 23, 42, .35); backdrop-filter: blu
 .place-opt input { margin-top: 3px; }
 .place-opt span { display: flex; flex-direction: column; gap: 2px; }
 .place-opt small { color: var(--muted); font-size: 12px; }
+.place-opt.disabled { opacity: .55; cursor: not-allowed; }
+.place-opt .model-status { margin-top: 2px; font-weight: 600; }
 .sub-fields { display: flex; flex-direction: column; gap: 10px; padding: 4px 2px 2px; }
 details.adv { border-top: 1px solid var(--line); padding-top: 10px; }
 details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); font-weight: 600; }

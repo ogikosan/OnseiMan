@@ -184,6 +184,8 @@ pub struct ClientConfig {
     pub preferred_server: String,
     #[serde(default)]
     pub local_device: String,
+    #[serde(default)]
+    pub local_model: String,
     #[serde(default = "d_connect_timeout")]
     pub server_connect_timeout_sec: f64,
     #[serde(default)]

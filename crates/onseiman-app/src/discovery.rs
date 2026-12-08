@@ -26,6 +26,8 @@ pub struct DiscoveredServer {
     pub name: String,
     pub provider: String,
     pub engine: String,
+    pub model: String,
+    pub model_id: String,
     pub version: String,
     pub id: String,
     pub ready: bool,
@@ -269,6 +271,16 @@ pub fn probe_candidate(ip: Ipv4Addr, port: u16, fallback_name: &str) -> Option<D
         .and_then(Value::as_str)
         .map(|s| sanitize_label(s, 32))
         .unwrap_or_default();
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_label(s, 64))
+        .unwrap_or_default();
+    let model_id = v
+        .get("model_id")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_label(s, 64))
+        .unwrap_or_default();
     let version = v
         .get("version")
         .and_then(Value::as_str)
@@ -296,6 +308,8 @@ pub fn probe_candidate(ip: Ipv4Addr, port: u16, fallback_name: &str) -> Option<D
         name: srv_name,
         provider,
         engine,
+        model,
+        model_id,
         version,
         id,
         ready,
@@ -592,6 +606,8 @@ mod tests {
             name: "Mac".into(),
             provider: "speech.cpp-gpu".into(),
             engine: "haas".into(),
+            model: "Haas-ja-v1.0".into(),
+            model_id: "haas-ja-v1.0".into(),
             version: "2.0.13".into(),
             id: "same-id".into(),
             ready: true,
@@ -605,6 +621,8 @@ mod tests {
             name: "Mac".into(),
             provider: "speech.cpp-gpu".into(),
             engine: "haas".into(),
+            model: "Haas-ja-v1.0".into(),
+            model_id: "haas-ja-v1.0".into(),
             version: "2.0.13".into(),
             id: "same-id".into(),
             ready: true,

@@ -353,12 +353,34 @@
                 <span><b>別のパソコン</b><small>詳しい人向け。速いパソコンにサーバーを立てている場合</small></span>
               </label>
             </div>
+            <div id="local-model-fields" class="sub-fields">
+              <label class="field-label">音声認識モデル</label>
+              <div class="place-choice">
+                <label class="place-opt">
+                  <input type="radio" name="local_model" value="haas-ja-v1.0">
+                  <span><b>Haas-ja-v1.0</b><small>日本語特化・超高速・約 0.66 GB・辞書ブースト対応</small><small class="model-status" id="local-model-st-haas"></small></span>
+                </label>
+                <label class="place-opt">
+                  <input type="radio" name="local_model" value="cohere-transcribe-2.0">
+                  <span><b>Cohere Transcribe 2.0</b><small>高精度・14言語・約 2.29 GB・辞書ブースト非対応</small><small class="model-status" id="local-model-st-cohere"></small></span>
+                </label>
+              </div>
+              <div class="find-row" id="local-model-setup-row" hidden>
+                <button type="button" class="btn primary sm" id="btn-local-model-setup">このモデルを用意する</button>
+                <span class="muted" id="local-model-setup-status"></span>
+              </div>
+            </div>
             <div id="server-fields" class="sub-fields" hidden>
               <div class="find-row">
                 <button type="button" class="btn primary" id="btn-find-servers">サーバーをさがす</button>
                 <span class="muted" id="find-status">Tailscale と家のネットワークから、OnseiMan のサーバーを探して、見つかったものを自動で使います。名前はクリックで変えられます</span>
               </div>
               <div id="found-servers" class="found-list"></div>
+              <div id="server-model-box" class="sub-fields" hidden>
+                <label class="field-label" id="server-model-label">サーバーの音声認識モデル</label>
+                <div id="server-model-choices" class="place-choice"></div>
+                <span class="muted" id="server-model-status"></span>
+              </div>
               <details class="adv server-guide" id="server-guide">
                 <summary>相手のパソコンの準備のしかた（はじめて使うとき）</summary>
                 <div class="guide-body">

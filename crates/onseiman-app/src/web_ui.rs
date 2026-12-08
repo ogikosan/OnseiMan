@@ -43,6 +43,7 @@ use onseiman_platform::recorder::{
 };
 use onseiman_platform::secret_store;
 use onseiman_platform::startup;
+use onseiman_speech::{setup as speech_setup, AsrModel};
 use serde_json::{json, Map, Value};
 
 fn providers_json() -> Value {
@@ -96,6 +97,35 @@ use crate::transcriber::HybridTranscriber;
 
 pub const DEFAULT_MIC_LABEL: &str = "既定のマイク";
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LocalSetupState {
+    pub running: bool,
+    pub model: String,
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+    pub error: String,
+}
+
+fn local_models_json(root: &FsPath) -> Value {
+    Value::Array(
+        AsrModel::all()
+            .iter()
+            .copied()
+            .map(|m| {
+                json!({
+                    "id": m.id(),
+                    "name": m.ui_label(),
+                    "ready": speech_setup::ready_for(root, m),
+                    "size_label": m.size_label(),
+                    "desc": m.short_desc(),
+                    "supports_keywords": m.supports_keywords(),
+                })
+            })
+            .collect(),
+    )
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MicTestState {
@@ -232,6 +262,7 @@ pub struct AppContext {
     pub chatgpt_signing_in: Mutex<bool>,
     pub chatgpt_error: Mutex<String>,
     pub dict_sync_status: Mutex<Value>,
+    pub local_setup: Mutex<LocalSetupState>,
     pub last_paste: Mutex<Option<LastPasteRecord>>,
 }
 
@@ -269,6 +300,7 @@ impl AppContext {
             chatgpt_signing_in: Mutex::new(false),
             chatgpt_error: Mutex::new(String::new()),
             dict_sync_status: Mutex::new(json!({})),
+            local_setup: Mutex::new(LocalSetupState::default()),
             last_paste: Mutex::new(None),
         }
     }
@@ -406,6 +438,8 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/retranscribe", post(post_retranscribe))
         .route("/api/retry", post(post_retry))
         .route("/api/find_servers", post(post_find_servers))
+        .route("/api/server/model", post(post_server_model))
+        .route("/api/local/setup", get(get_local_setup).post(post_local_setup))
         .route("/api/candidates/approve", post(post_candidates_approve))
         .route("/api/candidates/reject", post(post_candidates_reject))
         .route("/api/candidates/restore", post(post_candidates_restore))
@@ -646,11 +680,13 @@ async fn get_state(State(ctx): State<Arc<AppContext>>) -> Response {
             })
         })
         .unwrap_or((false, String::new()));
+    let active_model = ctx.transcriber.active_model_label(&cfg);
     json_no_store(
         StatusCode::OK,
         json!({
             "backend": backend,
             "server_name": server_name,
+            "active_model": active_model,
             "hotkey_info": hotkey_info,
             "hotkey": cfg.hotkey,
             "ai_hotkey": cfg.ai_hotkey,
@@ -784,6 +820,9 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
             "preferred_server": cfg.preferred_server,
             "recognition_place": place,
             "local_fallback": cfg.local_fallback,
+            "local_model": AsrModel::from_config(&cfg.local_model).id(),
+            "local_models": local_models_json(&ctx.root_dir),
+            "local_setup": ctx.local_setup.lock().map(|g| g.clone()).unwrap_or_default(),
             "server_info": server_info,
             "dict_share": if matches!(cfg.dict_share.as_str(), "server" | "folder") { cfg.dict_share.as_str() } else { "" },
             "dict_share_folder": cfg.dict_share_folder,
@@ -1528,6 +1567,19 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .get("local_fallback")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    if let Some(raw_model) = body.get("local_model").and_then(|v| v.as_str()) {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            cfg.local_model.clear();
+        } else if let Some(m) = AsrModel::parse(trimmed) {
+            cfg.local_model = m.id().to_string();
+        } else {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "不明な音声認識モデルです" }),
+            );
+        }
+    }
 
     if body.get("dict_share").is_some() {
         let share = body
@@ -1701,8 +1753,12 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
     let retention_policy = cfg.retention_policy.clone();
     let ext_dict_changed = cfg.external_dict_paths != prev_cfg.external_dict_paths;
+    let local_model_changed = cfg.local_model != prev_cfg.local_model;
     if let Ok(mut guard) = ctx.config.lock() {
         *guard = cfg;
+    }
+    if local_model_changed {
+        ctx.transcriber.reset_local_engine();
     }
     if unpinned_overlay {
         onseiman_platform::overlay::set_global_pinned_position(None);
@@ -1991,6 +2047,144 @@ async fn post_find_servers(State(ctx): State<Arc<AppContext>>) -> Response {
         .await
         .unwrap_or_default();
     json_no_store(StatusCode::OK, json!({ "servers": servers }))
+}
+
+async fn post_server_model(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let Some(model) = body
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(AsrModel::parse)
+    else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "不明な音声認識モデルです" }),
+        );
+    };
+    let cfg_now = ctx.config.lock().unwrap().clone();
+    let allowed = !url.is_empty()
+        && cfg_now
+            .server_urls
+            .iter()
+            .any(|u| u.trim().trim_end_matches('/') == url);
+    if !allowed {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "登録されていないサーバーへは切り替えできません" }),
+        );
+    }
+    let trans = Arc::clone(&ctx.transcriber);
+    let url_bg = url.clone();
+    match tokio::task::spawn_blocking(move || trans.switch_server_model(&url_bg, model.id())).await
+    {
+        Ok(Ok(_info)) => {
+            let server_info = ctx.transcriber.server_info_snapshot();
+            let active_model = ctx.transcriber.active_model_label(&cfg_now);
+            json_no_store(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "server_info": server_info,
+                    "active_model": active_model,
+                }),
+            )
+        }
+        Ok(Err(e)) => json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+        Err(e) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn get_local_setup(State(ctx): State<Arc<AppContext>>) -> Response {
+    let st = ctx
+        .local_setup
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    json_no_store(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "setup": st,
+            "local_models": local_models_json(&ctx.root_dir),
+        }),
+    )
+}
+
+async fn post_local_setup(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(model) = body
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(AsrModel::parse)
+    else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "不明な音声認識モデルです" }),
+        );
+    };
+    {
+        let mut st = ctx.local_setup.lock().unwrap();
+        if st.running {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                json!({ "ok": false, "error": "別のモデルを準備中です。完了までお待ちください" }),
+            );
+        }
+        *st = LocalSetupState {
+            running: true,
+            model: model.id().to_string(),
+            label: format!("{} を確認しています…", model.ui_label()),
+            done: 0,
+            total: model.bytes(),
+            error: String::new(),
+        };
+    }
+    // Windows で speech.exe が実行中だと tools/speech を入れ替えられないため先に閉じる
+    ctx.transcriber.stop_local_engine();
+    let ctx_bg = Arc::clone(&ctx);
+    let _ = std::thread::Builder::new()
+        .name("local-model-setup".into())
+        .spawn(move || {
+            let mut progress = |label: &str, done: u64, total: u64| {
+                if let Ok(mut st) = ctx_bg.local_setup.lock() {
+                    st.label = label.to_string();
+                    st.done = done;
+                    st.total = total;
+                }
+            };
+            let res = speech_setup::ensure_for(&ctx_bg.root_dir, model, &mut progress);
+            if let Ok(mut st) = ctx_bg.local_setup.lock() {
+                st.running = false;
+                match res {
+                    Ok(true) => {
+                        st.label = format!("{} の準備が完了しました", model.ui_label());
+                        st.done = st.total;
+                        st.error.clear();
+                    }
+                    Ok(false) => {
+                        st.error = "このパソコンの環境には対応していません".to_string();
+                    }
+                    Err(e) => {
+                        st.error = e;
+                    }
+                }
+            }
+        });
+    json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
 fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<String, String> {
@@ -3284,5 +3478,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn post_server_model_rejects_unlisted_url_and_unknown_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx);
+
+        let unlisted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/server/model")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": "http://169.254.169.254:80",
+                            "model": "cohere-transcribe-2.0"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlisted.status(), StatusCode::BAD_REQUEST);
+
+        let bad_model = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/server/model")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": "http://127.0.0.1:8765",
+                            "model": "no-such-model"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn post_settings_persists_local_model_and_rejects_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "recognition_place": "local",
+                            "local_model": "cohere-transcribe-2.0"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = ClientConfig::load(&ctx.config_path);
+        assert_eq!(saved.local_model, "cohere-transcribe-2.0");
+
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "recognition_place": "local",
+                            "local_model": "invalid-model"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 }
