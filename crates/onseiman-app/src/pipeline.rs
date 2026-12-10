@@ -15,14 +15,17 @@ pub struct FormatOutput {
     pub llm_error: Option<String>,
 }
 
-/// 1 発話のテキストを設定と辞書に従って整形する。
-pub fn format_utterance(
-    raw: &str,
-    cfg: &ClientConfig,
-    dict: &CustomDictionary,
-    force_llm: bool,
-) -> FormatOutput {
-    format_utterance_with_root(raw, cfg, dict, force_llm, None)
+/// 整形のときに足せる情報（どれも省けば使わない）。
+#[derive(Clone, Copy, Default)]
+pub struct FormatOptions<'a> {
+    /// ChatGPT のサインインを使うときの、OnseiMan のフォルダ
+    pub root_dir: Option<&'a std::path::Path>,
+    /// 貼り付け先のアプリ（実行ファイル名）
+    pub target_app: Option<&'a str>,
+    /// カーソルの前の文章（左の文脈）
+    pub left_context: Option<&'a str>,
+    /// AI で整え始める直前に呼ぶ
+    pub on_llm_start: Option<&'a dyn Fn()>,
 }
 
 const CHAT_APPS: &[&str] = &[
@@ -285,63 +288,21 @@ pub fn refine_via_server_list(
     Err(last_err)
 }
 
-/// 1 発話のテキストを設定と辞書に従って整形する（ChatGPT サインイン利用時は `root_dir` を渡す）。
-pub fn format_utterance_with_root(
+/// 1 発話のテキストを設定・辞書・`opts`（貼り付け先アプリ・左の文脈など）に従って整形する。
+/// AI で整え始める直前に `opts.on_llm_start` を呼ぶ。
+pub fn format_utterance(
     raw: &str,
     cfg: &ClientConfig,
     dict: &CustomDictionary,
     force_llm: bool,
-    root_dir: Option<&std::path::Path>,
+    opts: &FormatOptions<'_>,
 ) -> FormatOutput {
-    format_utterance_full(raw, cfg, dict, force_llm, root_dir, None)
-}
-
-/// 1 発話のテキストを設定・辞書・貼り付け先アプリ情報に従って整形する。
-pub fn format_utterance_full(
-    raw: &str,
-    cfg: &ClientConfig,
-    dict: &CustomDictionary,
-    force_llm: bool,
-    root_dir: Option<&std::path::Path>,
-    target_app: Option<&str>,
-) -> FormatOutput {
-    format_utterance_with_context(raw, cfg, dict, force_llm, root_dir, target_app, None)
-}
-
-/// 1 発話のテキストを設定・辞書・貼り付け先アプリ・カーソル直前文脈（左文脈）に従って整形する。
-pub fn format_utterance_with_context(
-    raw: &str,
-    cfg: &ClientConfig,
-    dict: &CustomDictionary,
-    force_llm: bool,
-    root_dir: Option<&std::path::Path>,
-    target_app: Option<&str>,
-    left_context: Option<&str>,
-) -> FormatOutput {
-    format_utterance_with_hooks(
-        raw,
-        cfg,
-        dict,
-        force_llm,
+    let FormatOptions {
         root_dir,
         target_app,
         left_context,
-        None,
-    )
-}
-
-/// 1 発話のテキストを整形し、AI 整形を開始する直前に `on_llm_start` を呼び出す。
-#[allow(clippy::too_many_arguments)]
-pub fn format_utterance_with_hooks(
-    raw: &str,
-    cfg: &ClientConfig,
-    dict: &CustomDictionary,
-    force_llm: bool,
-    root_dir: Option<&std::path::Path>,
-    target_app: Option<&str>,
-    left_context: Option<&str>,
-    on_llm_start: Option<&dyn Fn()>,
-) -> FormatOutput {
+        on_llm_start,
+    } = *opts;
     let mut text = raw.trim().to_string();
     if text.is_empty() {
         return FormatOutput {
@@ -540,7 +501,7 @@ mod tests {
             "replacements": { "おんせいまん": "OnseiMan" }
         }));
 
-        let out = format_utterance("えーとおんせいまんです。", &cfg, &dict, false);
+        let out = format_utterance("えーとおんせいまんです。", &cfg, &dict, false, &FormatOptions::default());
         assert_eq!(out.text, "OnseiManです");
         assert!(!out.used_llm);
     }
@@ -551,16 +512,27 @@ mod tests {
         let dict = CustomDictionary::from_value(&json!({
             "snippets": { "テスト": "echo first\necho second" }
         }));
-        let notepad = format_utterance_full("テスト", &cfg, &dict, false, None, Some("notepad.exe"));
-        assert_eq!(notepad.text, "echo first\necho second");
-
-        let wt = format_utterance_full(
+        let notepad = format_utterance(
             "テスト",
             &cfg,
             &dict,
             false,
-            None,
-            Some("WindowsTerminal.exe"),
+            &FormatOptions {
+                target_app: Some("notepad.exe"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(notepad.text, "echo first\necho second");
+
+        let wt = format_utterance(
+            "テスト",
+            &cfg,
+            &dict,
+            false,
+            &FormatOptions {
+                target_app: Some("WindowsTerminal.exe"),
+                ..Default::default()
+            },
         );
         assert_eq!(wt.text, "echo first echo second");
         assert_eq!(wt.pre_llm_text, "echo first echo second");
@@ -651,7 +623,7 @@ mod tests {
             ..Default::default()
         };
         let dict = CustomDictionary::from_value(&json!({"hotwords": ["OnseiMan"]}));
-        let out = format_utterance_full("えーとてすと", &cfg, &dict, false, None, None);
+        let out = format_utterance("えーとてすと", &cfg, &dict, false, &FormatOptions::default());
         assert!(out.used_llm);
         assert_eq!(out.text, "テスト整文。");
         assert!(out.llm_error.is_none());
@@ -668,7 +640,7 @@ mod tests {
             llm_protect_terms: false,
             ..cfg.clone()
         };
-        let out = format_utterance_full("明日の天気は？", &cfg_ans, &dict, false, None, None);
+        let out = format_utterance("明日の天気は？", &cfg_ans, &dict, false, &FormatOptions::default());
         assert!(!out.used_llm);
         assert_eq!(out.text, out.pre_llm_text);
         assert!(!out.text.contains("晴れ"), "{}", out.text);

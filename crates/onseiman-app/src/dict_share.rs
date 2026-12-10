@@ -1,0 +1,96 @@
+//! 辞書の共有（別のパソコンに預けた辞書と、このパソコンの辞書を合わせる）。
+
+use std::path::PathBuf;
+
+use onseiman_core::dict_format::valid_name;
+use onseiman_core::http_util::read_json_limited;
+use serde_json::{json, Value};
+
+use crate::app_context::AppContext;
+use crate::dict_store::{read_json_obj, write_json_obj};
+
+fn dict_sync_base_path(ctx: &AppContext) -> PathBuf {
+    ctx.root_dir.join("logs").join("dict_sync_base.json")
+}
+
+pub(crate) fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, String> {
+    use onseiman_core::dict_format::clean_data;
+    use onseiman_core::dict_sync::merge3;
+
+    let cfg = ctx.config.lock().unwrap().clone();
+    if cfg.dict_share != "server" {
+        return Ok("off");
+    }
+    let name = if valid_name(&cfg.dict_share_name) {
+        cfg.dict_share_name.clone()
+    } else {
+        "shared".to_string()
+    };
+    let local_snapshot = {
+        let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+        let local_val = Value::Object(read_json_obj(&ctx.dict_path));
+        clean_data(&local_val, None)
+    };
+
+    let base_path = dict_sync_base_path(ctx);
+    let base_val = std::fs::read_to_string(&base_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let base_target_key = format!("server:{name}");
+    let base_map = base_val.as_ref().and_then(|v| {
+        if v.get("target").and_then(Value::as_str) == Some(base_target_key.as_str()) {
+            v.get("data").and_then(Value::as_object).cloned()
+        } else {
+            None
+        }
+    });
+
+    let base_url = if !cfg.preferred_server.is_empty() {
+        cfg.preferred_server.clone()
+    } else {
+        cfg.server_urls
+            .first()
+            .cloned()
+            .ok_or_else(|| "認識役のパソコンが登録されていません".to_string())?
+    };
+    let url = format!("{}/dict/{name}", base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirects(0)
+        .build();
+    let get_http = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("認識役につながりませんでした: {e}"))?;
+    let get_resp: Value = read_json_limited(get_http, 4 * 1024 * 1024)
+        .map_err(|e| format!("辞書の読み取りに失敗しました: {e}"))?;
+    let remote_ver = get_resp.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let remote_data = get_resp
+        .get("data")
+        .map(|v| clean_data(v, None))
+        .unwrap_or_default();
+    let merged_req = merge3(base_map.as_ref(), &local_snapshot, &remote_data);
+    let candidate_merged = clean_data(&Value::Object(merged_req), None);
+    agent
+        .put(&url)
+        .send_json(json!({ "version": remote_ver, "data": candidate_merged }))
+        .map_err(|e| format!("認識役への保存に失敗しました: {e}"))?;
+    let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
+    let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
+    let merged = if local_now == local_snapshot {
+        candidate_merged
+    } else {
+        let reconciled = merge3(Some(&local_snapshot), &local_now, &candidate_merged);
+        clean_data(&Value::Object(reconciled), None)
+    };
+    write_json_obj(&ctx.dict_path, &merged)
+        .map_err(|e| format!("ローカル辞書を保存できません: {e}"))?;
+
+    ctx.reload_dict();
+    let _ = std::fs::create_dir_all(ctx.root_dir.join("logs"));
+    let snap = json!({ "target": base_target_key, "data": merged });
+    if let Ok(s) = serde_json::to_string_pretty(&snap) {
+        let _ = std::fs::write(&base_path, s + "\n");
+    }
+    Ok("ok")
+}

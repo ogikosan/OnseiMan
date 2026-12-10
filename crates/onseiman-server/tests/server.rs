@@ -17,9 +17,29 @@ struct TestServer {
     _rt: tokio::runtime::Runtime,
 }
 
+/// 試験用の worker のふり（example の fake-speech-worker）の場所。
+/// cargo test は example もいっしょに作り、target/<種類>/examples に置く。
+/// この試験の実行ファイルはその下のどこか（deps や build の中）にあるので、上へたどってさがす
+fn fake_worker_path() -> String {
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("fake-speech-worker{}", std::env::consts::EXE_SUFFIX);
+    let found = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join(&name))
+        .find(|p| p.is_file());
+    let Some(path) = found else {
+        panic!(
+            "試験用の worker のふりが見つかりません（cargo test -p onseiman-server で examples もいっしょに作ってください）: {}",
+            exe.display()
+        );
+    };
+    path.to_string_lossy().into_owned()
+}
+
 fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let mut cmd = vec![env!("CARGO_BIN_EXE_fake-speech-worker").to_string()];
+    let mut cmd = vec![fake_worker_path()];
     cmd.extend(
         mode.iter()
             .map(|m| m.replace("{dir}", &dir.path().to_string_lossy())),

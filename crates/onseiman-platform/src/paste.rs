@@ -829,7 +829,6 @@ mod imp {
             }
             fg = unsafe { GetForegroundWindow() };
         }
-        let _unused: INPUT = unsafe { zeroed() };
         let snapshot = if restore_clipboard {
             clipboard::ClipboardSnapshot::capture()
         } else {

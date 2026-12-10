@@ -29,8 +29,8 @@ path = "src/lib.rs"
 name = "onseiman-server"
 path = "src/main.rs"
 
-# 試験用: speech.cpp の worker のふりをするもの（tests/server.rs が使う）
-[[bin]]
+# 試験用: speech.cpp の worker のふりをするもの（tests/server.rs が使う）。
+# example にして、cargo test のときだけ作り、リリースの実行ファイルには入れない
+[[example]]
 name = "fake-speech-worker"
 path = "testing/fake_worker.rs"
-test = false

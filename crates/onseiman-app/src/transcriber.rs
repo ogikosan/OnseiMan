@@ -198,10 +198,6 @@ impl HybridTranscriber {
         }
     }
 
-    pub fn http_agent(&self) -> &ureq::Agent {
-        &self.http_agent
-    }
-
     pub fn last_backend_status(&self) -> String {
         self.state
             .lock()
@@ -260,16 +256,6 @@ impl HybridTranscriber {
     fn resolve_target_url(st: &State, cfg: &ClientConfig) -> String {
         if !st.preferred.is_empty() {
             st.preferred.trim().trim_end_matches('/').to_string()
-        } else if Self::uses_servers(cfg) && st.last_backend_status.starts_with("LAN") {
-            let pref = cfg.preferred_server.trim().trim_end_matches('/');
-            if !pref.is_empty() {
-                pref.to_string()
-            } else {
-                cfg.server_urls
-                    .first()
-                    .map(|u| u.trim().trim_end_matches('/').to_string())
-                    .unwrap_or_default()
-            }
         } else if Self::uses_servers(cfg) {
             let pref = cfg.preferred_server.trim().trim_end_matches('/');
             if !pref.is_empty() {
@@ -788,10 +774,6 @@ impl HybridTranscriber {
                 eng.stop_worker();
             }
         }
-    }
-
-    pub fn reset_local_engine(&self) {
-        self.stop_local_engine();
     }
 
     fn transcribe_local(

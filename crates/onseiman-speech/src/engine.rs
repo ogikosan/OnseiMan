@@ -439,25 +439,6 @@ impl SpeechEngine {
         self.transcribe_with_options(samples, sample_rate, hotwords, readings, None, None)
     }
 
-    /// `keywords_alpha` を指定して聞き取る（None なら speech.cpp の既定値を使う）。
-    pub fn transcribe_with_alpha(
-        &self,
-        samples: &[f32],
-        sample_rate: u32,
-        hotwords: &str,
-        readings: &HashMap<String, Vec<String>>,
-        keywords_alpha: Option<f32>,
-    ) -> Result<(String, f64), EngineError> {
-        self.transcribe_with_options(
-            samples,
-            sample_rate,
-            hotwords,
-            readings,
-            keywords_alpha,
-            None,
-        )
-    }
-
     /// モデル別のオプション（`keywords_alpha` / `transcript_mode`）を指定して聞き取る。
     pub fn transcribe_with_options(
         &self,

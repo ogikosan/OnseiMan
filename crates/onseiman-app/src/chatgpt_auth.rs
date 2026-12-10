@@ -403,24 +403,6 @@ fn remaining_until(deadline: Instant, now: Instant) -> Option<Duration> {
 
 const TIMEOUT_ERROR: &str = "ChatGPT の返事を待つうちに時間切れになりました";
 
-/// 辞書ヒントや貼り付け先文脈付きで Responses API を呼び出す（低遅延のため `reasoning.effort = "minimal"` を優先）。
-pub fn refine_dictation_with_context(
-    root: &Path,
-    model: &str,
-    spoken_text: &str,
-    extra_instructions: &str,
-) -> Result<LlmResult, String> {
-    refine_dictation_with_mode(
-        root,
-        model,
-        spoken_text,
-        "restructure",
-        extra_instructions,
-        None,
-        DEFAULT_REFINE_TIMEOUT_SEC,
-    )
-}
-
 /// 整形モード（`"correct"` = 部分修正 / `"restructure"` = 読みやすく整理）を指定して Responses API を呼び出す。
 /// `timeout_sec` は送り直しも含めた全体の待ち時間（設定の `llm_timeout_sec`）。
 /// `left_context`（カーソルの前の文章）は利用者メッセージ側の `<context>` に入れる。
@@ -743,19 +725,6 @@ fn trim_leading_zeroes(bytes: &[u8]) -> &[u8] {
     &bytes[idx..]
 }
 
-fn ct_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn verify_rs256_id_token_with_jwk(
     id_token: &str,
     n_b64: &str,
@@ -802,7 +771,7 @@ fn verify_rs256_id_token_with_jwk(
     let nonce_ok = claims
         .nonce
         .as_deref()
-        .is_some_and(|n| ct_str_eq(n, expected_nonce));
+        .is_some_and(|n| crate::secure::ct_eq(n, expected_nonce));
     if claims.iss != ISSUER
         || !aud_ok
         || claims.exp <= now
