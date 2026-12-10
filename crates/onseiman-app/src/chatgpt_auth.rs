@@ -337,8 +337,29 @@ pub fn list_models(root: &Path) -> Result<Vec<String>, String> {
 
 /// Responses API（`store: false`, `stream: true`）で話した文を整える。
 pub fn refine_dictation(root: &Path, model: &str, spoken_text: &str) -> Result<LlmResult, String> {
-    refine_dictation_with_mode(root, model, spoken_text, "restructure", "")
+    refine_dictation_with_mode(
+        root,
+        model,
+        spoken_text,
+        "restructure",
+        "",
+        DEFAULT_REFINE_TIMEOUT_SEC,
+    )
 }
+
+/// 時間の指定がないときに、整えるのを待つ長さ（秒）
+const DEFAULT_REFINE_TIMEOUT_SEC: f64 = 35.0;
+/// 残り時間がこれより短ければ、送り直さずに時間切れとする
+const MIN_ATTEMPT_SEC: f64 = 1.0;
+
+/// 締め切りまでの残り時間を返す（送り直しても全体で締め切りを超えないようにする）。
+/// 残りが少なすぎるときは None（時間切れ）。
+fn remaining_until(deadline: Instant, now: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(now);
+    (left.as_secs_f64() >= MIN_ATTEMPT_SEC).then_some(left)
+}
+
+const TIMEOUT_ERROR: &str = "ChatGPT の返事を待つうちに時間切れになりました";
 
 /// 辞書ヒントや貼り付け先文脈付きで Responses API を呼び出す（低遅延のため `reasoning.effort = "minimal"` を優先）。
 pub fn refine_dictation_with_context(
@@ -347,16 +368,25 @@ pub fn refine_dictation_with_context(
     spoken_text: &str,
     extra_instructions: &str,
 ) -> Result<LlmResult, String> {
-    refine_dictation_with_mode(root, model, spoken_text, "restructure", extra_instructions)
+    refine_dictation_with_mode(
+        root,
+        model,
+        spoken_text,
+        "restructure",
+        extra_instructions,
+        DEFAULT_REFINE_TIMEOUT_SEC,
+    )
 }
 
 /// 整形モード（`"correct"` = 部分修正 / `"restructure"` = 読みやすく整理）を指定して Responses API を呼び出す。
+/// `timeout_sec` は送り直しも含めた全体の待ち時間（設定の `llm_timeout_sec`）。
 pub fn refine_dictation_with_mode(
     root: &Path,
     model: &str,
     spoken_text: &str,
     mode: &str,
     extra_instructions: &str,
+    timeout_sec: f64,
 ) -> Result<LlmResult, String> {
     let base_prompt = if mode == "correct" {
         REFINE_CORRECT_SYSTEM_PROMPT
@@ -369,7 +399,8 @@ pub fn refine_dictation_with_mode(
         format!("{base_prompt}\n{extra_instructions}")
     };
     let wrapped_input = wrap_transcript(spoken_text);
-    let mut res = call_responses_sse(root, model, &instructions, &wrapped_input, 35)?;
+    let timeout = Duration::from_secs_f64(timeout_sec.clamp(MIN_ATTEMPT_SEC, 600.0));
+    let mut res = call_responses_sse(root, model, &instructions, &wrapped_input, timeout)?;
     res.text = strip_transcript_tags(&res.text);
     Ok(res)
 }
@@ -379,16 +410,22 @@ fn call_responses_sse(
     model: &str,
     instructions: &str,
     user_input: &str,
-    timeout_sec: u64,
+    timeout: Duration,
 ) -> Result<LlmResult, String> {
     let t0 = Instant::now();
+    let deadline = t0 + timeout;
     let token = access_token(root)?;
     let resolved_model = if model.trim().is_empty() {
         DEFAULT_MODEL
     } else {
         model.trim()
     };
-    let send = |with_minimal_reasoning: bool| -> Result<ureq::Response, Box<ureq::Error>> {
+    // 送り直すときも最初からの締め切りを守る（ureq の timeout は返事を読み終えるまでを含む）
+    let time_left =
+        || remaining_until(deadline, Instant::now()).ok_or_else(|| TIMEOUT_ERROR.to_string());
+    let send = |with_minimal_reasoning: bool,
+                left: Duration|
+     -> Result<ureq::Response, Box<ureq::Error>> {
         let mut body = serde_json::json!({
             "model": resolved_model,
             "instructions": instructions,
@@ -401,7 +438,7 @@ fn call_responses_sse(
         }
         shared_agent()
             .post(&format!("{API}/responses"))
-            .timeout(Duration::from_secs(timeout_sec))
+            .timeout(left)
             .set("Authorization", &format!("Bearer {token}"))
             .send_json(body)
             .map_err(Box::new)
@@ -411,7 +448,7 @@ fn call_responses_sse(
         .map(|g| g.contains(resolved_model))
         .unwrap_or(false);
     let resp = if skip_minimal {
-        match send(false) {
+        match send(false, time_left()?) {
             Ok(r) => r,
             Err(e) => match *e {
                 ureq::Error::Status(code, r) => {
@@ -424,10 +461,10 @@ fn call_responses_sse(
             },
         }
     } else {
-        match send(true) {
+        match send(true, time_left()?) {
             Ok(r) => r,
             Err(e) => match *e {
-                ureq::Error::Status(400, _) => match send(false) {
+                ureq::Error::Status(400, _) => match send(false, time_left()?) {
                     Ok(r) => {
                         if let Ok(mut g) = unsupported_minimal_reasoning_models().lock() {
                             g.insert(resolved_model.to_string());
@@ -879,6 +916,33 @@ fn open_auth_url(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_shares_one_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(10);
+        // 最初の送信は設定の時間いっぱい待てる
+        assert_eq!(remaining_until(deadline, t0), Some(Duration::from_secs(10)));
+        // 送り直しは残りの時間だけ（合計で設定の時間を超えない）
+        assert_eq!(
+            remaining_until(deadline, t0 + Duration::from_secs(7)),
+            Some(Duration::from_secs(3))
+        );
+        // 残りがほとんどなければ送り直さずに時間切れ
+        assert_eq!(
+            remaining_until(deadline, t0 + Duration::from_millis(9_500)),
+            None
+        );
+        assert_eq!(
+            remaining_until(deadline, t0 + Duration::from_secs(12)),
+            None
+        );
+        // 時間切れの文は、カプセルで「時間切れ」と言い換えられる
+        assert_eq!(
+            crate::failure_text::ai_failure_reason(TIMEOUT_ERROR),
+            "時間切れ"
+        );
+    }
 
     #[test]
     fn pkce_matches_rfc7636_example() {

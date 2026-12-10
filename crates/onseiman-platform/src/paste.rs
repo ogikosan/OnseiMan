@@ -90,6 +90,60 @@ pub mod tx {
             WaitDecision::Wait
         }
     }
+
+    /// 貼り付け先が文を受け取ったかどうか（分かる範囲で）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Delivery {
+        /// Ctrl+V のあとに貼り付け先が文を読みに来た
+        Received,
+        /// 待っても読みに来なかった（時間切れ）か、Ctrl+V を送れなかった
+        NotReceived,
+        /// 判定できない（送る前に別のアプリが読んだ・クリップボードを他に取られた など）
+        Unknown,
+    }
+
+    /// 貼り付けの見張りが終わった理由から、受け取られたかを決める。
+    /// 送る前に監視アプリ等が読んで実体化した場合は、Windows が二度と知らせないため判定できない。
+    pub fn delivery_for(reason: &str, rendered_before_injection: bool) -> Delivery {
+        match reason {
+            "read" if !rendered_before_injection => Delivery::Received,
+            "timeout" if !rendered_before_injection => Delivery::NotReceived,
+            _ => Delivery::Unknown,
+        }
+    }
+
+    /// 見張りの終わりに、元のクリップボードへ戻さず貼る文を残しておくか。
+    /// 受け取られなかった文は、利用者が Ctrl+V で貼れるよう残す（`keep_text_if_unread` のときだけ）。
+    pub fn keep_text_on_clipboard(
+        delivery: Delivery,
+        restore_clipboard: bool,
+        keep_text_if_unread: bool,
+    ) -> bool {
+        !restore_clipboard || (delivery == Delivery::NotReceived && keep_text_if_unread)
+    }
+
+    /// 見張りの結果（受け取られたか・文をクリップボードに残したか）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Outcome {
+        pub delivery: Delivery,
+        pub text_kept: bool,
+    }
+
+    /// 見張りの結果から、呼び出し側へ返す (成功か, 理由, 文がクリップボードに残っているか) を決める。
+    /// `None` は見張りから答えが来なかったとき（判定できない扱い）。
+    pub fn result_parts(
+        outcome: Option<Outcome>,
+        restore_clipboard: bool,
+    ) -> (bool, &'static str, bool) {
+        match outcome {
+            None => (true, "pasted_unconfirmed", !restore_clipboard),
+            Some(o) => match o.delivery {
+                Delivery::Received => (true, "pasted", o.text_kept),
+                Delivery::Unknown => (true, "pasted_unconfirmed", o.text_kept),
+                Delivery::NotReceived => (false, "not_received", o.text_kept),
+            },
+        }
+    }
 }
 
 type PasteLogHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -223,6 +277,10 @@ mod imp {
         snapshot: RefCell<Option<clipboard::ClipboardSnapshot>>,
         state: Arc<Mutex<tx::TxState>>,
         finished: Cell<bool>,
+        /// 受け取られなかったとき、元に戻さず文をクリップボードに残す
+        keep_text_if_unread: bool,
+        /// 見張りの結果を呼び出し側へ知らせる（待たない呼び出しでは None）
+        outcome_tx: RefCell<Option<mpsc::Sender<tx::Outcome>>>,
     }
 
     unsafe fn finish_and_quit(hwnd: HWND, ctx: &WorkerCtx, reason: &'static str) {
@@ -237,11 +295,15 @@ mod imp {
             .map(|s| (s.ownership_lost, s.rendered_before_injection))
             .unwrap_or((false, false));
         let still_owner = !ownership_lost && GetClipboardOwner() == hwnd;
+        let delivery = tx::delivery_for(reason, pre_rendered);
+        let keep_text =
+            tx::keep_text_on_clipboard(delivery, ctx.restore_clipboard, ctx.keep_text_if_unread);
 
         // Win32 再入（EmptyClipboard -> WM_DESTROYCLIPBOARD 等）で RefCell を借用したままにしない
         let snap_opt = ctx.snapshot.borrow_mut().take();
+        let mut text_kept = false;
         if still_owner {
-            if ctx.restore_clipboard {
+            if !keep_text {
                 if let Some(snap) = snap_opt {
                     let restored = snap.restore_with_hwnd(hwnd, None, None);
                     if !restored {
@@ -261,12 +323,24 @@ mod imp {
                     ));
                 }
             } else {
-                let _ = clipboard::set_text_for_paste(&ctx.text);
+                // 受け取られなかった文は消さずに残し、Ctrl+V で貼れるようにする
+                text_kept = clipboard::set_text_for_paste(&ctx.text).is_some();
+                if ctx.restore_clipboard {
+                    emit_paste_log(&format!(
+                        "clip_restore: kept_text_not_received reason={reason} kept={text_kept}"
+                    ));
+                }
             }
         } else if ctx.restore_clipboard {
             emit_paste_log(&format!(
                 "clip_restore: skipped_owner_changed reason={reason} ownership_lost={ownership_lost}"
             ));
+        }
+        if let Some(sender) = ctx.outcome_tx.borrow_mut().take() {
+            let _ = sender.send(tx::Outcome {
+                delivery,
+                text_kept,
+            });
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -353,6 +427,7 @@ mod imp {
         paste_delay_ms: u32,
         restore_delay_ms: u32,
         target_hwnd: isize,
+        wait_receipt: Option<bool>,
     ) -> Result<PasteResult, ()> {
         let mut fg = unsafe { GetForegroundWindow() };
         if target_hwnd != 0 && fg.is_null() && unsafe { IsWindow(target_hwnd as _) } != 0 {
@@ -388,6 +463,15 @@ mod imp {
         let state_worker = Arc::clone(&state);
         let text_owned = text.to_string();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, ()>>();
+        // 受け取られたかを待つ呼び出しだけ、見張りの結果を受け取る口を作る
+        let (outcome_tx, outcome_rx) = match wait_receipt {
+            Some(_) => {
+                let (t, r) = mpsc::channel::<tx::Outcome>();
+                (Some(t), Some(r))
+            }
+            None => (None, None),
+        };
+        let keep_text_if_unread = wait_receipt.unwrap_or(false);
 
         let join = thread::Builder::new()
             .name("onseiman-paste-tx".into())
@@ -419,6 +503,8 @@ mod imp {
                     snapshot: RefCell::new(None),
                     state: state_worker,
                     finished: Cell::new(false),
+                    keep_text_if_unread,
+                    outcome_tx: RefCell::new(outcome_tx),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 // WM_RENDERFORMAT / WM_DESTROYCLIPBOARD を取りこぼさないよう、クリップボード登録前に設定する
@@ -482,18 +568,38 @@ mod imp {
             if let Ok(mut st) = state.lock() {
                 st.injection_failed = true;
             }
+            // 待つ呼び出しでは、見張りが文を残したかを確かめてから返す
+            let clipboard_kept = outcome_rx
+                .and_then(|rx| {
+                    rx.recv_timeout(tx::FAILED_INJECTION_TIMEOUT + Duration::from_millis(500))
+                        .ok()
+                })
+                .is_some_and(|o| o.text_kept);
             return Ok(PasteResult {
                 ok: false,
                 reason: "sendinput_failed",
-                clipboard_kept: false,
+                clipboard_kept,
                 hwnd: fg as isize,
             });
         }
 
+        let Some(outcome_rx) = outcome_rx else {
+            return Ok(PasteResult {
+                ok: true,
+                reason: "pasted",
+                clipboard_kept: !restore_clipboard,
+                hwnd: fg as isize,
+            });
+        };
+        // 貼り付け先が読みに来たか、時間切れになるまで待つ（見張りは最長 RESTORE_TIMEOUT で終わる）
+        let outcome = outcome_rx
+            .recv_timeout(tx::RESTORE_TIMEOUT + Duration::from_millis(700))
+            .ok();
+        let (ok, reason, clipboard_kept) = tx::result_parts(outcome, restore_clipboard);
         Ok(PasteResult {
-            ok: true,
-            reason: "pasted",
-            clipboard_kept: !restore_clipboard,
+            ok,
+            reason,
+            clipboard_kept,
             hwnd: fg as isize,
         })
     }
@@ -637,6 +743,45 @@ mod imp {
         restore_delay_ms: u32,
         target_hwnd: isize,
     ) -> PasteResult {
+        paste_text_inner(
+            text,
+            restore_clipboard,
+            paste_delay_ms,
+            restore_delay_ms,
+            target_hwnd,
+            None,
+        )
+    }
+
+    /// `paste_text` と同じだが、貼り付け先が文を読みに来たかを待って結果に入れる。
+    /// 読みに来なかった（時間切れ）ときは `ok: false, reason: "not_received"` を返し、
+    /// `keep_text_if_unread` なら元のクリップボードへ戻さずに文を残す（`clipboard_kept` で分かる）。
+    pub fn paste_text_confirmed(
+        text: &str,
+        restore_clipboard: bool,
+        paste_delay_ms: u32,
+        restore_delay_ms: u32,
+        target_hwnd: isize,
+        keep_text_if_unread: bool,
+    ) -> PasteResult {
+        paste_text_inner(
+            text,
+            restore_clipboard,
+            paste_delay_ms,
+            restore_delay_ms,
+            target_hwnd,
+            Some(keep_text_if_unread),
+        )
+    }
+
+    fn paste_text_inner(
+        text: &str,
+        restore_clipboard: bool,
+        paste_delay_ms: u32,
+        restore_delay_ms: u32,
+        target_hwnd: isize,
+        wait_receipt: Option<bool>,
+    ) -> PasteResult {
         if text.is_empty() {
             return PasteResult {
                 ok: false,
@@ -651,6 +796,7 @@ mod imp {
             paste_delay_ms,
             restore_delay_ms,
             target_hwnd,
+            wait_receipt,
         ) {
             return res;
         }
@@ -815,6 +961,24 @@ mod imp {
             hwnd: 0,
         }
     }
+
+    /// macOS では貼り付け先が読んだかを知る手段がないため、`paste_text` と同じ結果を返す。
+    pub fn paste_text_confirmed(
+        text: &str,
+        restore_clipboard: bool,
+        paste_delay_ms: u32,
+        restore_delay_ms: u32,
+        target_hwnd: isize,
+        _keep_text_if_unread: bool,
+    ) -> PasteResult {
+        paste_text(
+            text,
+            restore_clipboard,
+            paste_delay_ms,
+            restore_delay_ms,
+            target_hwnd,
+        )
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -846,10 +1010,27 @@ mod imp {
             hwnd: 0,
         }
     }
+    pub fn paste_text_confirmed(
+        text: &str,
+        restore_clipboard: bool,
+        paste_delay_ms: u32,
+        restore_delay_ms: u32,
+        target_hwnd: isize,
+        _keep_text_if_unread: bool,
+    ) -> PasteResult {
+        paste_text(
+            text,
+            restore_clipboard,
+            paste_delay_ms,
+            restore_delay_ms,
+            target_hwnd,
+        )
+    }
 }
 
 pub use imp::{
-    capture_paste_target, paste_text, send_paste_shortcut, send_undo_shortcut, target_process_name,
+    capture_paste_target, paste_text, paste_text_confirmed, send_paste_shortcut,
+    send_undo_shortcut, target_process_name,
 };
 
 #[cfg(test)]
@@ -941,6 +1122,65 @@ mod tests {
         assert_eq!(
             st.evaluate(t0 + Duration::from_millis(20) + FAILED_INJECTION_TIMEOUT),
             WaitDecision::FinishTimeout
+        );
+    }
+
+    #[test]
+    fn delivery_is_judged_only_when_windows_can_tell() {
+        assert_eq!(delivery_for("read", false), Delivery::Received);
+        assert_eq!(delivery_for("timeout", false), Delivery::NotReceived);
+        // 送る前に別のアプリが読んでいると、その後の受け取りは分からない
+        assert_eq!(delivery_for("read", true), Delivery::Unknown);
+        assert_eq!(delivery_for("timeout", true), Delivery::Unknown);
+        for r in ["ownership_lost", "destroy_clipboard", "close", "flush"] {
+            assert_eq!(delivery_for(r, false), Delivery::Unknown, "{r}");
+        }
+    }
+
+    #[test]
+    fn unread_text_stays_on_clipboard_instead_of_restoring() {
+        // 受け取られなかった文は、元のクリップボードへ戻さずに残す
+        assert!(keep_text_on_clipboard(Delivery::NotReceived, true, true));
+        // 保護入力など残してはいけないときは戻す
+        assert!(!keep_text_on_clipboard(Delivery::NotReceived, true, false));
+        // 受け取られた・分からないときは今までどおり戻す
+        assert!(!keep_text_on_clipboard(Delivery::Received, true, true));
+        assert!(!keep_text_on_clipboard(Delivery::Unknown, true, true));
+        // 戻さない設定ならいつも残す
+        assert!(keep_text_on_clipboard(Delivery::Received, false, false));
+    }
+
+    #[test]
+    fn result_reports_not_received_to_caller() {
+        let not_received = Outcome {
+            delivery: Delivery::NotReceived,
+            text_kept: true,
+        };
+        assert_eq!(
+            result_parts(Some(not_received), true),
+            (false, "not_received", true)
+        );
+        let received = Outcome {
+            delivery: Delivery::Received,
+            text_kept: false,
+        };
+        assert_eq!(result_parts(Some(received), true), (true, "pasted", false));
+        let unknown = Outcome {
+            delivery: Delivery::Unknown,
+            text_kept: false,
+        };
+        assert_eq!(
+            result_parts(Some(unknown), true),
+            (true, "pasted_unconfirmed", false)
+        );
+        // 見張りから答えが来なければ、失敗とは決めつけない
+        assert_eq!(
+            result_parts(None, true),
+            (true, "pasted_unconfirmed", false)
+        );
+        assert_eq!(
+            result_parts(None, false),
+            (true, "pasted_unconfirmed", true)
         );
     }
 }

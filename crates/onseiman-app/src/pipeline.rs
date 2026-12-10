@@ -452,6 +452,7 @@ pub fn format_utterance_with_hooks(
                     &text,
                     refine_mode,
                     &context_hint,
+                    cfg.llm_timeout_sec.clamp(5.0, 120.0),
                 ) {
                     Ok(res) if !res.text.trim().is_empty() => {
                         if let Some(cleaned) =

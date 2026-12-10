@@ -81,7 +81,8 @@ use onseiman_platform::hotkey::{
 };
 use onseiman_platform::overlay::{OverlayAction, OverlayState, RecordingOverlay};
 use onseiman_platform::paste::{
-    capture_paste_target, paste_text, send_undo_shortcut, set_paste_log_hook, target_process_name,
+    capture_paste_target, paste_text_confirmed, send_undo_shortcut, set_paste_log_hook,
+    target_process_name,
 };
 use onseiman_platform::recorder::{
     list_input_devices, set_mic_gain_db, start_recording_with_preroll, warm_mic_with_preroll,
@@ -101,6 +102,7 @@ use onseiman_app::chatgpt_auth;
 use onseiman_app::failure_text;
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::transcriber::HybridTranscriber;
+use onseiman_app::voice_queue::{audio_file_name, VoiceActivity, VoiceQueue};
 use onseiman_app::web_ui::{
     open_browser, open_or_focus_browser, primary_binding_or_default, refresh_latest_update,
     retranscribe_latest, revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste,
@@ -701,6 +703,43 @@ fn show_overlay_briefly(
     });
 }
 
+/// 作業の係へ渡す、1 つの発話の「聞き取り→整形→貼り付け」
+type VoiceJob = Box<dyn FnOnce() + Send>;
+
+/// 処理中（文字にしている）のトレイの色と文
+const PROCESSING_RGB: (u8, u8, u8) = (0x7c, 0x3a, 0xed);
+const PROCESSING_TRAY_TEXT: &str = "OnseiMan | 文字にしています…";
+
+/// 「録音中 > 処理中 > 待機」の優先で、カプセルを今の状態に合わせる。
+/// 録音中は録音の表示をそのままにし、古い発話の後始末で新しい表示を消さない。
+fn settle_voice_overlay(
+    ctx: &AppContext,
+    ov: &Arc<RecordingOverlay>,
+    overlay_gen: &Arc<AtomicU64>,
+    queue: &VoiceQueue,
+    show_ov: bool,
+) {
+    match queue.activity(ctx.recording_active.load(Ordering::SeqCst)) {
+        VoiceActivity::Recording => {}
+        VoiceActivity::Processing => {
+            if show_ov {
+                overlay_gen.fetch_add(1, Ordering::SeqCst);
+                ov.set_state(OverlayState::Transcribing);
+            }
+        }
+        VoiceActivity::Idle => ov.set_state(OverlayState::Hidden),
+    }
+}
+
+/// 「録音中 > 処理中 > 待機」の優先で、トレイを今の状態に合わせる。
+fn settle_voice_tray(ctx: &AppContext, tray: &TrayIcon, queue: &VoiceQueue) {
+    match queue.activity(ctx.recording_active.load(Ordering::SeqCst)) {
+        VoiceActivity::Recording => {}
+        VoiceActivity::Processing => tray.set_state(PROCESSING_RGB, PROCESSING_TRAY_TEXT),
+        VoiceActivity::Idle => restore_idle_tray(ctx, tray),
+    }
+}
+
 fn restore_idle_tray(ctx: &AppContext, tray: &TrayIcon) {
     let status = ctx.transcriber.last_backend_status();
     let rgb = if status.starts_with("LAN") {
@@ -776,6 +815,28 @@ fn start_hotkey_loop(
         let mut active: Option<ActiveSession> = None;
         let mut last_short_tap: Option<(Instant, bool)> = None;
         let uia_watcher = Arc::new(EditCorrectionWatcher::new());
+        // 発話の「聞き取り→整形→貼り付け」は、作業の係 1 人が話した順に 1 つずつ行う
+        let queue = Arc::new(VoiceQueue::new());
+        let (job_tx, job_rx) = mpsc::channel::<(u64, VoiceJob)>();
+        {
+            let root_jobs = ctx.root_dir.clone();
+            let queue_worker = Arc::clone(&queue);
+            let _ = thread::Builder::new()
+                .name("onseiman-voice-jobs".into())
+                .spawn(move || {
+                    while let Ok((seq, job)) = job_rx.recv() {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        // 途中で止まっても、残りの発話を待たせない
+                        queue_worker.mark_done(seq);
+                        if res.is_err() {
+                            append_log(
+                                &root_jobs,
+                                "発話の処理が途中で止まりました（次の発話は続けて処理します）",
+                            );
+                        }
+                    }
+                });
+        }
 
         let start_rec = |ctx: &Arc<AppContext>,
                          ov: &Arc<RecordingOverlay>,
@@ -916,7 +977,8 @@ fn start_hotkey_loop(
 
         let finish_rec = |ctx: &Arc<AppContext>,
                           ov: &Arc<RecordingOverlay>,
-                          slot: &mut Option<ActiveSession>| {
+                          slot: &mut Option<ActiveSession>,
+                          mic_lost: bool| {
             let Some(sess) = slot.take() else {
                 return;
             };
@@ -924,59 +986,93 @@ fn start_hotkey_loop(
             let recognizing = RecognizingGuard::new(ctx);
             let all_samples = sess.handle.stop();
             drop(sess._mute_guard); // 録音終了と同時に他アプリの音を戻す
-            let (beep_enabled, min_dur) = ctx
+            drop(sess._recording); // 録音中の印を下ろし、表示を「処理中」以下の優先へ戻す
+                                   // 前の発話の完了表示を消すタイマーが、この発話の表示を消さないよう世代を進める
+            overlay_gen.fetch_add(1, Ordering::SeqCst);
+            let (beep_enabled, min_dur, show_ov) = ctx
                 .config
                 .lock()
-                .map(|c| (c.beep_enabled, c.min_duration_sec.max(0.05)))
-                .unwrap_or((true, 0.15));
+                .map(|c| (c.beep_enabled, c.min_duration_sec.max(0.05), c.show_overlay))
+                .unwrap_or((true, 0.15, true));
             let duration_sec = all_samples.len() as f64 / 16_000.0;
             let active_sec = sess.started_at.elapsed().as_secs_f64();
-            if active_sec < min_dur || duration_sec < min_dur {
+            let too_short = active_sec < min_dur || duration_sec < min_dur;
+            if too_short || !has_speech_energy(&all_samples, 16_000) {
                 play_beep(beep_enabled, 300, 120);
-                ov.set_state(OverlayState::Hidden);
-                restore_idle_tray(ctx, &tray);
-                append_log(
-                    &ctx.root_dir,
-                    &format!(
-                        "録音スキップ (短すぎ: 経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
-                    ),
-                );
-                eprintln!(
-                    "録音が短すぎるためスキップ (経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
-                );
-                return;
-            }
-            if !has_speech_energy(&all_samples, 16_000) {
-                play_beep(beep_enabled, 300, 120);
-                ov.set_state(OverlayState::Hidden);
-                restore_idle_tray(ctx, &tray);
-                append_log(
-                    &ctx.root_dir,
-                    &format!("録音スキップ (無音: {duration_sec:.2}s)"),
-                );
-                eprintln!("無音のため文字起こしをスキップ ({duration_sec:.2}s)");
+                drop(recognizing);
+                if mic_lost && show_ov {
+                    show_overlay_briefly(
+                        ov,
+                        &overlay_gen,
+                        OverlayState::Error {
+                            text: failure_text::MIC_LOST_SHORT_TEXT.into(),
+                        },
+                        failure_text::ERROR_OVERLAY_MS,
+                    );
+                } else {
+                    settle_voice_overlay(ctx, ov, &overlay_gen, &queue, show_ov);
+                }
+                settle_voice_tray(ctx, &tray, &queue);
+                if too_short {
+                    append_log(
+                        &ctx.root_dir,
+                        &format!(
+                            "録音スキップ (短すぎ: 経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
+                        ),
+                    );
+                    eprintln!(
+                        "録音が短すぎるためスキップ (経過 {active_sec:.2}s / 音声 {duration_sec:.2}s)"
+                    );
+                } else {
+                    append_log(
+                        &ctx.root_dir,
+                        &format!("録音スキップ (無音: {duration_sec:.2}s)"),
+                    );
+                    eprintln!("無音のため文字起こしをスキップ ({duration_sec:.2}s)");
+                }
                 return;
             }
             play_beep(beep_enabled, 660, 50);
-            let show_ov = ctx.config.lock().map(|c| c.show_overlay).unwrap_or(true);
             if show_ov {
                 ov.set_state(OverlayState::Transcribing);
             }
-            tray.set_state((0x7c, 0x3a, 0xed), "OnseiMan | 文字にしています…");
+            tray.set_state(PROCESSING_RGB, PROCESSING_TRAY_TEXT);
+            // 話した順に番号を振り、作業の係が番号の順に 1 つずつ処理する（貼り付けの順を守る）
+            let seq = queue.next_seq();
+            // 同じ秒に終わった発話で録音ファイルを上書きしないよう、ミリ秒まで入れる
+            let audio_name = audio_file_name(Local::now());
             let ctx_job = ctx.clone();
             let ov_job = Arc::clone(ov);
             let tray_job = Arc::clone(&tray);
             let watcher_job = Arc::clone(&uia_watcher);
             let ov_gen_job = Arc::clone(&overlay_gen);
+            let queue_job = Arc::clone(&queue);
             let target = sess.target;
             let target_app = sess.target_app;
             let target_ctx = sess.target_ctx;
             let privacy_logged = sess.privacy_logged;
             let use_ai = sess.use_ai;
-            thread::spawn(move || {
+            let job: VoiceJob = Box::new(move || {
                 let _recognizing = recognizing;
-                let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
-                let audio_name = format!("{ts}.wav");
+                // やめるキーで止められたか（貼り付け直前などに確かめる）
+                let canceled = || queue_job.is_canceled(seq);
+                // 録音中は録音の表示を優先し、この発話の途中経過や結果で上書きしない
+                let recording_now = || ctx_job.recording_active.load(Ordering::SeqCst);
+                let notify = |state: OverlayState, ms: u64| -> bool {
+                    if !show_ov || canceled() || recording_now() {
+                        return false;
+                    }
+                    show_overlay_briefly(&ov_job, &ov_gen_job, state, ms);
+                    true
+                };
+                // 前の発話の完了表示が出ていても、この発話の「文字にしています」へ切り替える
+                if !canceled() && !recording_now() {
+                    ov_gen_job.fetch_add(1, Ordering::SeqCst);
+                    if show_ov {
+                        ov_job.set_state(OverlayState::Transcribing);
+                    }
+                    tray_job.set_state(PROCESSING_RGB, PROCESSING_TRAY_TEXT);
+                }
 
                 let cfg = ctx_job.config.lock().unwrap().clone();
                 let dict = ctx_job.dict.lock().unwrap().clone();
@@ -996,8 +1092,8 @@ fn start_hotkey_loop(
                 } else {
                     (target_ctx.snapshot(), true)
                 };
-                let private_session =
-                    cfg.privacy_guard && (probed.is_private || !probe_completed || probed.probe_failed);
+                let private_session = cfg.privacy_guard
+                    && (probed.is_private || !probe_completed || probed.probe_failed);
                 if private_session && !privacy_logged {
                     let reason = if !probe_completed {
                         "プライバシー保護発動（入力欄の確認がタイムアウトしたため安全側で履歴・学習・AI送信を停止）"
@@ -1039,7 +1135,15 @@ fn start_hotkey_loop(
                 let mut showed_done = false;
                 match rec_res {
                     Ok((raw_text, backend, elapsed_ms)) => {
-                        if cfg.undo_voice_command && is_undo_command(&raw_text) {
+                        let is_voice_command = (cfg.undo_voice_command
+                            && is_undo_command(&raw_text))
+                            || (!private_session && is_revert_ai_command(&raw_text));
+                        if is_voice_command && canceled() {
+                            append_log(
+                                &ctx_job.root_dir,
+                                "やめるキーが押されたため、音声コマンドを実行しませんでした",
+                            );
+                        } else if cfg.undo_voice_command && is_undo_command(&raw_text) {
                             watcher_job.cancel();
                             if let Ok(mut lp) = ctx_job.last_paste.lock() {
                                 if let Some(ref mut rec) = *lp {
@@ -1066,22 +1170,13 @@ fn start_hotkey_loop(
                                         &ctx_job.root_dir,
                                         "音声コマンド: 直前の AI 整形を原文へ差し戻しました",
                                     );
-                                    if show_ov {
-                                        ov_job.set_state(OverlayState::Done {
+                                    showed_done = notify(
+                                        OverlayState::Done {
                                             text: "AI整形前に戻しました".into(),
                                             can_revert_ai: false,
-                                        });
-                                        showed_done = true;
-                                        let my_gen = ov_gen_job.load(Ordering::SeqCst);
-                                        let ov_hide = Arc::clone(&ov_job);
-                                        let gen_check = Arc::clone(&ov_gen_job);
-                                        thread::spawn(move || {
-                                            thread::sleep(Duration::from_millis(2000));
-                                            if gen_check.load(Ordering::SeqCst) == my_gen {
-                                                ov_hide.set_state(OverlayState::Hidden);
-                                            }
-                                        });
-                                    }
+                                        },
+                                        2000,
+                                    );
                                 }
                                 Err(e) => {
                                     play_beep(cfg.beep_enabled, 300, 100);
@@ -1093,6 +1188,9 @@ fn start_hotkey_loop(
                             }
                         } else {
                             let on_llm_start = || {
+                                if recording_now() {
+                                    return;
+                                }
                                 if show_ov {
                                     ov_job.set_state(OverlayState::Refining);
                                 }
@@ -1100,11 +1198,13 @@ fn start_hotkey_loop(
                                     .set_state((0x93, 0x33, 0xea), "OnseiMan | AI で整えています…");
                             };
                             // プライバシー保護中は外部 AI（クラウド・LAN）へ一切送信しない
+                            // やめるキーが既に押されていれば、AI で整えるのも省く（履歴には整える前の文を残す）
+                            let skip_ai = private_session || canceled();
                             let mut eff_cfg = cfg.clone();
-                            if private_session {
+                            if skip_ai {
                                 eff_cfg.llm_auto_refine = false;
                             }
-                            let eff_use_ai = use_ai && !private_session;
+                            let eff_use_ai = use_ai && !skip_ai;
                             let formatted = format_utterance_with_hooks(
                                 &raw_text,
                                 &eff_cfg,
@@ -1126,25 +1226,61 @@ fn start_hotkey_loop(
                                     &format!("AI で整えられませんでした（整える前の文を貼ります）: {err}"),
                                 );
                             }
-                            if !formatted.text.is_empty() {
-                                let pr = paste_text(
+                            if !formatted.text.is_empty() && canceled() {
+                                // 貼り付け直前にやめるキーを確かめる。貼らずに履歴へだけ残す
+                                append_log(
+                                    &ctx_job.root_dir,
+                                    &format!(
+                                        "やめるキーが押されたため貼り付けませんでした [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) chars={} private={private_session}",
+                                        formatted.text.chars().count()
+                                    ),
+                                );
+                                if retain_history {
+                                    if let Ok(mut h) = ctx_job.history.lock() {
+                                        h.record_transcription_with_ai_error(
+                                            &backend,
+                                            elapsed_ms,
+                                            duration_sec,
+                                            &raw_text,
+                                            &formatted.text,
+                                            &audio_name,
+                                            "",
+                                            ai_failure
+                                                .map(failure_text::ai_failure_reason)
+                                                .unwrap_or(""),
+                                        );
+                                    }
+                                }
+                            } else if !formatted.text.is_empty() {
+                                // 貼り付け先が読みに来たかまで待ち、来なければ文をクリップボードに残す
+                                let pr = paste_text_confirmed(
                                     &formatted.text,
                                     cfg.restore_clipboard || private_session,
                                     cfg.paste_delay_ms,
                                     cfg.clipboard_restore_delay_ms,
                                     target,
+                                    !private_session,
                                 );
+                                let mut text_on_clipboard = pr.clipboard_kept;
+                                if failure_text::should_copy_after_paste_failure(
+                                    pr.ok,
+                                    pr.clipboard_kept,
+                                    private_session,
+                                ) {
+                                    text_on_clipboard =
+                                        onseiman_platform::clipboard::set_text(&formatted.text);
+                                }
                                 append_log(
                                     &ctx_job.root_dir,
                                     &format!(
                                         "認識完了 [{backend}] {elapsed_ms:.0}ms ({duration_sec:.2}s) paste={} clip_restored={} chars={} ai={} private={private_session}",
                                         pr.reason,
-                                        !pr.clipboard_kept,
+                                        !text_on_clipboard,
                                         formatted.text.chars().count(),
                                         formatted.used_llm
                                     ),
                                 );
-                                if !private_session {
+                                if pr.ok && !private_session {
                                     if let Ok(mut lp) = ctx_job.last_paste.lock() {
                                         *lp = Some(LastPasteRecord {
                                             pre_llm_text: formatted.pre_llm_text.clone(),
@@ -1183,7 +1319,7 @@ fn start_hotkey_loop(
                                     }
                                 }
                                 // UIA 手直し自動学習監視（プライバシー保護中・パスワード欄は絶対に監視しない）
-                                if !private_session && cfg.learn_from_edits {
+                                if pr.ok && !private_session && cfg.learn_from_edits {
                                     let ctx_learn = Arc::clone(&ctx_job);
                                     let auto_cnt = cfg.auto_learn_after_count;
                                     let pasted_key = formatted.text.clone();
@@ -1251,11 +1387,29 @@ fn start_hotkey_loop(
                                         },
                                     );
                                 }
-                                if show_ov && ai_failure.is_some() {
+                                if !pr.ok {
+                                    // 貼り付け先が受け取らなかった。文はクリップボードに残し、貼り方を知らせる
+                                    play_beep(cfg.beep_enabled, 300, 120);
+                                    showed_done = notify(
+                                        OverlayState::Error {
+                                            text: failure_text::paste_failure_text(
+                                                text_on_clipboard,
+                                            )
+                                            .into(),
+                                        },
+                                        4000,
+                                    );
+                                } else if mic_lost {
+                                    // 録音の途中でマイクが切れ、そこまでの分を入力した
+                                    showed_done = notify(
+                                        OverlayState::DoneWarning {
+                                            text: failure_text::MIC_LOST_TEXT.into(),
+                                        },
+                                        3800,
+                                    );
+                                } else if ai_failure.is_some() {
                                     // 貼り付けはできたが AI で整えられなかったことを、理由つきで知らせる
-                                    show_overlay_briefly(
-                                        &ov_job,
-                                        &ov_gen_job,
+                                    showed_done = notify(
                                         OverlayState::DoneWarning {
                                             text: failure_text::ai_failure_overlay_text(
                                                 ai_failure.unwrap_or(""),
@@ -1263,8 +1417,7 @@ fn start_hotkey_loop(
                                         },
                                         3800,
                                     );
-                                    showed_done = true;
-                                } else if show_ov {
+                                } else {
                                     let can_revert = !private_session
                                         && formatted.used_llm
                                         && !formatted.pre_llm_text.is_empty()
@@ -1274,21 +1427,14 @@ fn start_hotkey_loop(
                                     } else {
                                         formatted.text.chars().take(16).collect()
                                     };
-                                    ov_job.set_state(OverlayState::Done {
-                                        text: snippet,
-                                        can_revert_ai: can_revert,
-                                    });
-                                    showed_done = true;
-                                    let my_gen = ov_gen_job.load(Ordering::SeqCst);
-                                    let ov_hide = Arc::clone(&ov_job);
-                                    let gen_check = Arc::clone(&ov_gen_job);
                                     let hide_ms = if can_revert { 3800 } else { 2600 };
-                                    thread::spawn(move || {
-                                        thread::sleep(Duration::from_millis(hide_ms));
-                                        if gen_check.load(Ordering::SeqCst) == my_gen {
-                                            ov_hide.set_state(OverlayState::Hidden);
-                                        }
-                                    });
+                                    showed_done = notify(
+                                        OverlayState::Done {
+                                            text: snippet,
+                                            can_revert_ai: can_revert,
+                                        },
+                                        hide_ms,
+                                    );
                                 }
                             } else {
                                 play_beep(cfg.beep_enabled, 300, 120);
@@ -1296,38 +1442,32 @@ fn start_hotkey_loop(
                                     &ctx_job.root_dir,
                                     &format!("認識結果が空でした ({duration_sec:.2}s)"),
                                 );
-                                if show_ov {
-                                    show_overlay_briefly(
-                                        &ov_job,
-                                        &ov_gen_job,
-                                        OverlayState::Error {
-                                            text: failure_text::EMPTY_RESULT_TEXT.into(),
+                                showed_done = notify(
+                                    OverlayState::Error {
+                                        text: if mic_lost {
+                                            failure_text::MIC_LOST_SHORT_TEXT.into()
+                                        } else {
+                                            failure_text::EMPTY_RESULT_TEXT.into()
                                         },
-                                        failure_text::ERROR_OVERLAY_MS,
-                                    );
-                                    showed_done = true;
-                                }
+                                    },
+                                    failure_text::ERROR_OVERLAY_MS,
+                                );
                             }
                         }
                     }
                     Err(e) => {
                         play_beep(cfg.beep_enabled, 260, 180);
                         append_log(&ctx_job.root_dir, &format!("認識エラー: {e}"));
-                        if show_ov {
-                            show_overlay_briefly(
-                                &ov_job,
-                                &ov_gen_job,
-                                OverlayState::Error {
-                                    text: failure_text::recognition_failure_text(
-                                        &e,
-                                        HybridTranscriber::uses_servers(&cfg),
-                                    )
-                                    .into(),
-                                },
-                                failure_text::ERROR_OVERLAY_MS,
-                            );
-                            showed_done = true;
-                        }
+                        showed_done = notify(
+                            OverlayState::Error {
+                                text: failure_text::recognition_failure_text(
+                                    &e,
+                                    HybridTranscriber::uses_servers(&cfg),
+                                )
+                                .into(),
+                            },
+                            failure_text::ERROR_OVERLAY_MS,
+                        );
                         if retain_history {
                             if let Ok(mut h) = ctx_job.history.lock() {
                                 h.record_failure(&e, duration_sec, &audio_name, "");
@@ -1335,11 +1475,17 @@ fn start_hotkey_loop(
                         }
                     }
                 }
-                if !showed_done {
-                    ov_job.set_state(OverlayState::Hidden);
+                queue_job.mark_done(seq);
+                // やめた発話は、押したときに出した「やめました」をそのまま残す
+                if !showed_done && !canceled() {
+                    settle_voice_overlay(&ctx_job, &ov_job, &ov_gen_job, &queue_job, show_ov);
                 }
-                restore_idle_tray(&ctx_job, &tray_job);
+                settle_voice_tray(&ctx_job, &tray_job, &queue_job);
             });
+            // 作業の係が止まっていた場合だけ、その場で別に処理する（話した発話を落とさない）
+            if let Err(mpsc::SendError((_, job))) = job_tx.send((seq, job)) {
+                thread::spawn(job);
+            }
         };
 
         loop {
@@ -1366,7 +1512,7 @@ fn start_hotkey_loop(
                                 if let Some(ref sess) = active {
                                     if sess.handsfree {
                                         last_short_tap = None;
-                                        finish_rec(&ctx, &overlay, &mut active);
+                                        finish_rec(&ctx, &overlay, &mut active, false);
                                     }
                                 } else {
                                     let enter_hf = double_tap
@@ -1381,7 +1527,7 @@ fn start_hotkey_loop(
                             } else if active.is_none() {
                                 start_rec(&ctx, &overlay, &mut active, false, false);
                             } else {
-                                finish_rec(&ctx, &overlay, &mut active);
+                                finish_rec(&ctx, &overlay, &mut active, false);
                             }
                         }
                         HotkeyEvent::PrimaryRelease => {
@@ -1405,7 +1551,7 @@ fn start_hotkey_loop(
                                     } else {
                                         last_short_tap = None;
                                     }
-                                    finish_rec(&ctx, &overlay, &mut active);
+                                    finish_rec(&ctx, &overlay, &mut active, false);
                                 }
                             }
                         }
@@ -1414,7 +1560,7 @@ fn start_hotkey_loop(
                                 if let Some(ref sess) = active {
                                     if sess.handsfree {
                                         last_short_tap = None;
-                                        finish_rec(&ctx, &overlay, &mut active);
+                                        finish_rec(&ctx, &overlay, &mut active, false);
                                     }
                                 } else {
                                     let enter_hf = double_tap
@@ -1429,7 +1575,7 @@ fn start_hotkey_loop(
                             } else if active.is_none() {
                                 start_rec(&ctx, &overlay, &mut active, true, false);
                             } else {
-                                finish_rec(&ctx, &overlay, &mut active);
+                                finish_rec(&ctx, &overlay, &mut active, false);
                             }
                         }
                         HotkeyEvent::AiRelease => {
@@ -1449,25 +1595,60 @@ fn start_hotkey_loop(
                                 } else {
                                     last_short_tap = None;
                                 }
-                                finish_rec(&ctx, &overlay, &mut active);
+                                finish_rec(&ctx, &overlay, &mut active, false);
                             }
                         }
                         HotkeyEvent::Cancel => {
                             last_short_tap = None;
+                            let (beep_enabled, show_ov) = ctx
+                                .config
+                                .lock()
+                                .map(|c| (c.beep_enabled, c.show_overlay))
+                                .unwrap_or((true, true));
                             if let Some(sess) = active.take() {
                                 let _ = sess.handle.stop();
                                 drop(sess._mute_guard);
-                                let beep_enabled =
-                                    ctx.config.lock().map(|c| c.beep_enabled).unwrap_or(true);
+                                drop(sess._recording);
                                 play_beep(beep_enabled, 400, 90);
-                                overlay.set_state(OverlayState::Hidden);
-                                restore_idle_tray(&ctx, &tray);
+                                // 前の発話がまだ処理中なら、その表示に戻す
+                                overlay_gen.fetch_add(1, Ordering::SeqCst);
+                                settle_voice_overlay(&ctx, &overlay, &overlay_gen, &queue, show_ov);
+                                settle_voice_tray(&ctx, &tray, &queue);
                                 eprintln!("録音をキャンセルしました");
+                            } else if queue.cancel_pending() {
+                                // 聞き取り中・整えている途中の発話は、貼り付けずにやめる（履歴には残す）
+                                play_beep(beep_enabled, 400, 90);
+                                append_log(
+                                    &ctx.root_dir,
+                                    "やめるキー: 聞き取り中・整えている途中の発話を貼り付けずにやめます",
+                                );
+                                if show_ov {
+                                    overlay_gen.fetch_add(1, Ordering::SeqCst);
+                                    show_overlay_briefly(
+                                        &overlay,
+                                        &overlay_gen,
+                                        OverlayState::Error {
+                                            text: failure_text::CANCELED_TEXT.into(),
+                                        },
+                                        1600,
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 録音中にマイクが抜けたら、そこまでの分で確定して聞き取りへ進む
+                    if active.as_ref().is_some_and(|s| !s.handle.is_alive()) {
+                        append_log(
+                            &ctx.root_dir,
+                            "録音中にマイクが切れたため、そこまでの分で確定します",
+                        );
+                        let beep_enabled =
+                            ctx.config.lock().map(|c| c.beep_enabled).unwrap_or(true);
+                        play_beep(beep_enabled, 300, 150);
+                        finish_rec(&ctx, &overlay, &mut active, true);
+                    }
                     if let Some(sess) = active.as_ref() {
                         // 最長録音時間（max_duration_sec）に達したら自動停止
                         let max_dur = ctx
@@ -1480,7 +1661,7 @@ fn start_hotkey_loop(
                                 &ctx.root_dir,
                                 &format!("最長録音時間 ({max_dur:.0}s) に達したため自動停止"),
                             );
-                            finish_rec(&ctx, &overlay, &mut active);
+                            finish_rec(&ctx, &overlay, &mut active, false);
                         }
                     }
                 }

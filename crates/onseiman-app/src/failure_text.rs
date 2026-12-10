@@ -65,6 +65,36 @@ pub const MIC_FAILURE_TEXT: &str = "マイクを使えません";
 /// エラーのカプセルを出しておく時間（ミリ秒）。
 pub const ERROR_OVERLAY_MS: u64 = 3000;
 
+/// やめるキーで、聞き取り中・整えている途中の発話をやめたときのカプセルの文。
+pub const CANCELED_TEXT: &str = "やめました";
+
+/// 録音の途中でマイクが切れ、そこまでの分を入力したときのカプセルの文。
+pub const MIC_LOST_TEXT: &str = "マイクが切れました\nそこまでを入力しました";
+
+/// 録音の途中でマイクが切れ、残った分が短すぎて入力できなかったときのカプセルの文。
+pub const MIC_LOST_SHORT_TEXT: &str = "マイクが切れました";
+
+/// 貼り付け先に入力できなかったときのカプセルの文。
+/// `copied` は、文をクリップボードに残せたか（残せたら Ctrl+V で貼れると伝える）。
+/// カプセルの幅に収まるよう、2 行目は短くする。
+pub fn paste_failure_text(copied: bool) -> &'static str {
+    if copied {
+        "入力できませんでした\nコピー済み・Ctrl+V で貼れます"
+    } else {
+        "入力できませんでした"
+    }
+}
+
+/// 貼り付けの結果から、文をクリップボードに残すべきか（アプリ側で改めてコピーするか）を決める。
+/// 失敗したのに残っていないときだけコピーする。保護入力中（パスワード欄など）は残さない。
+pub fn should_copy_after_paste_failure(
+    paste_ok: bool,
+    clipboard_kept: bool,
+    private_session: bool,
+) -> bool {
+    !paste_ok && !clipboard_kept && !private_session
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +172,19 @@ mod tests {
         );
         assert!(EMPTY_RESULT_TEXT.chars().count() <= 12);
         assert!(MIC_FAILURE_TEXT.chars().count() <= 12);
+    }
+
+    #[test]
+    fn paste_failure_keeps_text_and_says_how_to_paste() {
+        // 失敗して文が残っていなければアプリ側でコピーする
+        assert!(should_copy_after_paste_failure(false, false, false));
+        // 既に残っている・成功した・保護入力中はコピーしない
+        assert!(!should_copy_after_paste_failure(false, true, false));
+        assert!(!should_copy_after_paste_failure(true, false, false));
+        assert!(!should_copy_after_paste_failure(false, false, true));
+        assert!(paste_failure_text(true).contains("Ctrl+V"));
+        assert!(!paste_failure_text(false).contains("Ctrl+V"));
+        assert!(CANCELED_TEXT.chars().count() <= 12);
+        assert!(MIC_LOST_SHORT_TEXT.chars().count() <= 12);
     }
 }

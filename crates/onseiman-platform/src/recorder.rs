@@ -1132,7 +1132,28 @@ pub struct RecordingHandle {
     stopped: bool,
 }
 
+/// 録音中に音が届かなくなってから「マイクが切れた」とみなすまでの時間。
+/// Bluetooth の切り替えなどで少し途切れても誤って止めないよう、待機中の見張り（STREAM_STALE_MS）より長めにする。
+const RECORDING_STALE_MS: u64 = 3000;
+
+/// 録音がまだ続けられるかを決める。
+/// 録音の係が壊れた印を立てたら切れたとみなす。音が一度でも届いたあとで
+/// `RECORDING_STALE_MS` 以上届かなくなったときも切れたとみなす（開いた直後のまだ届かない間は待つ）。
+fn capture_alive(invalidated: bool, got_audio: bool, since_last_audio: Duration) -> bool {
+    !invalidated && (!got_audio || since_last_audio < Duration::from_millis(RECORDING_STALE_MS))
+}
+
 impl RecordingHandle {
+    /// まだ録れているか（USB や Bluetooth のマイクが抜けると false になる）。
+    pub fn is_alive(&self) -> bool {
+        let got_audio = self.shared.last_cb_ms.load(Ordering::Relaxed) > 0;
+        capture_alive(
+            self.shared.invalidated.load(Ordering::Acquire),
+            got_audio,
+            self.shared.since_last_cb(),
+        )
+    }
+
     /// これまでに録音した 16kHz 相当の長さを秒で返す。
     pub fn elapsed_sec(&self) -> f64 {
         if self.shared.src_rate == 0 {
@@ -1248,6 +1269,22 @@ pub fn start_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_alive_detects_unplugged_mic() {
+        let ms = Duration::from_millis;
+        // 音が届いている間は録れている
+        assert!(capture_alive(false, true, ms(20)));
+        // 録音の係が壊れた印を立てたら（マイクが抜けた）切れたとみなす
+        assert!(!capture_alive(true, true, ms(20)));
+        assert!(!capture_alive(true, false, ms(0)));
+        // 音が途絶えたまま長く経ったら切れたとみなす
+        assert!(!capture_alive(false, true, ms(RECORDING_STALE_MS)));
+        // 少しの途切れでは止めない
+        assert!(capture_alive(false, true, ms(RECORDING_STALE_MS - 1)));
+        // 開いた直後でまだ一度も音が届いていない間は待つ
+        assert!(capture_alive(false, false, ms(RECORDING_STALE_MS * 2)));
+    }
 
     #[test]
     fn resample_preserves_length_ratio() {
