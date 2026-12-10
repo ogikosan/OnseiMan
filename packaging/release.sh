@@ -263,7 +263,8 @@ if [ -n "$MAC_SSH" ]; then
   say "Mac: clippy・test・build・zip"
   mac "bash -s -- \"$MAC_WORKDIR\" \"$VERSION\"" <<'MAC_SCRIPT'
 set -euo pipefail
-W="$1"; V="$2"
+# このあと cd するので、作業フォルダは絶対の場所にしておく
+W="$(cd "$1" && pwd)"; V="$2"
 # ssh で入ったときは、ふだんの PATH が入っていないことがある
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 command -v cargo > /dev/null || { echo "Mac に cargo が見つかりません" >&2; exit 1; }
