@@ -2,9 +2,25 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+/// 壊れた設定ファイルを `config.json.broken-<日時>` へ移す。移せなければ `None`
+fn backup_broken(path: &Path) -> Option<PathBuf> {
+    let fname = path.file_name()?.to_str()?.to_string();
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut dest = path.with_file_name(format!("{fname}.broken-{ts}"));
+    let mut n = 1;
+    while dest.exists() {
+        n += 1;
+        dest = path.with_file_name(format!("{fname}.broken-{ts}-{n}"));
+    }
+    fs::rename(path, &dest).ok().map(|_| dest)
+}
 
 fn d_true() -> bool {
     true
@@ -195,18 +211,190 @@ impl Default for ClientConfig {
     }
 }
 
+/// 設定ファイルを読んだときに起きた問題（呼び出し側がログや画面で知らせるため）
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigLoadIssue {
+    /// ファイルを開けなかった（ほかのソフトがつかんでいる等）。初期値で動くが、ファイルは書き換えない
+    Unreadable(String),
+    /// JSON として読めなかった。元のファイルは `backup` へ退避して初期値で始めた
+    Broken {
+        backup: Option<PathBuf>,
+        error: String,
+    },
+    /// 一部の項目だけ型が違ったので、その項目だけ初期値にした（残りの項目は生かした）
+    FieldsReset(Vec<String>),
+}
+
+impl ConfigLoadIssue {
+    /// ログに残す文
+    pub fn log_message(&self) -> String {
+        match self {
+            Self::Unreadable(e) => format!("設定ファイルを読めなかったため、初期値で起動しました: {e}"),
+            Self::Broken { backup, error } => match backup {
+                Some(b) => format!(
+                    "設定ファイルが壊れていたため {} へ退避し、初期値で起動しました: {error}",
+                    b.display()
+                ),
+                None => format!(
+                    "設定ファイルが壊れていて退避もできなかったため、初期値で起動しました: {error}"
+                ),
+            },
+            Self::FieldsReset(keys) => format!(
+                "設定ファイルの一部の項目が読めなかったため、その項目だけ初期値にしました: {}",
+                keys.join(", ")
+            ),
+        }
+    }
+
+    /// メイン画面で知らせる文（専門用語を避ける）
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Unreadable(_) => "設定ファイルを開けなかったため、いまは最初の設定で動いています。OnseiMan を終了して、もう一度起動してください。".into(),
+            Self::Broken { backup: Some(b), .. } => format!(
+                "設定ファイルが壊れていたため、最初の設定に戻しました。前の設定は「{}」に残してあります。設定を見直してください。",
+                b.file_name().and_then(|n| n.to_str()).unwrap_or("config.json.broken")
+            ),
+            Self::Broken { backup: None, .. } => "設定ファイルが壊れていたため、最初の設定に戻しました。設定を見直してください。".into(),
+            Self::FieldsReset(keys) => format!(
+                "設定ファイルの一部（{} か所）が読めなかったため、そこだけ最初の値に戻しました。ほかの設定はそのままです。設定を見直してください。",
+                keys.len()
+            ),
+        }
+    }
+}
+
+/// 設定の「読む→変える→保存」を 1 つずつ順番に行うためのプロセス内ロック
+static CONFIG_UPDATE_LOCK: Mutex<()> = Mutex::new(());
+/// 一時ファイル名を重ねないための通し番号
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `try_update_config` の失敗
+#[derive(Debug)]
+pub enum ConfigUpdateError<E> {
+    /// 変更の中身が受け付けられなかった（保存していない）
+    Rejected(E),
+    /// 読み書きに失敗した（保存していない）
+    Io(std::io::Error),
+}
+
+/// 設定ファイルを読み、`f` で変えて保存する。全ての「読んで変えて保存」はここを通す。
+/// プロセス内で順番待ちをするので、別スレッドから同時に別項目を変えても両方残る。
+/// `f` が `Err` を返したときは保存しない。
+pub fn try_update_config<T, E>(
+    path: &Path,
+    f: impl FnOnce(&mut ClientConfig) -> Result<T, E>,
+) -> Result<(ClientConfig, T), ConfigUpdateError<E>> {
+    let _guard = CONFIG_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (mut cfg, issue) = ClientConfig::load_with_report(path);
+    if let Some(ConfigLoadIssue::Unreadable(e)) = issue {
+        // 読めないまま初期値で上書きすると、サーバー一覧や録音キーが消えてしまう
+        return Err(ConfigUpdateError::Io(std::io::Error::other(format!(
+            "設定ファイルを読めませんでした: {e}"
+        ))));
+    }
+    let out = f(&mut cfg).map_err(ConfigUpdateError::Rejected)?;
+    cfg.save(path).map_err(ConfigUpdateError::Io)?;
+    Ok((cfg, out))
+}
+
+/// `try_update_config` の、変更が必ず受け付けられる版
+pub fn update_config(
+    path: &Path,
+    f: impl FnOnce(&mut ClientConfig),
+) -> std::io::Result<ClientConfig> {
+    match try_update_config::<(), std::convert::Infallible>(path, |cfg| {
+        f(cfg);
+        Ok(())
+    }) {
+        Ok((cfg, ())) => Ok(cfg),
+        Err(ConfigUpdateError::Io(e)) => Err(e),
+        Err(ConfigUpdateError::Rejected(never)) => match never {},
+    }
+}
+
 impl ClientConfig {
     pub fn load(path: &Path) -> Self {
+        Self::load_with_report(path).0
+    }
+
+    /// 設定を読み、問題があればその中身も返す。
+    /// - 一部の項目だけ型が違う: その項目だけ初期値にして、残りは生かす
+    /// - JSON として読めない: 元のファイルを `config.json.broken-<日時>` へ退避して初期値で始める
+    pub fn load_with_report(path: &Path) -> (Self, Option<ConfigLoadIssue>) {
         if !path.exists() {
             let cfg = Self::default();
             let _ = cfg.save(path);
-            return cfg;
+            return (cfg, None);
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        // 保存の入れ替えの瞬間などに一時的に開けないことがあるので、少しだけ待って読み直す
+        let mut raw = fs::read(path);
+        for _ in 0..4 {
+            if raw.is_ok() || !path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            raw = fs::read(path);
+        }
+        let bytes = match raw {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(ConfigLoadIssue::Unreadable(e.to_string())),
+                )
+            }
         };
-        let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        serde_json::from_str(trimmed).unwrap_or_default()
+        let parsed = std::str::from_utf8(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|s| {
+                let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+                serde_json::from_str::<serde_json::Value>(s).map_err(|e| e.to_string())
+            })
+            .and_then(|v| match v {
+                serde_json::Value::Object(m) => Ok(m),
+                _ => Err("中身が設定の形（{ ... }）になっていません".to_string()),
+            });
+        let obj = match parsed {
+            Ok(obj) => obj,
+            Err(error) => {
+                let backup = backup_broken(path);
+                let cfg = Self::default();
+                if backup.is_some() {
+                    let _ = cfg.save(path);
+                }
+                return (cfg, Some(ConfigLoadIssue::Broken { backup, error }));
+            }
+        };
+        if let Ok(cfg) = serde_json::from_value::<Self>(serde_json::Value::Object(obj.clone())) {
+            return (cfg, None);
+        }
+        // 項目ごとに当てはめ、型の合わない項目だけ初期値のままにする
+        let mut good = match serde_json::to_value(Self::default()) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        let mut reset = Vec::new();
+        for (k, v) in obj {
+            let prev = good.insert(k.clone(), v);
+            if serde_json::from_value::<Self>(serde_json::Value::Object(good.clone())).is_err() {
+                match prev {
+                    Some(p) => {
+                        good.insert(k.clone(), p);
+                    }
+                    None => {
+                        good.remove(&k);
+                    }
+                }
+                reset.push(k);
+            }
+        }
+        let cfg = serde_json::from_value::<Self>(serde_json::Value::Object(good)).unwrap_or_default();
+        if reset.is_empty() {
+            return (cfg, None);
+        }
+        (cfg, Some(ConfigLoadIssue::FieldsReset(reset)))
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -216,9 +404,32 @@ impl ClientConfig {
         let mut text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         text.push('\n');
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text.as_bytes())?;
-        fs::rename(&tmp, path)
+        // 一時ファイル名は書き込みごとに変え、同時に保存しても互いの途中ファイルを壊さない
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_file_name(format!(
+            "{fname}.{}-{}-{nanos:08x}.tmp",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let res = (|| {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            // 入れ替える前に中身をディスクへ確定させ、電源断などで空のファイルが残らないようにする
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn uses_servers(&self) -> bool {
@@ -234,6 +445,7 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn defaults_and_roundtrip() {
@@ -260,5 +472,131 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.hotkey, "ralt");
+    }
+
+    #[test]
+    fn wrong_type_resets_only_that_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.json");
+        std::fs::write(
+            &p,
+            r#"{"hotkey":"f9","server_urls":["http://100.64.0.1:8765"],"sample_rate":"たくさん","beep_enabled":1}"#,
+        )
+        .unwrap();
+        let (cfg, issue) = ClientConfig::load_with_report(&p);
+        // 型の合う項目は生きている
+        assert_eq!(cfg.hotkey, "f9");
+        assert_eq!(cfg.server_urls, vec!["http://100.64.0.1:8765".to_string()]);
+        // 型の違う項目だけ初期値
+        assert_eq!(cfg.sample_rate, 16000);
+        assert!(cfg.beep_enabled);
+        match issue {
+            Some(ConfigLoadIssue::FieldsReset(mut keys)) => {
+                keys.sort();
+                assert_eq!(keys, vec!["beep_enabled", "sample_rate"]);
+            }
+            other => panic!("項目単位の知らせになるはず: {other:?}"),
+        }
+        let msg = issue_user_message_for(&p);
+        assert!(msg.contains("2 か所"), "{msg}");
+        // load も同じく項目単位で読む
+        assert_eq!(ClientConfig::load(&p).hotkey, "f9");
+    }
+
+    fn issue_user_message_for(p: &Path) -> String {
+        ClientConfig::load_with_report(p)
+            .1
+            .map(|i| i.user_message())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn broken_json_is_backed_up_before_starting_with_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.json");
+        let broken = "{\"hotkey\": \"f9\", \"server_urls\": [\"http://a\" ";
+        std::fs::write(&p, broken).unwrap();
+        let (cfg, issue) = ClientConfig::load_with_report(&p);
+        assert_eq!(cfg, ClientConfig::default());
+        let Some(ConfigLoadIssue::Broken {
+            backup: Some(backup),
+            ..
+        }) = issue.clone()
+        else {
+            panic!("退避したことを知らせるはず: {issue:?}");
+        };
+        // 元の内容は退避先に残っている
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+        assert!(backup
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("config.json.broken-"));
+        assert!(issue.unwrap().user_message().contains("config.json.broken-"));
+        // 退避後は読める設定ファイルになっている
+        let (_, again) = ClientConfig::load_with_report(&p);
+        assert!(again.is_none());
+    }
+
+    #[test]
+    fn healthy_file_has_no_issue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.json");
+        ClientConfig::default().save(&p).unwrap();
+        assert!(ClientConfig::load_with_report(&p).1.is_none());
+    }
+
+    #[test]
+    fn concurrent_updates_of_different_fields_are_all_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Arc::new(tmp.path().join("config.json"));
+        ClientConfig::default().save(&p).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            let p = Arc::clone(&p);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10u32 {
+                    update_config(&p, |cfg| {
+                        cfg.server_names
+                            .insert(format!("t{i}-{j}"), format!("name{i}-{j}"));
+                        if i == 0 {
+                            cfg.hotkey = "f9".into();
+                        }
+                        if i == 1 {
+                            cfg.ui_theme = "dark".into();
+                        }
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cfg = ClientConfig::load(&p);
+        assert_eq!(cfg.server_names.len(), 80, "どの更新も消えていない");
+        assert_eq!(cfg.hotkey, "f9");
+        assert_eq!(cfg.ui_theme, "dark");
+        // 一時ファイルが残っていない
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn rejected_update_does_not_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.json");
+        ClientConfig::default().save(&p).unwrap();
+        let res = try_update_config(&p, |cfg| {
+            cfg.hotkey = "f9".into();
+            Err::<(), _>("だめ")
+        });
+        assert!(matches!(res, Err(ConfigUpdateError::Rejected("だめ"))));
+        assert_eq!(ClientConfig::load(&p).hotkey, "ralt");
     }
 }

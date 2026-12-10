@@ -103,7 +103,7 @@ use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::web_ui::{
     open_browser, open_or_focus_browser, primary_binding_or_default, refresh_latest_update,
     retranscribe_latest, revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste,
-    AppContext, LastPasteRecord,
+    AppContext, LastPasteRecord, RecognizingGuard, RecordingFlag,
 };
 
 struct Args {
@@ -195,6 +195,10 @@ fn runtime_info_path(root_dir: &Path) -> PathBuf {
 async fn main() {
     let args = parse_args();
     let ctx = Arc::new(AppContext::new(args.root.clone()));
+    // 設定ファイルが壊れていた・一部読めなかったことを記録する（画面には ctx.notices で出す）
+    if let Some(issue) = &ctx.config_load_issue {
+        append_log(&ctx.root_dir, &issue.log_message());
+    }
 
     if let Some(ref prev) = args.updated_from {
         ctx.set_just_updated_from(prev.clone());
@@ -265,6 +269,14 @@ async fn main() {
                 return;
             }
         };
+
+    // 前回の更新が途中で失敗していたら、理由を記録して画面で知らせる（読んだら消す）
+    if let Some(reason) = ctx.take_update_failure() {
+        append_log(
+            &ctx.root_dir,
+            &format!("前回の更新に失敗したため、前の版のまま起動しました: {reason}"),
+        );
+    }
 
     // Web UI サーバーを 127.0.0.1:<port>（既定はエフェメラルポート）で起動
     let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port))).await {
@@ -388,13 +400,8 @@ async fn main() {
                         let t = Arc::clone(&tray_for_menu);
                         GlobalHotkey::capture_next(move |captured| {
                             if let Some(name) = captured {
-                                let mut cfg =
-                                    onseiman_core::config::ClientConfig::load(&c.config_path);
-                                cfg.hotkey = name;
-                                let _ = cfg.save(&c.config_path);
-                                sync_hotkey_from_config(&cfg);
-                                if let Ok(mut g) = c.config.lock() {
-                                    *g = cfg;
+                                if let Ok(cfg) = c.update_config(|cfg| cfg.hotkey = name) {
+                                    sync_hotkey_from_config(&cfg);
                                 }
                                 restore_idle_tray(&c, &t);
                             }
@@ -404,13 +411,8 @@ async fn main() {
                         let c = ctx_tray.clone();
                         GlobalHotkey::capture_next(move |captured| {
                             if let Some(name) = captured {
-                                let mut cfg =
-                                    onseiman_core::config::ClientConfig::load(&c.config_path);
-                                cfg.ai_hotkey = name;
-                                let _ = cfg.save(&c.config_path);
-                                sync_hotkey_from_config(&cfg);
-                                if let Ok(mut g) = c.config.lock() {
-                                    *g = cfg;
+                                if let Ok(cfg) = c.update_config(|cfg| cfg.ai_hotkey = name) {
+                                    sync_hotkey_from_config(&cfg);
                                 }
                             }
                         });
@@ -450,11 +452,11 @@ async fn main() {
         let gen_act = Arc::clone(&overlay_gen);
         overlay.set_on_action(move |act| match act {
             OverlayAction::PositionChanged(pos) => {
-                let mut cfg = onseiman_core::config::ClientConfig::load(&ctx_ov.config_path);
-                cfg.overlay_position = pos;
-                let _ = cfg.save(&ctx_ov.config_path);
-                if let Ok(mut g) = ctx_ov.config.lock() {
-                    g.overlay_position = pos;
+                if ctx_ov.update_config(|cfg| cfg.overlay_position = pos).is_err() {
+                    // 保存できなくても、いま動いている間は動かした位置を使う
+                    if let Ok(mut g) = ctx_ov.config.lock() {
+                        g.overlay_position = pos;
+                    }
                 }
             }
             OverlayAction::RevertOrUndo => {
@@ -645,6 +647,8 @@ struct ActiveSession {
     handsfree: bool,
     silence_triggered: Arc<AtomicBool>,
     started_at: std::time::Instant,
+    /// この録音が続いている間だけ「録音中」とする（更新を始めないため）
+    _recording: RecordingFlag,
 }
 
 fn restore_idle_tray(ctx: &AppContext, tray: &TrayIcon) {
@@ -836,6 +840,7 @@ fn start_hotkey_loop(
                         handsfree,
                         silence_triggered,
                         started_at: std::time::Instant::now(),
+                        _recording: RecordingFlag::new(ctx),
                     });
                     play_beep(cfg.beep_enabled, if use_ai { 1040 } else { 880 }, 55);
                     eprintln!("録音開始 (ai={use_ai}, handsfree={handsfree})");
@@ -854,6 +859,8 @@ fn start_hotkey_loop(
             let Some(sess) = slot.take() else {
                 return;
             };
+            // 録音の印が下りる前に「聞き取り中」を数え始め、更新が割り込む隙間を作らない
+            let recognizing = RecognizingGuard::new(ctx);
             let all_samples = sess.handle.stop();
             drop(sess._mute_guard); // 録音終了と同時に他アプリの音を戻す
             let (beep_enabled, min_dur) = ctx
@@ -906,6 +913,7 @@ fn start_hotkey_loop(
             let privacy_logged = sess.privacy_logged;
             let use_ai = sess.use_ai;
             thread::spawn(move || {
+                let _recognizing = recognizing;
                 let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
                 let audio_name = format!("{ts}.wav");
 

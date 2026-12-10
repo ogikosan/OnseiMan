@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -18,7 +18,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use onseiman_core::config::ClientConfig;
+use onseiman_core::config::{try_update_config, ClientConfig, ConfigLoadIssue, ConfigUpdateError};
 use onseiman_core::dict_format::{
     sanitize_single_line, sanitize_single_line_preserve_spaces, sanitize_snippet_body, valid_name,
     MAX_TEXT_CHARS, MAX_WORD_CHARS,
@@ -279,7 +279,58 @@ pub struct AppContext {
     pub just_updated_from: Mutex<Option<String>>,
     /// 録音キーの見張りを始められなかったときの理由（空なら問題なし）
     pub hotkey_start_error: Mutex<String>,
+    /// 起動時に設定ファイルを読んだときの問題（ログへ残す用）
+    pub config_load_issue: Option<ConfigLoadIssue>,
+    /// メイン画面に出すお知らせ（設定ファイルの問題・更新の失敗など）。利用者が閉じると消える
+    pub notices: Mutex<Vec<String>>,
+    /// 録音中か（録音キーで録音を始めてから止めるまで）
+    pub recording_active: AtomicBool,
+    /// 聞き取り（文字にする処理）の実行中の数
+    pub recognizing_jobs: AtomicUsize,
+    /// 更新を実行中か（更新ボタンの二重実行を防ぐ）
+    pub update_running: Arc<AtomicBool>,
 }
+
+/// 録音している間だけ「録音中」の印を立てる（録音の終わり・取り消しで自動で下ろす）
+pub struct RecordingFlag(Arc<AppContext>);
+
+impl RecordingFlag {
+    pub fn new(ctx: &Arc<AppContext>) -> Self {
+        ctx.recording_active.store(true, Ordering::SeqCst);
+        Self(Arc::clone(ctx))
+    }
+}
+
+impl Drop for RecordingFlag {
+    fn drop(&mut self) {
+        self.0.recording_active.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 聞き取り中の数を数え、処理が終わる（または途中で抜ける）と自動で減らす
+pub struct RecognizingGuard(Arc<AppContext>);
+
+impl RecognizingGuard {
+    pub fn new(ctx: &Arc<AppContext>) -> Self {
+        ctx.recognizing_jobs.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(ctx))
+    }
+}
+
+impl Drop for RecognizingGuard {
+    fn drop(&mut self) {
+        self.0.recognizing_jobs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 更新に失敗したとき、更新用スクリプトが理由を書き残すファイル
+pub fn update_failure_path(root: &FsPath) -> PathBuf {
+    root.join("logs").join("update_failed.txt")
+}
+
+/// 更新に失敗したときのお知らせの文
+pub const UPDATE_FAILED_NOTICE: &str =
+    "更新できませんでした。前の版のまま動いています。少し待ってから、もう一度「新しい版」から更新してください。";
 
 impl AppContext {
     pub fn new(root_dir: PathBuf) -> Self {
@@ -289,7 +340,11 @@ impl AppContext {
         let logs_dir = root_dir.join("logs");
         let audio_dir = logs_dir.join("audio");
         let web_dir = root_dir.join("client").join("web");
-        let cfg = ClientConfig::load(&config_path);
+        let (cfg, config_load_issue) = ClientConfig::load_with_report(&config_path);
+        let notices: Vec<String> = config_load_issue
+            .iter()
+            .map(ConfigLoadIssue::user_message)
+            .collect();
         let dict = CustomDictionary::load(&dict_path);
         let history = HistoryStore::open(&logs_dir, 200);
         let candidates = CandidateStore::open(&logs_dir);
@@ -322,7 +377,95 @@ impl AppContext {
             bootstrap_codes: Mutex::new(HashMap::new()),
             just_updated_from: Mutex::new(None),
             hotkey_start_error: Mutex::new(String::new()),
+            config_load_issue,
+            notices: Mutex::new(notices),
+            recording_active: AtomicBool::new(false),
+            recognizing_jobs: AtomicUsize::new(0),
+            update_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 設定ファイルを読み、`f` で変えて保存し、動作中の設定も同じ内容にそろえる。
+    /// 設定の「読んで変えて保存」は全てここ（または `update_config`）を通す。
+    pub fn try_update_config<T, E>(
+        &self,
+        f: impl FnOnce(&mut ClientConfig) -> Result<T, E>,
+    ) -> Result<(ClientConfig, T), ConfigUpdateError<E>> {
+        // 動作中の設定のロックを先に取り、ファイルと動作中の設定が食い違う順番で入れ替わらないようにする
+        let mut mem = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let res = try_update_config(&self.config_path, f);
+        if let Ok((cfg, _)) = &res {
+            *mem = cfg.clone();
+        }
+        res
+    }
+
+    /// `try_update_config` の、変更が必ず受け付けられる版
+    pub fn update_config(
+        &self,
+        f: impl FnOnce(&mut ClientConfig),
+    ) -> std::io::Result<ClientConfig> {
+        match self.try_update_config::<(), std::convert::Infallible>(|cfg| {
+            f(cfg);
+            Ok(())
+        }) {
+            Ok((cfg, ())) => Ok(cfg),
+            Err(ConfigUpdateError::Io(e)) => Err(e),
+            Err(ConfigUpdateError::Rejected(never)) => match never {},
+        }
+    }
+
+    pub fn push_notice(&self, text: impl Into<String>) {
+        let text = text.into();
+        if let Ok(mut g) = self.notices.lock() {
+            if !g.contains(&text) {
+                g.push(text);
+            }
+        }
+    }
+
+    /// 録音中・聞き取り中なら、その理由（利用者向けの文）を返す
+    pub fn voice_busy_reason(&self) -> Option<&'static str> {
+        let mic_test_busy = self
+            .mic_test
+            .lock()
+            .map(|t| t.state == "recording" || t.state == "recognizing")
+            .unwrap_or(false);
+        if self.recording_active.load(Ordering::SeqCst) || mic_test_busy {
+            Some("録音中のため、いまは更新できません。録音を終えてから、もう一度押してください。")
+        } else if self.recognizing_jobs.load(Ordering::SeqCst) > 0 {
+            Some("声を文字にしている途中のため、いまは更新できません。終わってから、もう一度押してください。")
+        } else {
+            None
+        }
+    }
+
+    /// 前回の更新に失敗していたら、その理由を読んでファイルを消し、お知らせに足す。
+    /// 戻り値はログに残す失敗の理由
+    pub fn take_update_failure(&self) -> Option<String> {
+        let path = update_failure_path(&self.root_dir);
+        let raw = std::fs::read(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        // PowerShell 5.1 は BOM 付きや UTF-16 で書くことがあるので、どちらでも読む
+        let text = if raw.starts_with(&[0xff, 0xfe]) {
+            let u16s: Vec<u16> = raw[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        } else {
+            let s = String::from_utf8_lossy(&raw).into_owned();
+            s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)
+        };
+        let reason: String = text.trim().chars().take(500).collect();
+        self.push_notice(UPDATE_FAILED_NOTICE);
+        Some(if reason.is_empty() {
+            "理由不明".to_string()
+        } else {
+            reason
+        })
     }
 
     /// ブラウザ起動時に一度だけ使える短命（30秒）の認可コードを発行する。
@@ -520,6 +663,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/update/check", post(post_update_check))
         .route("/api/update/run", post(post_update_run))
         .route("/api/update/ack", post(post_update_ack))
+        .route("/api/notices/ack", post(post_notices_ack))
         .route("/api/theme", post(post_theme))
         .route("/api/mic_test/start", post(post_mic_test_start))
         .route("/api/chatgpt/status", get(get_chatgpt_status))
@@ -741,6 +885,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
             .unwrap_or_default();
         hotkey_warning_text(&cfg.hotkey, &start_error)
     };
+    let notices = ctx.notices.lock().map(|g| g.clone()).unwrap_or_default();
 
     if params.header_only == Some(1) {
         let history_rev = ctx.history.lock().unwrap().revision();
@@ -768,6 +913,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
                 "update": update,
                 "just_updated_from": just_updated_from,
                 "hotkey_warning": hotkey_warning,
+                "notices": notices,
                 "version": env!("CARGO_PKG_VERSION"),
                 "ui_theme": cfg.ui_theme,
                 "server_outdated": [],
@@ -870,6 +1016,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
     obj.insert("update".into(), update);
     obj.insert("just_updated_from".into(), json!(just_updated_from));
     obj.insert("hotkey_warning".into(), json!(hotkey_warning));
+    obj.insert("notices".into(), json!(notices));
     obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     obj.insert("ui_theme".into(), json!(cfg.ui_theme));
     obj.insert("server_outdated".into(), json!([]));
@@ -878,20 +1025,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
 
 async fn get_dict(State(ctx): State<Arc<AppContext>>) -> Response {
     let data = read_json_obj(&ctx.dict_path);
-    let fillers: Value = match data.get("fillers") {
-        Some(Value::Array(arr)) => Value::Array(arr.clone()),
-        _ => json!(DEFAULT_FILLERS),
-    };
-    json_no_store(
-        StatusCode::OK,
-        json!({
-            "replacements": data.get("replacements").cloned().unwrap_or_else(|| json!({})),
-            "snippets": data.get("snippets").cloned().unwrap_or_else(|| json!({})),
-            "hotwords": data.get("hotwords").cloned().unwrap_or_else(|| json!([])),
-            "fillers": fillers,
-            "default_fillers": DEFAULT_FILLERS,
-        }),
-    )
+    json_no_store(StatusCode::OK, dict_screen_view(&data))
 }
 
 async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -1535,10 +1669,27 @@ async fn post_quick_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Va
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
+/// 辞書の画面に見せる形（フィラーが未設定なら既定のフィラー）
+fn dict_screen_view(data: &Map<String, Value>) -> Value {
+    let fillers: Value = match data.get("fillers") {
+        Some(Value::Array(arr)) => Value::Array(arr.clone()),
+        _ => json!(DEFAULT_FILLERS),
+    };
+    json!({
+        "replacements": data.get("replacements").cloned().unwrap_or_else(|| json!({})),
+        "snippets": data.get("snippets").cloned().unwrap_or_else(|| json!({})),
+        "hotwords": data.get("hotwords").cloned().unwrap_or_else(|| json!([])),
+        "fillers": fillers,
+        "default_fillers": DEFAULT_FILLERS,
+    })
+}
+
 async fn post_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
     let write_res = {
         let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
-        let mut data = read_json_obj(&ctx.dict_path);
+        let current = read_json_obj(&ctx.dict_path);
+        // 画面から送られた内容（整えたもの）
+        let mut data = Map::new();
         if let Some(obj) = body.get("replacements").and_then(|v| v.as_object()) {
             let mut clean = Map::new();
             for (k, v) in obj {
@@ -1576,7 +1727,27 @@ async fn post_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) 
                 data.insert(key.to_string(), Value::Array(clean));
             }
         }
-        write_json_obj(&ctx.dict_path, &data)
+        let merged = match body.get("base").and_then(Value::as_object) {
+            // 画面が読み込んだ時点の内容があれば、画面での変更だけを当てはめ、
+            // その間に自動学習や辞書共有で増えた言葉を消さない
+            Some(base) => {
+                let mut cur = current.clone();
+                // 画面と同じ見え方（未設定のフィラー＝既定のフィラー）でくらべる
+                if let Some(f) = dict_screen_view(&current).get("fillers") {
+                    cur.insert("fillers".into(), f.clone());
+                }
+                onseiman_core::dict_sync::merge_ui_edit(base, &data, &cur)
+            }
+            // 古い画面: 送られた内容で置き換える
+            None => {
+                let mut cur = current;
+                for (k, v) in data {
+                    cur.insert(k, v);
+                }
+                cur
+            }
+        };
+        write_json_obj(&ctx.dict_path, &merged)
     };
     if let Err(e) = write_res {
         return json_no_store(
@@ -1674,7 +1845,48 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     }
 
     let prev_cfg = ctx.config.lock().unwrap().clone();
-    let mut cfg = ClientConfig::load(&ctx.config_path);
+    // 読む→変える→保存を順番待ちの中でまとめて行い、ほかの保存と重なっても片方が消えないようにする
+    let ctx_upd = Arc::clone(&ctx);
+    let upd = tokio::task::spawn_blocking(move || {
+        ctx_upd.try_update_config(|cfg| apply_settings_body(cfg, &body, &urls, &llm_provider, cancel, max_sec, silence_sec, auto_cnt))
+    })
+    .await;
+    let (cfg, unpinned_overlay) = match upd {
+        Ok(Ok(v)) => v,
+        Ok(Err(ConfigUpdateError::Rejected((status, error)))) => {
+            return json_no_store(status, json!({ "ok": false, "error": error }));
+        }
+        Ok(Err(ConfigUpdateError::Io(e))) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": e.to_string() }),
+            );
+        }
+        Err(e) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": e.to_string() }),
+            );
+        }
+    };
+    after_settings_saved(&ctx, prev_cfg, cfg, unpinned_overlay)
+}
+
+/// 設定画面から送られた内容を `cfg` へ当てはめる。受け付けられないときは保存せずに理由を返す。
+/// 戻り値は「浮かぶ表示の位置の固定を外したか」
+#[allow(clippy::too_many_arguments)]
+fn apply_settings_body(
+    cfg: &mut ClientConfig,
+    body: &Value,
+    urls: &[String],
+    llm_provider: &str,
+    cancel: String,
+    max_sec: f64,
+    silence_sec: f64,
+    auto_cnt: i64,
+) -> Result<bool, (StatusCode, String)> {
+    let urls: Vec<String> = urls.to_vec();
+    let llm_provider = llm_provider.to_string();
     cfg.hotkey_mode = if body
         .get("hotkey_mode")
         .and_then(|v| v.as_str())
@@ -1788,10 +2000,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             "local".into()
         };
     if cfg.recognition_place == "server" && urls.is_empty() {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "使うパソコンが選ばれていません" }),
-        );
+        return Err((StatusCode::BAD_REQUEST, "使うパソコンが選ばれていません".into()));
     }
     cfg.local_fallback = body
         .get("local_fallback")
@@ -1804,10 +2013,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         } else if let Some(m) = AsrModel::parse(trimmed) {
             cfg.local_model = m.id().to_string();
         } else {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "不明な音声認識モデルです" }),
-            );
+            return Err((StatusCode::BAD_REQUEST, "不明な音声認識モデルです".into()));
         }
     }
 
@@ -1833,10 +2039,10 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             name
         };
         if !valid_name(&name) {
-            return json_no_store(
+            return Err((
                 StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "辞書の名前は、英数字と - _ で 32 文字までにしてください" }),
-            );
+                "辞書の名前は、英数字と - _ で 32 文字までにしてください".into(),
+            ));
         }
         cfg.dict_share = share;
         cfg.dict_share_name = name;
@@ -1882,10 +2088,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
                     cfg.llm_api_keys.insert(llm_provider.clone(), enc);
                 }
                 Err(e) => {
-                    return json_no_store(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "ok": false, "error": e }),
-                    );
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
                 }
             }
         }
@@ -1902,39 +2105,25 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     }
 
     if let Some(want_startup) = body.get("startup_enabled").and_then(|v| v.as_bool()) {
-        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let cur_enabled = startup::is_enabled("OnseiMan");
-            if cur_enabled != want_startup {
-                if let Ok(exe) = std::env::current_exe() {
-                    startup::set_enabled(want_startup, &exe, "OnseiMan")?;
-                }
-            }
-            Ok(())
-        })
-        .await;
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "ok": false, "error": e }),
-                );
-            }
-            Err(e) => {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "ok": false, "error": e.to_string() }),
-                );
+        // 呼び出し元は spawn_blocking の中なので、ここでそのまま切り替えてよい
+        let cur_enabled = startup::is_enabled("OnseiMan");
+        if cur_enabled != want_startup {
+            if let Ok(exe) = std::env::current_exe() {
+                startup::set_enabled(want_startup, &exe, "OnseiMan")
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             }
         }
     }
+    Ok(unpinned_overlay)
+}
 
-    if let Err(e) = cfg.save(&ctx.config_path) {
-        return json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "error": e.to_string() }),
-        );
-    }
+/// 設定を保存したあと、動作中の各部分（マイク・履歴・認識先など）へ反映する
+fn after_settings_saved(
+    ctx: &Arc<AppContext>,
+    prev_cfg: ClientConfig,
+    cfg: ClientConfig,
+    unpinned_overlay: bool,
+) -> Response {
     let should_recheck_health = cfg.recognition_place != prev_cfg.recognition_place
         || cfg.server_urls != prev_cfg.server_urls
         || cfg.preferred_server != prev_cfg.preferred_server
@@ -1959,9 +2148,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
     let retention_policy = cfg.retention_policy.clone();
     let local_model_changed = cfg.local_model != prev_cfg.local_model;
-    if let Ok(mut guard) = ctx.config.lock() {
-        *guard = cfg;
-    }
+    // 動作中の設定は try_update_config の中でそろえ済み
     if local_model_changed {
         ctx.transcriber.reset_local_engine();
     }
@@ -2698,18 +2885,16 @@ fn start_capture_for(ctx: Arc<AppContext>, field: &'static str) {
         if parse_binding(&key).is_err() {
             return;
         }
-        let mut cfg = ClientConfig::load(&ctx.config_path);
-        match field {
+        if !matches!(field, "hotkey" | "hotkey_extra" | "ai_hotkey") {
+            return;
+        }
+        let saved = ctx.update_config(|cfg| match field {
             "hotkey" => cfg.hotkey = key,
             "hotkey_extra" => cfg.hotkey_extra = key,
-            "ai_hotkey" => cfg.ai_hotkey = key,
-            _ => return,
-        }
-        if cfg.save(&ctx.config_path).is_ok() {
+            _ => cfg.ai_hotkey = key,
+        });
+        if let Ok(cfg) = saved {
             sync_hotkey_from_config(&cfg);
-            if let Ok(mut g) = ctx.config.lock() {
-                *g = cfg;
-            }
         }
     });
 }
@@ -2725,12 +2910,8 @@ async fn post_capture_extra_hotkey(State(ctx): State<Arc<AppContext>>) -> Respon
 }
 
 async fn post_clear_extra_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
-    let mut cfg = ClientConfig::load(&ctx.config_path);
-    cfg.hotkey_extra.clear();
-    let _ = cfg.save(&ctx.config_path);
-    sync_hotkey_from_config(&cfg);
-    if let Ok(mut g) = ctx.config.lock() {
-        *g = cfg;
+    if let Ok(cfg) = ctx.update_config(|cfg| cfg.hotkey_extra.clear()) {
+        sync_hotkey_from_config(&cfg);
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
@@ -2741,12 +2922,8 @@ async fn post_capture_ai_hotkey(State(ctx): State<Arc<AppContext>>) -> Response 
 }
 
 async fn post_clear_ai_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
-    let mut cfg = ClientConfig::load(&ctx.config_path);
-    cfg.ai_hotkey.clear();
-    let _ = cfg.save(&ctx.config_path);
-    sync_hotkey_from_config(&cfg);
-    if let Ok(mut g) = ctx.config.lock() {
-        *g = cfg;
+    if let Ok(cfg) = ctx.update_config(|cfg| cfg.ai_hotkey.clear()) {
+        sync_hotkey_from_config(&cfg);
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
@@ -2966,6 +3143,54 @@ async fn post_update_ack(State(ctx): State<Arc<AppContext>>) -> Response {
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
+/// メイン画面のお知らせを利用者が閉じた
+async fn post_notices_ack(State(ctx): State<Arc<AppContext>>) -> Response {
+    if let Ok(mut g) = ctx.notices.lock() {
+        g.clear();
+    }
+    json_no_store(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// 更新用の PowerShell スクリプト（Windows PowerShell 5.1 で動く書き方にする）。
+/// アプリを終了させてから、ハッシュを確かめて exe を入れ替え、新しい版を起動する。
+/// 途中で失敗したら、理由を `ONSEIMAN_FAIL_LOG` に書き、元の exe を起動し直す
+/// （入れ替えた後なら、控えから元の exe を戻してから起動する）。
+pub fn update_script() -> &'static str {
+    "$ErrorActionPreference='Stop'; \
+     $root=$env:ONSEIMAN_ROOT; $exe=Join-Path $root 'onseiman.exe'; \
+     $staged=$env:ONSEIMAN_STAGED; $exp=$env:ONSEIMAN_EXPECTED_SHA256.ToLower(); \
+     $oldVer=$env:ONSEIMAN_OLD_VER; $failLog=$env:ONSEIMAN_FAIL_LOG; \
+     $bakDir=Join-Path $root 'backup'; $bak=Join-Path $bakDir ('onseiman-v' + $oldVer + '.exe'); \
+     $replaced=$false; \
+     try { \
+       Start-Sleep -Milliseconds 600; \
+       Stop-Process -Id ([int]$env:ONSEIMAN_PID) -Force -ErrorAction SilentlyContinue; \
+       Wait-Process -Id ([int]$env:ONSEIMAN_PID) -Timeout 10 -ErrorAction SilentlyContinue; \
+       Start-Sleep -Milliseconds 250; \
+       $act=(Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower(); \
+       if ($act -ne $exp) { throw 'hash mismatch' }; \
+       New-Item -ItemType Directory -Force -Path $bakDir | Out-Null; \
+       if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination $bak -Force }; \
+       Move-Item -LiteralPath $staged -Destination $exe -Force; \
+       $replaced=$true; \
+       Start-Process -FilePath $exe -ArgumentList '--updated-from',$oldVer -WorkingDirectory $root; \
+     } catch { \
+       $reason=[string]$_.Exception.Message; \
+       try { \
+         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $failLog) | Out-Null; \
+         [System.IO.File]::WriteAllText($failLog, $reason, (New-Object System.Text.UTF8Encoding($false))); \
+       } catch {} \
+       if ($replaced) { \
+         try { if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination $exe -Force } } catch {} \
+       } \
+       try { \
+         if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $root } \
+       } catch {} \
+     } finally { \
+       if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue } \
+     }"
+}
+
 async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
     if ctx.root_dir.join(".git").exists() {
         return json_no_store(
@@ -2973,6 +3198,22 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
             json!({ "ok": false, "error": "開発フォルダでは自動更新できません" }),
         );
     }
+    // 録音中・聞き取り中に入れ替えると、話した内容が消えてしまう
+    if let Some(reason) = ctx.voice_busy_reason() {
+        return json_no_store(StatusCode::CONFLICT, json!({ "ok": false, "error": reason }));
+    }
+    // 更新ボタンの二重実行を防ぐ
+    if ctx
+        .update_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "error": "いま更新を進めています。そのままお待ちください。" }),
+        );
+    }
+    let running_flag = FlagReset(Arc::clone(&ctx.update_running));
     #[cfg(windows)]
     {
         use onseiman_core::http_util::{read_bytes_limited, read_string_limited};
@@ -3075,40 +3316,30 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
             }
         };
 
+        // ダウンロード中に録音を始めていたら、ここで止める
+        if let Some(reason) = ctx.voice_busy_reason() {
+            let _ = std::fs::remove_file(&staged);
+            return json_no_store(StatusCode::CONFLICT, json!({ "ok": false, "error": reason }));
+        }
+
         let root = ctx.root_dir.clone();
         let pid = std::process::id().to_string();
         let old_ver = env!("CARGO_PKG_VERSION").to_string();
-        let script = "$ErrorActionPreference='Stop'; \
-             $root=$env:ONSEIMAN_ROOT; $exe=Join-Path $root 'onseiman.exe'; \
-             $staged=$env:ONSEIMAN_STAGED; $exp=$env:ONSEIMAN_EXPECTED_SHA256.ToLower(); \
-             $oldVer=$env:ONSEIMAN_OLD_VER; \
-             try { \
-               Start-Sleep -Milliseconds 600; \
-               Stop-Process -Id ([int]$env:ONSEIMAN_PID) -Force -ErrorAction SilentlyContinue; \
-               Wait-Process -Id ([int]$env:ONSEIMAN_PID) -Timeout 10 -ErrorAction SilentlyContinue; \
-               Start-Sleep -Milliseconds 250; \
-               $act=(Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower(); \
-               if ($act -ne $exp) { throw 'hash mismatch' }; \
-               $bakDir=Join-Path $root 'backup'; \
-               New-Item -ItemType Directory -Force -Path $bakDir | Out-Null; \
-               if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination (Join-Path $bakDir ('onseiman-v' + $oldVer + '.exe')) -Force }; \
-               Move-Item -LiteralPath $staged -Destination $exe -Force; \
-               Start-Process -FilePath $exe -ArgumentList '--updated-from',$oldVer -WorkingDirectory $root; \
-             } finally { \
-               if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue } \
-             }";
+        let fail_log = update_failure_path(&root);
+        let _ = std::fs::remove_file(&fail_log);
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let ps_exe = PathBuf::from(sys_root)
             .join("System32")
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-        let _ = Command::new(ps_exe)
+        let spawned = Command::new(ps_exe)
             .env("ONSEIMAN_ROOT", &root)
             .env("ONSEIMAN_PID", &pid)
             .env("ONSEIMAN_STAGED", &staged)
             .env("ONSEIMAN_EXPECTED_SHA256", &expected_hash)
             .env("ONSEIMAN_OLD_VER", &old_ver)
+            .env("ONSEIMAN_FAIL_LOG", &fail_log)
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -3116,9 +3347,18 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                script,
+                update_script(),
             ])
             .spawn();
+        if let Err(e) = spawned {
+            let _ = std::fs::remove_file(&staged);
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": format!("更新を始められませんでした: {e}") }),
+            );
+        }
+        // このあとアプリは終了させられるので、実行中の印は戻さない（2 回目の更新を断り続ける）
+        std::mem::forget(running_flag);
         json_no_store(
             StatusCode::OK,
             json!({ "ok": true, "version": latest_ver, "current": old_ver }),
@@ -3126,6 +3366,7 @@ async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Response {
     }
     #[cfg(not(windows))]
     {
+        drop(running_flag);
         json_no_store(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": "自動更新は Windows のみ対応しています" }),
@@ -3139,16 +3380,11 @@ async fn post_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>)
         "light" => "light",
         _ => "",
     };
-    let mut cfg = ClientConfig::load(&ctx.config_path);
-    cfg.ui_theme = theme.to_string();
-    if let Err(e) = cfg.save(&ctx.config_path) {
+    if let Err(e) = ctx.update_config(|cfg| cfg.ui_theme = theme.to_string()) {
         return json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": e.to_string() }),
         );
-    }
-    if let Ok(mut g) = ctx.config.lock() {
-        g.ui_theme = theme.to_string();
     }
     onseiman_platform::overlay::set_global_theme(theme);
     json_no_store(StatusCode::OK, json!({ "ok": true, "theme": theme }))
@@ -3965,5 +4201,232 @@ mod tests {
             let w = st["hotkey_warning"].as_str().unwrap();
             assert!(w.contains("録音キーが効きません"), "{uri}: {w}");
         }
+    }
+
+    async fn call(app: &Router, token: &str, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:18765")
+            .header(AUTH_TOKEN_HEADER, token);
+        let req = if method == Method::GET {
+            req.body(Body::empty()).unwrap()
+        } else {
+            req.header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn broken_config_is_reported_in_state_notices_until_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{ こわれた").unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        assert!(matches!(
+            ctx.config_load_issue,
+            Some(ConfigLoadIssue::Broken { backup: Some(_), .. })
+        ));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        for uri in ["/api/state?header_only=1", "/api/state"] {
+            let (_, st) = call(&app, &token, Method::GET, uri, Value::Null).await;
+            let notices = st["notices"].as_array().unwrap();
+            assert_eq!(notices.len(), 1, "{uri}");
+            assert!(notices[0].as_str().unwrap().contains("壊れていた"), "{uri}");
+        }
+        let (status, _) = call(&app, &token, Method::POST, "/api/notices/ack", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, st) = call(&app, &token, Method::GET, "/api/state?header_only=1", Value::Null).await;
+        assert_eq!(st["notices"], json!([]));
+    }
+
+    #[test]
+    fn update_failure_file_becomes_notice_and_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(dir.path().to_path_buf());
+        assert!(ctx.take_update_failure().is_none());
+        let p = update_failure_path(dir.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // PowerShell が BOM 付きで書いても読める
+        std::fs::write(&p, "\u{feff}The process cannot access the file").unwrap();
+        let reason = ctx.take_update_failure().unwrap();
+        assert_eq!(reason, "The process cannot access the file");
+        assert!(!p.exists(), "読んだら消す");
+        let notices = ctx.notices.lock().unwrap().clone();
+        assert_eq!(notices, vec![UPDATE_FAILED_NOTICE.to_string()]);
+        assert!(UPDATE_FAILED_NOTICE.contains("前の版のまま動いています"));
+    }
+
+    #[test]
+    fn update_script_restarts_old_exe_on_failure_and_runs_on_ps51() {
+        let s = update_script();
+        // 失敗したら理由を書き、元の exe を起動し直す
+        let catch = s.find("} catch {").expect("失敗時の処理がある");
+        let finally = s.find("} finally {").expect("後片付けがある");
+        let on_fail = &s[catch..finally];
+        assert!(on_fail.contains("$failLog"), "失敗の理由を書く");
+        assert!(on_fail.contains("WriteAllText"), "失敗の理由を書く");
+        assert!(
+            on_fail.contains("Start-Process -FilePath $exe -WorkingDirectory $root"),
+            "元の exe を起動し直す"
+        );
+        assert!(on_fail.contains("Copy-Item -LiteralPath $bak -Destination $exe"), "入れ替え後なら控えから戻す");
+        assert!(s.contains("$env:ONSEIMAN_FAIL_LOG"));
+        // 理由を書いてから起動し直す（起動した側がファイルを読むため）
+        assert!(on_fail.find("WriteAllText").unwrap() < on_fail.find("Start-Process").unwrap());
+        // 成功したときだけ新しい版として起動する
+        assert!(s[..catch].contains("'--updated-from',$oldVer"));
+        // Windows PowerShell 5.1 で使えない書き方をしていない
+        for bad in ["&&", "||", "??", " ? "] {
+            assert!(!s.contains(bad), "PowerShell 5.1 で使えない: {bad}");
+        }
+        assert_eq!(s.matches('{').count(), s.matches('}').count(), "かっこの数が合う");
+    }
+
+    #[tokio::test]
+    async fn update_run_is_refused_while_busy_or_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+
+        // 録音中は断る
+        {
+            let _rec = RecordingFlag::new(&ctx);
+            let (status, v) = call(&app, &token, Method::POST, "/api/update/run", json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(v["error"].as_str().unwrap().contains("録音中"));
+        }
+        assert!(!ctx.recording_active.load(Ordering::SeqCst));
+        // 聞き取り中も断る
+        {
+            let _job = RecognizingGuard::new(&ctx);
+            let (status, v) = call(&app, &token, Method::POST, "/api/update/run", json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(v["error"].as_str().unwrap().contains("文字にしている"));
+        }
+        assert_eq!(ctx.recognizing_jobs.load(Ordering::SeqCst), 0);
+        // 実行中の 2 回目は断る
+        ctx.update_running.store(true, Ordering::SeqCst);
+        let (status, v) = call(&app, &token, Method::POST, "/api/update/run", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("更新を進めています"));
+        // 断っても実行中の印は残る（1 回目の更新を邪魔しない）
+        assert!(ctx.update_running.load(Ordering::SeqCst));
+
+        // 印が無いときは先へ進み、確認前なら断られて印は下りる
+        ctx.update_running.store(false, Ordering::SeqCst);
+        let (status, _) = call(&app, &token, Method::POST, "/api/update/run", json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!ctx.update_running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dict_save_keeps_words_added_while_screen_was_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        std::fs::write(
+            &ctx.dict_path,
+            json!({"replacements": {"おんせい": "音声"}, "hotwords": ["音声"]}).to_string(),
+        )
+        .unwrap();
+        // 画面が辞書を読み込む
+        let (_, base) = call(&app, &token, Method::GET, "/api/dict", Value::Null).await;
+        // 画面を開いている間に、自動学習で言葉が増える
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/candidates/approve",
+            json!({"src": "くろーど", "dst": "Claude"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // 画面で 1 か所直して保存する（画面の内容は古いまま）
+        let mut local = base.clone();
+        local["replacements"]["おんせい"] = json!("音声入力");
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/dict",
+            json!({
+                "replacements": local["replacements"],
+                "snippets": local["snippets"],
+                "hotwords": local["hotwords"],
+                "fillers": local["fillers"],
+                "base": base,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = read_json_obj(&ctx.dict_path);
+        // 利用者の変更が入り、裏で増えた言葉も残っている
+        assert_eq!(saved["replacements"]["おんせい"], json!("音声入力"));
+        assert_eq!(saved["replacements"]["くろーど"], json!("Claude"));
+        assert!(saved["hotwords"].as_array().unwrap().contains(&json!("Claude")));
+
+        // 画面で消した言葉は消える（裏で増えた言葉は消えない）
+        let base2 = json!({
+            "replacements": local["replacements"],
+            "snippets": local["snippets"],
+            "hotwords": local["hotwords"],
+            "fillers": local["fillers"],
+        });
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/dict",
+            json!({
+                "replacements": {},
+                "snippets": {},
+                "hotwords": [],
+                "fillers": local["fillers"],
+                "base": base2,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = read_json_obj(&ctx.dict_path);
+        assert_eq!(saved["replacements"], json!({"くろーど": "Claude"}));
+        assert_eq!(saved["hotwords"], json!(["Claude"]));
+    }
+
+    #[test]
+    fn config_updates_from_many_threads_keep_file_and_memory_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let ctx = Arc::clone(&ctx);
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        ctx.update_config(|cfg| {
+                            cfg.server_names.insert(format!("{i}-{j}"), "x".into());
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let file = ClientConfig::load(&ctx.config_path);
+        assert_eq!(file.server_names.len(), 60);
+        assert_eq!(*ctx.config.lock().unwrap(), file);
     }
 }

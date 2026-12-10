@@ -100,6 +100,47 @@ pub fn merge3(
     out
 }
 
+/// 辞書の画面からの保存を、いまのファイルの内容へ当てはめる。
+/// `base` は画面が読み込んだ時点の内容、`local` は画面でいま見えている内容、`current` はいまのファイルの内容。
+/// 画面で足した・消した・変えたところだけを `current` へ当てはめるので、
+/// 画面を開いている間に自動学習や辞書共有で増えた言葉は消えない。
+/// `local` に無い項目（画面が送ってこなかった項目）は `current` のまま残す。
+/// ほかで変わっていない項目は、画面の内容（並び順も含めて）をそのまま使う。
+pub fn merge_ui_edit(
+    base: &Map<String, Value>,
+    local: &Map<String, Value>,
+    current: &Map<String, Value>,
+) -> Map<String, Value> {
+    let empty = Map::new();
+    let mut out = current.clone();
+    for k in LIST_KEYS {
+        if !local.contains_key(k) {
+            continue;
+        }
+        let local_list = as_str_list(local, k);
+        let merged = if !base.contains_key(k) || as_str_list(base, k) == as_str_list(current, k) {
+            local_list.into_iter().map(Value::String).collect()
+        } else {
+            merge_list(&as_str_list(base, k), &local_list, &as_str_list(current, k))
+        };
+        out.insert(k.to_string(), Value::Array(merged));
+    }
+    for k in MAP_KEYS {
+        if !local.contains_key(k) {
+            continue;
+        }
+        let local_map = as_str_map(local, k, &empty);
+        let current_map = as_str_map(current, k, &empty);
+        let merged = if !base.contains_key(k) {
+            local_map.clone()
+        } else {
+            merge_map(as_str_map(base, k, &empty), local_map, current_map)
+        };
+        out.insert(k.to_string(), Value::Object(merged));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +178,56 @@ mod tests {
         assert_eq!(merged["hotwords"], json!(["A", "D", "C"]));
         // y は local で消したので消える、x は local が勝ち、z は remote から入る
         assert_eq!(merged["replacements"], json!({"x": "1-local", "z": "3"}));
+    }
+
+    #[test]
+    fn ui_edit_keeps_words_added_elsewhere_and_applies_user_changes() {
+        // 画面を開いたときの内容
+        let base = json!({
+            "hotwords": ["A", "B"],
+            "fillers": ["えー"],
+            "replacements": {"x": "A", "y": "B"},
+            "snippets": {}
+        });
+        // 画面で: y を消し、x の正しい言葉を直し、優先語 B を C に変えた
+        let local = json!({
+            "hotwords": ["A", "C"],
+            "fillers": ["えー"],
+            "replacements": {"x": "A2"},
+            "snippets": {}
+        });
+        // その間に自動学習で z と D が増えた
+        let current = json!({
+            "hotwords": ["A", "B", "D"],
+            "fillers": ["えー"],
+            "builtin_off": ["何か"],
+            "replacements": {"x": "A", "y": "B", "z": "D"},
+            "snippets": {},
+            "other": 1
+        });
+        let merged = merge_ui_edit(
+            base.as_object().unwrap(),
+            local.as_object().unwrap(),
+            current.as_object().unwrap(),
+        );
+        // 裏で増えた z・D は残り、利用者の変更（x を直す・y を消す・B→C）も入る
+        assert_eq!(merged["replacements"], json!({"x": "A2", "z": "D"}));
+        assert_eq!(merged["hotwords"], json!(["A", "D", "C"]));
+        // 画面が送らなかった項目・知らない項目はそのまま
+        assert_eq!(merged["builtin_off"], json!(["何か"]));
+        assert_eq!(merged["other"], json!(1));
+    }
+
+    #[test]
+    fn ui_edit_without_changes_elsewhere_keeps_screen_order() {
+        let base = json!({"hotwords": ["A", "B", "C"], "replacements": {}});
+        let local = json!({"hotwords": ["A", "X", "C"], "replacements": {}});
+        let merged = merge_ui_edit(
+            base.as_object().unwrap(),
+            local.as_object().unwrap(),
+            base.as_object().unwrap(),
+        );
+        // ほかで変わっていなければ、画面の並び（B を X に直した位置）のまま
+        assert_eq!(merged["hotwords"], json!(["A", "X", "C"]));
     }
 }

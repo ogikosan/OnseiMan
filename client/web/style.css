@@ -484,6 +484,8 @@ dialog.modal::backdrop { background: rgba(15, 23, 42, .38); backdrop-filter: blu
 .ub-notes { white-space: pre-wrap; font: inherit; font-size: 12.5px; margin: 6px 0 0; max-height: 220px; overflow-y: auto; }
 #server-old-banner { border-left-color: var(--warn); }
 #hotkey-warn-banner { border-left-color: var(--warn); }
+#notice-banner { border-left-color: var(--warn); }
+#notice-list { display: flex; flex-direction: column; gap: 4px; }
 #updated-done-banner { border-left-color: var(--good); }
 #disconnected-banner { border-left-color: var(--danger); }
 .dismissed-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; max-height: 240px; overflow-y: auto; }

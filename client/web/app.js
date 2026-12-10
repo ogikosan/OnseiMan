@@ -8,6 +8,9 @@
   let detailDirty = false;
   let lastDetailSel = "";
   let dictData = { replacements: {}, snippets: {}, hotwords: [], fillers: [], default_fillers: [] };
+  // 辞書の画面が読み込んだ（または最後に保存した）時点の内容。保存のとき、画面で変えたところを本体が見分けるのに使う
+  let dictBase = null;
+  let dictSaveChain = Promise.resolve();
 
   // 知らせは最大 3 つまで（続けて操作しても画面を覆わない）
   const MAX_TOASTS = 3;
@@ -847,7 +850,7 @@
       }
       const msg = (e && e.message) ? e.message : "更新に失敗しました";
       $("#upd-ov-title").textContent = "更新できませんでした";
-      $("#upd-ov-sub").textContent = "前の版のまま動き続けています。通信状況を確認して、もう一度お試しください。";
+      $("#upd-ov-sub").textContent = "前の版のまま動き続けています。下の理由を確かめて、もう一度お試しください。";
       $("#upd-ov-err").textContent = msg;
       $("#upd-ov-err").hidden = false;
       $("#ver-status").textContent = `更新できませんでした: ${msg}`;
@@ -927,6 +930,26 @@
     // キー名の問題なら設定で選び直せる。見張りを始められないときは起動し直すしかないので、ボタンは出さない
     $("#btn-hotkey-warn-open").hidden = !msg.includes("選び直して");
   }
+  // 設定ファイルが壊れていた・更新できなかったなどのお知らせ（「閉じる」まで出し続ける）
+  function renderNotices(list) {
+    const box = $("#notice-banner");
+    if (!box) return;
+    const items = Array.isArray(list) ? list.map((s) => String(s || "")).filter(Boolean) : [];
+    box.hidden = !items.length;
+    const key = items.join("\n");
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    $("#notice-list").replaceChildren(...items.map((t) => {
+      const p = document.createElement("span");
+      p.className = "muted notice-item";
+      p.textContent = t;
+      return p;
+    }));
+  }
+  $("#btn-notice-close").addEventListener("click", async () => {
+    $("#notice-banner").hidden = true;
+    try { await api("/api/notices/ack", {}); } catch {}
+  });
   $("#btn-server-old-later").addEventListener("click", () => {
     try { sessionStorage.setItem("onseiman.serverOldLater", $("#server-old-banner").dataset.key || ""); } catch {}
     $("#server-old-banner").hidden = true;
@@ -1087,6 +1110,7 @@
     renderUpdate(st.update);
     renderServerOutdated(st.server_outdated);
     renderHotkeyWarning(st.hotkey_warning);
+    renderNotices(st.notices);
     renderVersionCard(st);
     // 右上の版のボタン: 新しい版があれば色を変えて知らせる
     const pill = $("#ver-btn");
@@ -1672,7 +1696,10 @@
 
   async function loadDict() {
     try {
+      // 保存の途中なら、終わってから読み直す（古い内容をくらべる元にしないため）
+      await dictSaveChain.catch(() => {});
       dictData = await api("/api/dict");
+      dictBase = structuredClone(dictData);
       renderDict();
       initDictGuideState();
     } catch (e) {
@@ -1836,15 +1863,26 @@
     saveTimer = setTimeout(saveDict, 600);
   }
 
-  async function saveDict() {
+  // 辞書の保存は 1 つずつ順に行う（前の保存の結果を、次の保存の「読み込んだ時点の内容」に使うため）
+  function saveDict() {
+    dictSaveChain = dictSaveChain.then(saveDictNow, saveDictNow);
+    return dictSaveChain;
+  }
+  async function saveDictNow() {
     const st = $("#dict-save-state");
+    // 画面で変えたところだけを本体で当てはめてもらう（読み込んだ時点の内容を一緒に送る）。
+    // 辞書を開いている間に自動学習や辞書共有で増えた言葉を消さないため
+    const sent = structuredClone({
+      replacements: dictData.replacements || {},
+      snippets: dictData.snippets || {},
+      hotwords: dictData.hotwords || [],
+      fillers: dictData.fillers || [],
+    });
     try {
-      await api("/api/dict", {
-        replacements: dictData.replacements,
-        snippets: dictData.snippets || {},
-        hotwords: dictData.hotwords,
-        fillers: dictData.fillers,
-      });
+      await api("/api/dict", { ...sent, base: dictBase || undefined });
+      // 次の保存では、いま送った内容からの変更だけを送る。
+      // ほかで増えた言葉は画面に無くても「くらべる元」にも無いので、消したことにはならない
+      dictBase = sent;
       st.classList.remove("err-text");
       const msg = "✓ 保存しました";
       st.textContent = msg;
