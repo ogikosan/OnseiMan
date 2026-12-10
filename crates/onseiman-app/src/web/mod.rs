@@ -43,7 +43,7 @@ use llm::{
 use local_model::{get_local_setup, post_local_setup};
 use mic_test::{get_mic_test, post_mic_test_start};
 use security::{get_auth_bootstrap, post_auth_bootstrap_code, security_guard};
-use servers::{post_find_servers, post_server_model};
+use servers::{post_find_servers, post_server_model, post_server_passphrase};
 use settings::{get_settings, post_settings, post_theme};
 use state::{get_state, get_ui_request, post_notices_ack};
 use static_files::{get_index, get_static};
@@ -67,6 +67,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/retry", post(post_retry))
         .route("/api/find_servers", post(post_find_servers))
         .route("/api/server/model", post(post_server_model))
+        .route("/api/server/passphrase", post(post_server_passphrase))
         .route("/api/local/setup", get(get_local_setup).post(post_local_setup))
         .route("/api/candidates/approve", post(post_candidates_approve))
         .route("/api/candidates/reject", post(post_candidates_reject))

@@ -129,6 +129,9 @@ pub(super) async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response
             "local_models": local_models,
             "local_setup": ctx.local_setup.lock().map(|g| g.clone()).unwrap_or_default(),
             "server_info": server_info,
+            // 合言葉は保存してあるかどうかだけを返す（値は返さない）
+            "server_key_set": crate::server_key::saved_flags(&cfg),
+            "server_auth_failed": ctx.transcriber.auth_failed_urls(),
             "dict_share": if cfg.dict_share == "server" { "server" } else { "" },
             "dict_share_name": cfg.dict_share_name,
             "llm_provider": llm_provider,
@@ -388,6 +391,8 @@ fn apply_settings_body(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     cfg.server_urls = urls.clone();
+    // 使うのをやめたパソコンの合言葉は消す
+    crate::server_key::prune(cfg);
     if let Some(names) = body.get("server_names").and_then(|v| v.as_object()) {
         for (k, v) in names {
             if urls.contains(k) {

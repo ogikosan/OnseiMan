@@ -170,10 +170,12 @@ pub(super) async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body)
             "restructure"
         };
         let res = tokio::task::spawn_blocking(move || {
+            let keys = crate::server_key::ServerKeys::from_config(&cfg);
             let opts = crate::pipeline::ServerRefineOptions {
                 mode,
                 timeout_sec: timeout,
                 protect_terms: true,
+                keys: Some(&keys),
                 ..Default::default()
             };
             crate::pipeline::refine_via_server_list(&servers, TEST_TEXT, &opts)

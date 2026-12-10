@@ -38,6 +38,15 @@ fn fake_worker_path() -> String {
 }
 
 fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
+    start_full(mode, limits, ai, None)
+}
+
+fn start_full(
+    mode: &[&str],
+    limits: Limits,
+    ai: AiConfig,
+    passphrase: Option<&str>,
+) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = vec![fake_worker_path()];
     cmd.extend(
@@ -51,6 +60,7 @@ fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
         server_name: "TestMac.local".into(),
         limits,
         ai,
+        passphrase: passphrase.map(str::to_string),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -63,7 +73,13 @@ fn start_with_all(mode: &[&str], limits: Limits, ai: AiConfig) -> TestServer {
     let addr = listener.local_addr().unwrap();
     let router = app(engine, cfg);
     rt.spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        // 本物と同じく、相手のアドレスを受け口へ渡す
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestServer { addr, dir, _rt: rt }
 }
@@ -184,6 +200,7 @@ fn health_and_unknown_paths() {
     assert_eq!(h["name"], "TestMac.local");
     assert_eq!(h["id"].as_str().unwrap().len(), 32);
     assert!(!h["version"].as_str().unwrap().is_empty());
+    assert_eq!(h["auth"], false, "合言葉なし");
     // 説明用のページなどは出さない
     for path in ["/docs", "/redoc", "/openapi.json", "/"] {
         assert_eq!(s.get(path).0, 404, "{path}");
@@ -794,4 +811,94 @@ fn transcribe_rejects_excess_concurrent_requests_with_503() {
         statuses.contains(&503),
         "excess queued requests must be rejected with 503: {statuses:?}"
     );
+}
+
+/// 合言葉つきで送る（`header` は送り方。値はそのまま付ける）
+fn get_with(s: &TestServer, path: &str, header: Option<(&str, &str)>) -> u16 {
+    let mut req = ureq::get(&s.url(path));
+    if let Some((k, v)) = header {
+        req = req.set(k, v);
+    }
+    TestServer::finish(req.call()).0
+}
+
+#[test]
+fn server_without_passphrase_is_open_as_before() {
+    // 合言葉を付けていないサーバーは、今までどおり何も付けずに使える（2.3.16 のクライアントも同じ）
+    let s = start();
+    assert_eq!(s.get("/dict/shared").0, 200);
+    assert_eq!(s.post_audio(&wav(1.0), &[]).0, 200);
+    // 余計なヘッダーが付いていても困らない
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", "whatever-1"))), 200);
+}
+
+#[test]
+fn passphrase_is_required_everywhere_but_health() {
+    let pass = "Test-Pass-2026";
+    let s = start_full(&[], Limits::default(), AiConfig::default(), Some(pass));
+    // /health は合言葉なしで通り、「合言葉が要る」ことだけを示す
+    let (status, h) = s.get("/health");
+    assert_eq!(status, 200);
+    assert_eq!(h["auth"], true);
+    assert!(!h.to_string().contains(pass), "合言葉を返さない");
+
+    // 合言葉なし・違う値は 401（返事に合言葉を入れない）
+    for path in ["/dict/shared", "/auth/check", "/no-such-path"] {
+        let (status, body) = TestServer::finish(ureq::get(&s.url(path)).call());
+        assert_eq!(status, 401, "{path}");
+        assert!(!body.to_string().contains(pass));
+    }
+    assert_eq!(s.post_audio(&wav(1.0), &[]).0, 401);
+    assert_eq!(
+        TestServer::finish(
+            ureq::post(&s.url("/model"))
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"model":"cohere-transcribe-2.0"}"#)
+        )
+        .0,
+        401
+    );
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", "Test-Pass-2025"))), 401);
+    assert_eq!(get_with(&s, "/dict/shared", Some(("Authorization", "Bearer test-pass-2026"))), 401);
+
+    // 正しい値は、どちらのヘッダーでも通る
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", pass))), 200);
+    assert_eq!(get_with(&s, "/auth/check", Some(("Authorization", &format!("Bearer {pass}")))), 200);
+    assert_eq!(get_with(&s, "/no-such-path", Some(("X-OnseiMan-Key", pass))), 404);
+    let audio = TestServer::finish({
+        let b = "onseimanTESTboundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{b}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(&wav(1.0));
+        body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+        ureq::post(&s.url("/transcribe"))
+            .set("X-OnseiMan-Key", pass)
+            .set("Content-Type", &format!("multipart/form-data; boundary={b}"))
+            .send_bytes(&body)
+    });
+    assert_eq!(audio.0, 200, "{:?}", audio.1);
+}
+
+#[test]
+fn repeated_wrong_passphrases_are_slowed_down_with_429() {
+    let pass = "Test-Pass-2026";
+    let s = start_full(&[], Limits::default(), AiConfig::default(), Some(pass));
+    // 付けていないだけの要求は数えない
+    for _ in 0..15 {
+        assert_eq!(get_with(&s, "/dict/shared", None), 401);
+    }
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", pass))), 200);
+    // まちがいは 10 回まで 401、それを超えると 429（正しい値でも、しばらく待たせる）
+    for i in 0..10 {
+        assert_eq!(
+            get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", &format!("wrong-pass-{i}")))),
+            401
+        );
+    }
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", "wrong-pass-x"))), 429);
+    assert_eq!(get_with(&s, "/dict/shared", Some(("X-OnseiMan-Key", pass))), 429);
+    // /health はそのまま見られる
+    assert_eq!(s.get("/health").0, 200);
 }

@@ -162,6 +162,8 @@ pub struct ServerRefineOptions<'a> {
     pub protected_terms: &'a [String],
     pub protect_terms: bool,
     pub timeout_sec: f64,
+    /// 別のパソコンの合言葉（登録した URL のものだけ）
+    pub keys: Option<&'a crate::server_key::ServerKeys>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,13 +222,13 @@ pub fn refine_via_server(
     if let Some(ctx) = opts.left_context.filter(|s| !s.trim().is_empty()) {
         payload["left_context"] = serde_json::Value::String(ctx.to_string());
     }
-    match server_http_agent()
+    let req = server_http_agent()
         .post(&url)
         .timeout(std::time::Duration::from_secs_f64(
             opts.timeout_sec.clamp(2.0, 120.0),
-        ))
-        .send_json(payload)
-    {
+        ));
+    let req = crate::server_key::with_key(req, opts.keys.and_then(|k| k.for_url(base)));
+    match req.send_json(payload) {
         Ok(resp) => {
             let data: serde_json::Value = read_json_limited(resp, 1024 * 1024)
                 .map_err(|e| format!("別のパソコンの AI の返事を読めませんでした: {e}"))?;
@@ -238,6 +240,9 @@ pub fn refine_via_server(
                 model,
                 elapsed_ms,
             })
+        }
+        Err(ureq::Error::Status(code, _)) if crate::server_key::status_text(code).is_some() => {
+            Err(crate::server_key::status_text(code).unwrap_or_default().into())
         }
         Err(ureq::Error::Status(404, _)) => Err(
             "別のパソコンの OnseiMan が古い版のため、AI で整えられません（そのパソコンの OnseiMan を更新してください）"
@@ -374,6 +379,7 @@ pub fn format_utterance(
                 let hints = collect_llm_hint_terms(dict);
                 let chat_mode = is_chat_app(target_app);
                 let timeout = cfg.llm_timeout_sec.clamp(5.0, 120.0);
+                let keys = crate::server_key::ServerKeys::from_config(cfg);
                 let srv_opts = ServerRefineOptions {
                     hints: &hints,
                     chat_mode,
@@ -382,6 +388,7 @@ pub fn format_utterance(
                     protected_terms: &protected_terms,
                     protect_terms: cfg.llm_protect_terms,
                     timeout_sec: timeout,
+                    keys: Some(&keys),
                 };
                 match refine_via_server_list(&urls, &text, &srv_opts) {
                     Ok(res) => match check_llm_output(&res.text, &pre_llm_text, &guard_opts) {

@@ -155,4 +155,6 @@ if command -v tailscale >/dev/null 2>&1; then
   tip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
   if [ -n "$tip" ]; then echo "  Tailscale:        http://${tip}:${PORT}"; fi
 fi
+echo "合言葉を付けたいとき（なくても使えます）: ターミナルで次を打ち、合言葉を入れて return。そのあと、もう一度この準備をすると効きます。"
+echo "  \"${RUST_SERVER}\" set-passphrase --root \"${BASE_DIR}\""
 exit 0

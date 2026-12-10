@@ -130,6 +130,9 @@ pub struct ServerInfo {
     pub ai_available: bool,
     #[serde(default)]
     pub ai_model: String,
+    /// 合言葉が要るパソコンか（/health の `auth`）
+    #[serde(default)]
+    pub auth: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +174,8 @@ struct State {
     down_until: HashMap<String, Instant>,
     server_info: HashMap<String, ServerInfo>,
     last_backend_status: String,
+    /// 合言葉が違うと断られた URL（合言葉を入れ直すか、通ったら消す）
+    auth_failed: std::collections::HashSet<String>,
 }
 
 pub struct HybridTranscriber {
@@ -203,6 +208,29 @@ impl HybridTranscriber {
             .lock()
             .map(|s| s.last_backend_status.clone())
             .unwrap_or_else(|_| "待機中".into())
+    }
+
+    /// 合言葉が違うと断られた URL の一覧
+    pub fn auth_failed_urls(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .state
+            .lock()
+            .map(|s| s.auth_failed.iter().cloned().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// 合言葉が通った・違った を覚える
+    pub fn note_auth_result(&self, base_url: &str, failed: bool) {
+        let url = crate::server_key::normalize_url(base_url);
+        if let Ok(mut st) = self.state.lock() {
+            if failed {
+                st.auth_failed.insert(url);
+            } else {
+                st.auth_failed.remove(&url);
+            }
+        }
     }
 
     pub fn server_info_snapshot(&self) -> HashMap<String, ServerInfo> {
@@ -459,6 +487,7 @@ impl HybridTranscriber {
                 128,
                 "",
             ),
+            auth: data.get("auth").and_then(|v| v.as_bool()).unwrap_or(false),
         };
         if let Ok(mut st) = self.state.lock() {
             st.server_info.insert(base_url.to_string(), info.clone());
@@ -466,17 +495,31 @@ impl HybridTranscriber {
         Some(info)
     }
 
-    pub fn switch_server_model(&self, base_url: &str, model_id: &str) -> Result<ServerInfo, String> {
+    /// 別のパソコンの聞き取りの種類を切り替える。`key` はその URL の合言葉（あれば）
+    pub fn switch_server_model(
+        &self,
+        base_url: &str,
+        model_id: &str,
+        key: Option<&str>,
+    ) -> Result<ServerInfo, String> {
         let url = base_url.trim().trim_end_matches('/').to_string();
         let payload = serde_json::json!({ "model": model_id }).to_string();
-        let resp = match self
+        let req = self
             .http_agent
             .post(&format!("{url}/model"))
             .timeout(Duration::from_secs(60))
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-        {
-            Ok(r) => r,
+            .set("Content-Type", "application/json");
+        let resp = match crate::server_key::with_key(req, key).send_string(&payload) {
+            Ok(r) => {
+                self.note_auth_result(&url, false);
+                r
+            }
+            Err(ureq::Error::Status(code, _)) if crate::server_key::status_text(code).is_some() => {
+                if code == 401 {
+                    self.note_auth_result(&url, true);
+                }
+                return Err(crate::server_key::status_text(code).unwrap_or_default().to_string());
+            }
             Err(ureq::Error::Status(_, r)) => {
                 let err_val: serde_json::Value = read_json_limited(r, MAX_HEALTH_JSON_BYTES)
                     .unwrap_or(serde_json::Value::Null);
@@ -573,6 +616,7 @@ impl HybridTranscriber {
             Self::uses_servers(cfg) && self.local_fallback_usable(cfg),
         );
         let mut last_err = String::new();
+        let keys = crate::server_key::ServerKeys::from_config(cfg);
         let transcript_mode = if cfg.remove_fillers {
             TranscriptMode::Clean
         } else {
@@ -582,6 +626,7 @@ impl HybridTranscriber {
         for base_url in servers {
             match self.post_transcribe(
                 &base_url,
+                keys.for_url(&base_url),
                 wav_bytes,
                 hotwords,
                 readings,
@@ -643,9 +688,11 @@ impl HybridTranscriber {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn post_transcribe(
         &self,
         base_url: &str,
+        key: Option<&str>,
         wav_bytes: &[u8],
         hotwords: &[String],
         readings: &HashMap<String, Vec<String>>,
@@ -712,16 +759,25 @@ impl HybridTranscriber {
 
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
-        let resp = self
+        let req = self
             .http_agent
             .post(&format!("{base_url}/transcribe"))
             .timeout(Duration::from_secs_f64(timeout_sec.clamp(2.0, 120.0)))
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
-            )
-            .send_bytes(&body)
-            .map_err(|e| format!("LAN サーバー送信エラー: {e}"))?;
+            );
+        let resp = match crate::server_key::with_key(req, key).send_bytes(&body) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) if crate::server_key::status_text(code).is_some() => {
+                if code == 401 {
+                    self.note_auth_result(base_url, true);
+                }
+                return Err(crate::server_key::status_text(code).unwrap_or_default().to_string());
+            }
+            Err(e) => return Err(format!("LAN サーバー送信エラー: {e}")),
+        };
+        self.note_auth_result(base_url, false);
 
         let val: serde_json::Value = read_json_limited(resp, MAX_TRANSCRIBE_JSON_BYTES)
             .map_err(|e| format!("LAN サーバー応答の解析エラー: {e}"))?;
@@ -896,6 +952,7 @@ mod tests {
                     provider: "speech.cpp-gpu".into(),
                     ai_available: false,
                     ai_model: String::new(),
+                    auth: false,
                 },
             );
         }

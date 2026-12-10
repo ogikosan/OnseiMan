@@ -3,20 +3,25 @@
 //! ```text
 //! onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <OnseiMan のフォルダ>]
 //! onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <OnseiMan のフォルダ>]
+//! onseiman-server set-passphrase [--root <OnseiMan のフォルダ>]   （合言葉を標準入力から 1 行読む。空なら外す）
 //! ```
 //!
 //! `--root` を付けなければ、この実行ファイルのあるフォルダを OnseiMan のフォルダとして使う
 //! （その中の `tools/speech`・`models/`・`server_data` を使う）。
+//! 合言葉は `server_data/passphrase.txt` に置き、起動したときに読む。
 
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use onseiman_server::{app, is_loopback_http_url, log, AiConfig, AsrConfig, Config, Limits};
+use onseiman_server::{
+    app, is_loopback_http_url, log, passphrase, AiConfig, AsrConfig, Config, Limits,
+};
 use onseiman_speech::{setup, AsrModel, SpeechEngine};
 
 struct Args {
     setup: bool,
+    set_passphrase: bool,
     host: String,
     port: u16,
     threads: u32,
@@ -43,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
         .unwrap_or_else(|| PathBuf::from("."));
     let mut a = Args {
         setup: false,
+        set_passphrase: false,
         host: env_or("ONSEIMAN_HOST", "0.0.0.0"),
         port: env_or("ONSEIMAN_PORT", "8765")
             .parse()
@@ -71,6 +77,7 @@ fn parse_args() -> Result<Args, String> {
         };
         match arg.as_str() {
             "setup" => a.setup = true,
+            "set-passphrase" => a.set_passphrase = true,
             "--host" => a.host = value("--host")?,
             "--port" => {
                 a.port = value("--port")?
@@ -97,6 +104,7 @@ fn parse_args() -> Result<Args, String> {
                 println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <フォルダ>]");
                 println!("                [--ai-model <モデル名>] [--ai-url http://127.0.0.1:11434] [--ai-keep-alive 30m] [--no-ai]");
                 println!("onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <フォルダ>]");
+                println!("onseiman-server set-passphrase [--root <フォルダ>]  （合言葉を 1 行入れる。空のまま Enter で外す）");
                 std::process::exit(0);
             }
             other => return Err(format!("分からない指定です: {other}")),
@@ -183,6 +191,54 @@ fn local_addresses(server_name: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// 預かったものを置くフォルダ（`ONSEIMAN_DATA_DIR` が無ければ `<root>/server_data`）
+fn data_dir_for(root: &std::path::Path) -> PathBuf {
+    std::env::var_os("ONSEIMAN_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("server_data"))
+}
+
+/// 合言葉を標準入力から 1 行読んで保存する（空なら外す）。合言葉そのものは画面に出さない
+fn run_set_passphrase(root: &std::path::Path) -> i32 {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    let path = data_dir_for(root).join(passphrase::PASSPHRASE_FILE);
+    if std::io::stdin().is_terminal() {
+        println!(
+            "合言葉を入れて Enter を押してください（半角の英数字と記号で {}〜{} 文字。空のまま Enter で外します）",
+            passphrase::MIN_LEN,
+            passphrase::MAX_LEN
+        );
+        print!("> ");
+        let _ = std::io::stdout().flush();
+    }
+    let mut line = String::new();
+    if let Err(e) = std::io::stdin().lock().read_line(&mut line) {
+        eprintln!("合言葉を読めませんでした: {e}");
+        return 1;
+    }
+    let value = line.trim();
+    let result = if value.is_empty() {
+        passphrase::save(&path, None)
+    } else {
+        passphrase::save(&path, Some(value))
+    };
+    match result {
+        Ok(()) if value.is_empty() => {
+            println!("合言葉を外しました。サーバーを起動し直すと、合言葉なしで使えます。");
+            0
+        }
+        Ok(()) => {
+            println!("合言葉を付けました（{}）。", path.display());
+            println!("サーバーを起動し直すと効きます。つなぐ側では、設定の「別のパソコン」で同じ合言葉を入れてください。");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
+    }
+}
+
 async fn until_stopped() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -208,6 +264,9 @@ fn main() {
     if args.setup {
         std::process::exit(run_setup(&args.root, args.model.as_deref()));
     }
+    if args.set_passphrase {
+        std::process::exit(run_set_passphrase(&args.root));
+    }
     // Mac の自動起動（launchd）が書き足すログが、際限なく大きくならないようにする
     for name in ["server.log", "ollama.log"] {
         let path = args.root.join("logs").join(name);
@@ -215,9 +274,16 @@ fn main() {
             log!("ログが大きくなったため {name}.1 へ写して空にしました");
         }
     }
-    let data_dir = std::env::var_os("ONSEIMAN_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| args.root.join("server_data"));
+    let data_dir = data_dir_for(&args.root);
+    let passphrase = match passphrase::load(&data_dir.join(passphrase::PASSPHRASE_FILE)) {
+        Ok(p) => p,
+        Err(e) => {
+            // 合言葉を付けたつもりで、誰でも使える状態で動かないよう、ここで止める
+            eprintln!("{e}");
+            eprintln!("「onseiman-server set-passphrase」で合言葉を付け直してください。");
+            std::process::exit(1);
+        }
+    };
     let asr_cfg_path = data_dir.join("asr_config.json");
 
     let startup_model = if let Some(ref raw) = args.model {
@@ -328,7 +394,13 @@ fn main() {
         server_name: server_name.clone(),
         limits: Limits::default(),
         ai,
+        passphrase,
     };
+    if cfg.passphrase.is_some() {
+        log!("合言葉: あり（つなぐ側にも同じ合言葉が要ります）");
+    } else {
+        log!("合言葉: なし（同じネットワークのだれでも使えます）");
+    }
     let provider = engine.active_provider();
     let router = app(engine.clone(), cfg);
 
@@ -364,7 +436,8 @@ fn main() {
                     .with_interval(std::time::Duration::from_secs(10));
                 let _ = socket2::SockRef::from(&*s).set_tcp_keepalive(&keepalive);
             }),
-            router,
+            // 合言葉をまちがえた回数を相手ごとに数えるため、相手のアドレスを受け口へ渡す
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .with_graceful_shutdown(until_stopped())
         .await

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::app_context::AppContext;
 use crate::dict_store::{read_json_obj, write_json_obj};
+use crate::server_key::{status_text, ServerKeys};
 
 fn dict_sync_base_path(ctx: &AppContext) -> PathBuf {
     ctx.root_dir.join("logs").join("dict_sync_base.json")
@@ -54,14 +55,22 @@ pub(crate) fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, S
             .ok_or_else(|| "認識役のパソコンが登録されていません".to_string())?
     };
     let url = format!("{}/dict/{name}", base_url.trim_end_matches('/'));
+    // リダイレクトを追わない（合言葉を転送先へ送らない）
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10))
         .redirects(0)
         .build();
-    let get_http = agent
-        .get(&url)
+    let keys = ServerKeys::from_config(&cfg);
+    let key_or_err = |e: ureq::Error, what: &str| match e {
+        ureq::Error::Status(code, _) if status_text(code).is_some() => {
+            status_text(code).unwrap_or_default().to_string()
+        }
+        e => format!("{what}: {e}"),
+    };
+    let get_http = keys
+        .apply(agent.get(&url), &base_url)
         .call()
-        .map_err(|e| format!("認識役につながりませんでした: {e}"))?;
+        .map_err(|e| key_or_err(e, "認識役につながりませんでした"))?;
     let get_resp: Value = read_json_limited(get_http, 4 * 1024 * 1024)
         .map_err(|e| format!("辞書の読み取りに失敗しました: {e}"))?;
     let remote_ver = get_resp.get("version").and_then(Value::as_i64).unwrap_or(0);
@@ -71,10 +80,9 @@ pub(crate) fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, S
         .unwrap_or_default();
     let merged_req = merge3(base_map.as_ref(), &local_snapshot, &remote_data);
     let candidate_merged = clean_data(&Value::Object(merged_req), None);
-    agent
-        .put(&url)
+    keys.apply(agent.put(&url), &base_url)
         .send_json(json!({ "version": remote_ver, "data": candidate_merged }))
-        .map_err(|e| format!("認識役への保存に失敗しました: {e}"))?;
+        .map_err(|e| key_or_err(e, "認識役への保存に失敗しました"))?;
     let _io = ctx.dict_io.lock().unwrap_or_else(|e| e.into_inner());
     let local_now = clean_data(&Value::Object(read_json_obj(&ctx.dict_path)), None);
     let merged = if local_now == local_snapshot {

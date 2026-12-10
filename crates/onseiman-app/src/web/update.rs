@@ -18,7 +18,10 @@ use crate::app_context::{AppContext, FlagReset};
 use crate::secure::ct_eq;
 use crate::update::refresh_latest_update;
 #[cfg(windows)]
-use crate::update::{is_valid_release_tag, parse_semver, update_failure_path, update_script};
+use crate::update::{
+    check_sums_signature, is_valid_release_tag, parse_semver, update_failure_path, update_script,
+    SUMS_SIG_FILE,
+};
 
 pub(super) async fn post_update_check(State(ctx): State<Arc<AppContext>>) -> Response {
     let ctx_bg = Arc::clone(&ctx);
@@ -104,7 +107,24 @@ pub(super) async fn post_update_run(State(ctx): State<Arc<AppContext>>) -> Respo
                 .set("User-Agent", &format!("OnseiMan/{}", env!("CARGO_PKG_VERSION")))
                 .call()
                 .map_err(|e| format!("チェックサムの取得に失敗しました: {e}"))?;
-            let sums_txt = read_string_limited(sums_resp, 64 * 1024)?;
+            // 署名は SHA256SUMS の中身そのものに付いているので、受け取ったままのバイト列で確かめる
+            let sums_bytes = read_bytes_limited(sums_resp, 64 * 1024)?;
+            let keys = crate::update_pubkey::UPDATE_PUBLIC_KEYS;
+            if !keys.is_empty() {
+                let sig_text = match agent
+                    .get(&format!("{base}/{SUMS_SIG_FILE}"))
+                    .set("User-Agent", &format!("OnseiMan/{}", env!("CARGO_PKG_VERSION")))
+                    .call()
+                {
+                    Ok(r) => Some(read_string_limited(r, 4 * 1024)?),
+                    // 署名が載っていない（下で断る）
+                    Err(ureq::Error::Status(404, _)) => None,
+                    Err(e) => return Err(format!("更新ファイルの署名の取得に失敗しました: {e}")),
+                };
+                check_sums_signature(keys, &sums_bytes, sig_text.as_deref())?;
+            }
+            let sums_txt = String::from_utf8(sums_bytes)
+                .map_err(|_| "SHA256SUMS を読めませんでした".to_string())?;
             let expected_hash = sums_txt
                 .lines()
                 .find_map(|line| {

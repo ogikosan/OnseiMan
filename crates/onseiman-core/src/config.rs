@@ -150,6 +150,9 @@ pub struct ClientConfig {
     pub server_names: BTreeMap<String, String>,
     #[serde(default)]
     pub preferred_server: String,
+    /// 別のパソコンの合言葉（URL → OS の暗号化で鍵をかけた値。平文は書かない）
+    #[serde(default)]
+    pub server_passphrases: BTreeMap<String, String>,
     #[serde(default)]
     pub local_device: String,
     #[serde(default)]

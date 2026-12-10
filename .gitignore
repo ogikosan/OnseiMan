@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+# 署名の秘密鍵など（リポジトリの外に置く）
+*.pem
+*.key
 
 # 依存・仮想環境
 node_modules/

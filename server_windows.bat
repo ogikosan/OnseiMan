@@ -1,7 +1,9 @@
 @echo off
 rem Run the OnseiMan recognition server (Rust edition) on this Windows PC.
 rem Keep this file ASCII-only.
+rem Optional passphrase: run "onseiman-server.exe set-passphrase" in this folder, type it, press Enter, then start this file again.
 cd /d "%~dp0"
+echo To add a passphrase: close this window, run onseiman-server.exe set-passphrase in this folder, then start this file again.
 if exist "onseiman-server.exe" (
     "onseiman-server.exe" setup --root "%~dp0"
     if errorlevel 1 (

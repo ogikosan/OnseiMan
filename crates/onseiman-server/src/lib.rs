@@ -1,7 +1,8 @@
 //! OnseiMan の認識役（ほかのパソコンから届いた声を文字にして返す）。Python 版の `server/app.py` と同じ受け口。
 //!
 //! - `GET /health`・`POST /transcribe`・`GET|PUT /dict/{name}`
-//! - 合言葉なしで使えるので、信頼できるネットワーク（家の Wi-Fi・Tailscale）の中でだけ動かす
+//! - 合言葉（任意。[`passphrase`]）を付けていないときは誰でも使えるので、信頼できるネットワーク
+//!   （家の Wi-Fi・Tailscale）の中でだけ動かす
 //! - 守り: Host の確認（DNS リバインディング）・送信の大きさの上限・WAV と M4A だけ・長さの上限・
 //!   同時の聞き取りの数・預かる辞書の数。話した内容と辞書の中身はログに残さない
 
@@ -30,6 +31,8 @@ use onseiman_core::segmenter::{
 use onseiman_speech::{AsrModel, SpeechEngine, TranscriptMode};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
+
+pub mod passphrase;
 
 /// サーバー内部のローカル LLM 接続先として許可する ループバック HTTP(S) URL か判定する。
 ///
@@ -283,6 +286,8 @@ pub struct Config {
     pub server_name: String,
     pub limits: Limits,
     pub ai: AiConfig,
+    /// 合言葉（`None` なら合言葉なしで、今までどおり誰でも使える）
+    pub passphrase: Option<String>,
 }
 
 struct AppState {
@@ -296,6 +301,8 @@ struct AppState {
     dict_slots: Arc<Semaphore>,
     dict_lock: Mutex<()>,
     model_switch_lock: Arc<Mutex<()>>,
+    /// 合言葉をまちがえた回数（相手ごと）
+    auth_failures: passphrase::FailureLimiter,
 }
 
 type Shared = Arc<AppState>;
@@ -398,6 +405,47 @@ async fn guard_host(State(st): State<Shared>, req: Request, next: Next) -> Respo
     next.run(req).await
 }
 
+/// 合言葉が設定されているときは、`/health` 以外で合言葉を確かめる
+async fn guard_key(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let Some(expected) = st.cfg.passphrase.as_deref() else {
+        return next.run(req).await;
+    };
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = Instant::now();
+    if st.auth_failures.blocked(peer, now) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passphrases");
+    }
+    match passphrase::presented(req.headers()) {
+        Some(given) if passphrase::same(given, expected.as_bytes()) => next.run(req).await,
+        Some(_) => {
+            st.auth_failures.record_failure(peer, now);
+            unauthorized()
+        }
+        // 付けていないだけなら数えない（古いクライアントが何度つないでも締め出さない）
+        None => unauthorized(),
+    }
+}
+
+fn unauthorized() -> Response {
+    let mut resp = fail(StatusCode::UNAUTHORIZED, "Passphrase required");
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    resp
+}
+
+/// 合言葉が合っているかを確かめるだけの受け口（合っていれば `{"ok":true}`）
+async fn auth_check() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
 async fn health(State(st): State<Shared>) -> Json<Value> {
     let ai_ready = st.cfg.ai.is_ready();
     let cur = st.engine.model();
@@ -430,6 +478,8 @@ async fn health(State(st): State<Shared>) -> Json<Value> {
         "fingerprint": format!("rust-{}", onseiman_core::VERSION),
         "ai_available": ai_ready,
         "ai_model": if ai_ready { st.cfg.ai.model.trim() } else { "" },
+        // 合言葉が要るかどうかだけ（合言葉そのものや、その手がかりは返さない）
+        "auth": st.cfg.passphrase.is_some(),
     }))
 }
 
@@ -1342,10 +1392,12 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         dict_slots: Arc::new(Semaphore::new(4)),
         dict_lock: Mutex::new(()),
         model_switch_lock: Arc::new(Mutex::new(())),
+        auth_failures: passphrase::FailureLimiter::default(),
         cfg,
     });
     Router::new()
         .route("/health", get(health))
+        .route("/auth/check", get(auth_check))
         .route(
             "/model",
             post(switch_model_handler).layer(DefaultBodyLimit::max(4 * 1024)),
@@ -1366,6 +1418,8 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
                 .layer(DefaultBodyLimit::max(limits.max_dict_bytes)),
         )
         .fallback(not_found)
+        // 後に足した層が先に動く: Host の確認 → 合言葉の確認 → 各受け口
+        .layer(middleware::from_fn_with_state(state.clone(), guard_key))
         .layer(middleware::from_fn_with_state(state.clone(), guard_host))
         .with_state(state)
 }

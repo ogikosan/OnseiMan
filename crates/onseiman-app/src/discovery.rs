@@ -36,6 +36,9 @@ pub struct DiscoveredServer {
     pub aliases: Vec<String>,
     pub ai_available: bool,
     pub ai_model: String,
+    /// 合言葉が要るパソコンか
+    #[serde(default)]
+    pub auth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +338,7 @@ fn probe_candidate_with_agent(
         aliases: Vec::new(),
         ai_available,
         ai_model,
+        auth: v.get("auth").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -679,6 +683,7 @@ mod tests {
             aliases: vec![],
             ai_available: false,
             ai_model: String::new(),
+            auth: false,
         };
         let ts = DiscoveredServer {
             url: "http://100.64.0.10:8765".into(),
@@ -694,6 +699,7 @@ mod tests {
             aliases: vec![],
             ai_available: false,
             ai_model: String::new(),
+            auth: false,
         };
         let res = dedup_asr_servers(vec![ts.clone(), lan.clone()], &[]);
         assert_eq!(res.len(), 1);

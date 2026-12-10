@@ -385,6 +385,9 @@ const OnseiManLogic = (() => {
   const ipOf = (u) => String(u).replace(/^https?:\/\//, "").replace(/:\d+\/?$/, "");
   // まだ探していないときは、使っているサーバーを名前つきで出す
   let serverInfo = {};   // サーバーの URL → {name, version}（つながったときに分かったもの）
+  let serverKeySet = {};             // 合言葉を保存してあるサーバーの URL → true（値はもらわない）
+  let serverAuthFailed = new Set();  // 合言葉が違うと断られたサーバーの URL
+  const needsKey = (u) => !!((foundServers.find((x) => x.url === u) || {}).auth || (findServerInfoByUrl(u) || {}).auth);
   function savedAsFound() {
     return serverLines().map((u) => ({
       url: u, name: serverNames[u] || (serverInfo[u] && serverInfo[u].name) || ipOf(u), via: "", ready: true, saved: true,
@@ -468,14 +471,23 @@ const OnseiManLogic = (() => {
       // いまの状態（言葉で示す）
       let stateText = "";
       let stateCls = "";
-      if (s.saved) {
+      const keyNeeded = !!s.auth || needsKey(s.url);
+      const keySaved = !!serverKeySet[normUrl(s.url)];
+      const keyWrong = serverAuthFailed.has(normUrl(s.url));
+      if (isUsing && keyWrong) {
+        stateText = "合言葉が違います。入れ直してください";
+        stateCls = "bad";
+      } else if (isUsing && keyNeeded && !keySaved) {
+        stateText = "合言葉が必要です。そのパソコンで決めた合言葉を入れてください";
+        stateCls = "bad";
+      } else if (s.saved) {
         if (searchedOnce && !lastFoundUrls.has(s.url)) {
           stateText = "見つかりません（電源が入っているか、そのパソコンで OnseiMan が動いているか確かめてください）";
           stateCls = "bad";
         }
       } else if (s.ready) {
         const sp = speedWord(s.ms);
-        stateText = "使えます" + (sp ? ` ・ ${sp}` : "");
+        stateText = "使えます" + (sp ? ` ・ ${sp}` : "") + (keyNeeded ? " ・ 合言葉が必要です" : "");
         stateCls = "ok";
       } else {
         stateText = "準備中です（聞き取りのデータを読み込み中）。少し待ってから、もう一度さがしてください";
@@ -506,13 +518,24 @@ const OnseiManLogic = (() => {
         actions = `<span class="srv-badge sub">予備</span><button type="button" class="btn sm" data-act="pref">いつも使うにする</button><button type="button" class="btn sm" data-act="stop">やめる</button>`;
       }
 
+      // 合言葉の入力欄: 要るのにまだ無い・違うときは行に、保存済みなら「くわしく」の中に出す
+      const showKey = isUsing && (keyNeeded || keySaved);
+      const keyInRow = showKey && (!keySaved || keyWrong);
+      const keyForm = showKey ? `<div class="srv-key">
+            <input type="password" class="inp srv-key-in" maxlength="128" autocomplete="off" spellcheck="false"
+              aria-label="合言葉" placeholder="${keySaved ? "保存済み（変えるときだけ入れる）" : "合言葉"}">
+            <button type="button" class="btn sm" data-act="key">保存</button>
+            ${keySaved ? `<button type="button" class="btn sm" data-act="key-clear">消す</button>` : ""}
+          </div>` : "";
+
       row.innerHTML = `<div class="srv-info">
           <div class="srv-name-row">
             <input class="srv-name" maxlength="40" aria-label="このパソコンの名前">
             <button type="button" class="srv-edit" data-act="rename">名前を変える</button>
           </div>
           ${stateText ? `<small class="srv-state ${stateCls}">${esc(stateText)}</small>` : ""}
-          <details class="srv-more"><summary>くわしく</summary><small>${esc(details)}</small></details>
+          ${keyInRow ? keyForm : ""}
+          <details class="srv-more"><summary>くわしく</summary><small>${esc(details)}</small>${showKey && !keyInRow ? keyForm : ""}</details>
         </div>
         <div class="srv-actions">${actions}</div>`;
 
@@ -538,6 +561,19 @@ const OnseiManLogic = (() => {
       if (useBtn) useBtn.addEventListener("click", () => setServerUsed(s, true));
       const stopBtn = row.querySelector('[data-act="stop"]');
       if (stopBtn) stopBtn.addEventListener("click", () => setServerUsed(s, false));
+      const keyIn = row.querySelector(".srv-key-in");
+      if (keyIn) {
+        const saveKey = (value) => saveServerKey(s, value, keyIn);
+        row.querySelector('[data-act="key"]').addEventListener("click", () => {
+          if (!keyIn.value.trim()) { keyIn.focus(); return; }
+          saveKey(keyIn.value);
+        });
+        keyIn.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.isComposing && keyIn.value.trim()) { e.preventDefault(); saveKey(keyIn.value); }
+        });
+        const clearBtn = row.querySelector('[data-act="key-clear"]');
+        if (clearBtn) clearBtn.addEventListener("click", () => saveKey(""));
+      }
       const prefBtn = row.querySelector('[data-act="pref"]');
       if (prefBtn) prefBtn.addEventListener("click", () => {
         preferredServer = s.url;
@@ -546,6 +582,29 @@ const OnseiManLogic = (() => {
       });
       box.appendChild(row);
     }
+  }
+  // 合言葉を保存する（空なら消す）。値は画面にも本体の返事にも残さない
+  async function saveServerKey(s, value, input) {
+    const nm = serverNames[s.url] || s.name;
+    const st = $("#find-status");
+    try {
+      const r = await api("/api/server/passphrase", { url: s.url, passphrase: value });
+      serverKeySet = { ...(r.server_key_set || {}) };
+      serverAuthFailed = new Set(r.server_auth_failed || []);
+      st.textContent = !r.key_set
+        ? `「${nm}」の合言葉を消しました`
+        : r.checked
+          ? `✓「${nm}」の合言葉を保存しました`
+          : `✓「${nm}」の合言葉を保存しました（いまはつながらないため、合っているかはまだ確かめていません）`;
+      noteSaved(r.key_set ? "✓ 合言葉を保存しました" : "合言葉を消しました");
+      setTimeout(loadHeader, 600);
+    } catch (e) {
+      if (input) input.value = "";
+      if (e.message === "合言葉が違います") serverAuthFailed.add(normUrl(s.url));
+      st.textContent = `「${nm}」: ${e.message}`;
+      toast(e.message, "err");
+    }
+    refreshServerUi(foundServers.length ? foundServers : savedAsFound());
   }
   let finding = false;
   async function findServers() {
@@ -604,6 +663,7 @@ const OnseiManLogic = (() => {
           version: s.version,
           ai_available: !!s.ai_available,
           ai_model: s.ai_model || "",
+          auth: !!s.auth,
         };
       }
       searchedOnce = true;
@@ -2306,6 +2366,8 @@ const OnseiManLogic = (() => {
     $("#set-servers").value = (s.server_urls || []).join("\n");
     serverNames = { ...(s.server_names || {}) };
     serverInfo = { ...(s.server_info || {}) };
+    serverKeySet = { ...(s.server_key_set || {}) };
+    serverAuthFailed = new Set(s.server_auth_failed || []);
     preferredServer = s.preferred_server || "";
     Object.keys(serverNames).forEach((u) => userNamed.add(u));
     renderFound(savedAsFound());
