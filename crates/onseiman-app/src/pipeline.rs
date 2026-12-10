@@ -203,7 +203,7 @@ pub fn refine_via_server(
 ) -> Result<ServerRefineResult, String> {
     let base = server_url.trim().trim_end_matches('/');
     if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err("認識サーバーの URL が正しくありません".into());
+        return Err("別のパソコンのアドレスが正しくありません".into());
     }
     let url = format!("{base}/refine");
     let mut payload = serde_json::json!({
@@ -226,7 +226,7 @@ pub fn refine_via_server(
     {
         Ok(resp) => {
             let data: serde_json::Value = read_json_limited(resp, 1024 * 1024)
-                .map_err(|e| format!("認識サーバー AI の返事を読めませんでした: {e}"))?;
+                .map_err(|e| format!("別のパソコンの AI の返事を読めませんでした: {e}"))?;
             let out = data["text"].as_str().unwrap_or("").trim().to_string();
             let model = data["model"].as_str().unwrap_or("").to_string();
             let elapsed_ms = data["elapsed_ms"].as_f64().unwrap_or(0.0);
@@ -237,11 +237,11 @@ pub fn refine_via_server(
             })
         }
         Err(ureq::Error::Status(404, _)) => Err(
-            "認識サーバーが古い版のため AI 整形に対応していません（サーバー側を更新してください）"
+            "別のパソコンの OnseiMan が古い版のため、AI で整えられません（そのパソコンの OnseiMan を更新してください）"
                 .into(),
         ),
         Err(ureq::Error::Status(503, _)) => Err(
-            "認識サーバー側で AI 整形が有効になっていません（サーバー側の設定を確認してください）"
+            "別のパソコンで AI で整える機能が有効になっていません（そのパソコンの設定を確かめてください）"
                 .into(),
         ),
         Err(ureq::Error::Status(code, resp)) => {
@@ -252,13 +252,13 @@ pub fn refine_via_server(
                 .unwrap_or(raw);
             let detail: String = detail.chars().take(160).collect();
             Err(if detail.is_empty() {
-                format!("認識サーバーの AI でエラーが起きました（{code}）")
+                format!("別のパソコンの AI でエラーが起きました（{code}）")
             } else {
-                format!("認識サーバーの AI でエラーが起きました（{code}）: {detail}")
+                format!("別のパソコンの AI でエラーが起きました（{code}）: {detail}")
             })
         }
         Err(ureq::Error::Transport(e)) => Err(format!(
-            "認識サーバーの AI につながりませんでした: {}",
+            "別のパソコンの AI につながりませんでした: {}",
             e.message().unwrap_or("接続エラー")
         )),
     }
@@ -275,7 +275,7 @@ pub fn refine_via_server_list(
         match refine_via_server(url, text, opts) {
             Ok(res) if !res.text.trim().is_empty() => return Ok(res),
             Ok(_) => {
-                last_err = "認識サーバーの AI から返事がありませんでした".into();
+                last_err = "別のパソコンの AI から返事がありませんでした".into();
             }
             Err(e) => {
                 last_err = e;

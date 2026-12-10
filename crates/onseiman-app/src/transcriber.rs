@@ -498,14 +498,14 @@ impl HybridTranscriber {
                     .get("detail")
                     .and_then(|v| v.as_str())
                     .map(|s| sanitize_remote_label(s, 200, "モデルの切り替えに失敗しました"))
-                    .unwrap_or_else(|| "サーバー側のモデル切り替えに失敗しました".to_string());
+                    .unwrap_or_else(|| "別のパソコンで聞き取りの種類を切り替えられませんでした".to_string());
                 return Err(detail);
             }
-            Err(e) => return Err(format!("サーバーへ接続できませんでした: {e}")),
+            Err(e) => return Err(format!("別のパソコンにつながりませんでした: {e}")),
         };
         let _ = read_json_limited::<serde_json::Value>(resp, MAX_HEALTH_JSON_BYTES);
         self.probe_one(&url, 2.0)
-            .ok_or_else(|| "サーバーの最新状態を再取得できませんでした".to_string())
+            .ok_or_else(|| "別のパソコンの今の状態を読み直せませんでした".to_string())
     }
 
     pub fn check_server_health(&self, cfg: &ClientConfig) -> Option<String> {

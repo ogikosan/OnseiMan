@@ -43,7 +43,7 @@ use serde_json::{json, Map, Value};
 
 fn providers_json() -> Value {
     json!({
-        "server":    { "label": "認識サーバーの AI",   "default_model": "",                      "needs_key": false, "needs_url": false },
+        "server":    { "label": "別のパソコンの AI",   "default_model": "",                      "needs_key": false, "needs_url": false },
         "openai":    { "label": "OpenAI",              "default_model": "gpt-5.4-mini",          "needs_key": true,  "needs_url": false },
         "anthropic": { "label": "Anthropic (Claude)",  "default_model": "claude-haiku-5-5",      "needs_key": true,  "needs_url": false },
         "gemini":    { "label": "Google Gemini",       "default_model": "gemini-3.5-flash-lite", "needs_key": true,  "needs_url": false }
@@ -1088,24 +1088,8 @@ async fn get_settings(State(ctx): State<Arc<AppContext>>) -> Response {
         "anthropic": !cfg.llm_api_keys.get("anthropic").map(|s| s.is_empty()).unwrap_or(true),
         "gemini": !cfg.llm_api_keys.get("gemini").map(|s| s.is_empty()).unwrap_or(true),
     });
-    let place = if cfg.recognition_place.is_empty() {
-        if cfg.server_urls.is_empty() {
-            "local"
-        } else {
-            "server"
-        }
-    } else {
-        cfg.recognition_place.as_str()
-    };
-    let llm_provider = if cfg.llm_provider == "ollama" {
-        if place == "server" {
-            "server"
-        } else {
-            ""
-        }
-    } else {
-        cfg.llm_provider.as_str()
-    };
+    let place = ui_recognition_place(&cfg);
+    let llm_provider = ui_llm_provider(&cfg);
     let mut server_info = ctx.transcriber.server_info_snapshot();
     if cfg.uses_servers() && !cfg.server_urls.is_empty() {
         if server_info.is_empty() {
@@ -1875,22 +1859,18 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         if !(u.starts_with("http://") || u.starts_with("https://")) {
             return json_no_store(
                 StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": format!("サーバーの書き方が正しくありません: {u}") }),
+                json!({ "ok": false, "error": format!("別のパソコンのアドレスの書き方が正しくありません: {u}") }),
             );
         }
     }
 
-    let llm_provider = body
+    // 送られてこないときは今の保存値を保つ（画面が触っていない項目で消さない）
+    let llm_provider: Option<String> = body
         .get("llm_provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if !llm_provider.is_empty()
-        && !matches!(
-            llm_provider.as_str(),
-            "server" | "chatgpt" | "openai" | "anthropic" | "gemini"
-        )
-    {
+        .map(|v| v.as_str().unwrap_or("").to_string());
+    if llm_provider.as_deref().is_some_and(|p| {
+        !p.is_empty() && !matches!(p, "server" | "chatgpt" | "openai" | "anthropic" | "gemini")
+    }) {
         return json_no_store(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": "AI の選び方が正しくありません" }),
@@ -1901,7 +1881,7 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     // 読む→変える→保存を順番待ちの中でまとめて行い、ほかの保存と重なっても片方が消えないようにする
     let ctx_upd = Arc::clone(&ctx);
     let upd = tokio::task::spawn_blocking(move || {
-        ctx_upd.try_update_config(|cfg| apply_settings_body(cfg, &body, &urls, &llm_provider, cancel, max_sec, silence_sec, auto_cnt))
+        ctx_upd.try_update_config(|cfg| apply_settings_body(cfg, &body, &urls, llm_provider.as_deref(), cancel, max_sec, silence_sec, auto_cnt))
     })
     .await;
     let (cfg, unpinned_overlay) = match upd {
@@ -1925,6 +1905,33 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
     after_settings_saved(&ctx, prev_cfg, cfg, unpinned_overlay)
 }
 
+/// 設定画面に出す「声を文字にする場所」（未設定ならサーバーの有無で決める）
+fn ui_recognition_place(cfg: &ClientConfig) -> &str {
+    if cfg.recognition_place.is_empty() {
+        if cfg.server_urls.is_empty() {
+            "local"
+        } else {
+            "server"
+        }
+    } else {
+        cfg.recognition_place.as_str()
+    }
+}
+
+/// 設定画面の「頼む AI」に出す値。古い保存値 `ollama` は、場所が別のパソコンなら `server`、
+/// このパソコンなら「使わない」（空）に見せる（保存値はそのまま `ollama` として残す）
+fn ui_llm_provider(cfg: &ClientConfig) -> &str {
+    if cfg.llm_provider == "ollama" {
+        if ui_recognition_place(cfg) == "server" {
+            "server"
+        } else {
+            ""
+        }
+    } else {
+        cfg.llm_provider.as_str()
+    }
+}
+
 /// 設定画面から送られた内容を `cfg` へ当てはめる。受け付けられないときは保存せずに理由を返す。
 /// 戻り値は「浮かぶ表示の位置の固定を外したか」
 #[allow(clippy::too_many_arguments)]
@@ -1932,14 +1939,15 @@ fn apply_settings_body(
     cfg: &mut ClientConfig,
     body: &Value,
     urls: &[String],
-    llm_provider: &str,
+    llm_provider: Option<&str>,
     cancel: Option<String>,
     max_sec: f64,
     silence_sec: f64,
     auto_cnt: i64,
 ) -> Result<bool, (StatusCode, String)> {
     let urls: Vec<String> = urls.to_vec();
-    let llm_provider = llm_provider.to_string();
+    // 画面に見せていた「頼む AI」（場所を変える前の設定で決まる）
+    let shown_llm_provider = ui_llm_provider(cfg).to_string();
     cfg.hotkey_mode = if body
         .get("hotkey_mode")
         .and_then(|v| v.as_str())
@@ -2068,7 +2076,7 @@ fn apply_settings_body(
         } else if let Some(m) = AsrModel::parse(trimmed) {
             cfg.local_model = m.id().to_string();
         } else {
-            return Err((StatusCode::BAD_REQUEST, "不明な音声認識モデルです".into()));
+            return Err((StatusCode::BAD_REQUEST, "知らない聞き取りの種類です".into()));
         }
     }
 
@@ -2103,7 +2111,15 @@ fn apply_settings_body(
         cfg.dict_share_name = name;
     }
 
-    cfg.llm_provider = llm_provider.clone();
+    // 古い保存値 `ollama` は画面では「使わない」や「サーバーの AI」に見える。
+    // 見せていた値のまま送り返されたときは、利用者が選び直していないので `ollama` を保つ
+    match llm_provider {
+        Some(p) if !(cfg.llm_provider == "ollama" && p == shown_llm_provider) => {
+            cfg.llm_provider = p.to_string();
+        }
+        _ => {}
+    }
+    let llm_provider = cfg.llm_provider.clone();
     cfg.llm_auto_refine = body
         .get("llm_auto_refine")
         .and_then(|v| v.as_bool())
@@ -2393,7 +2409,7 @@ async fn post_llm_test(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
             ),
             Ok(Ok(_)) => json_no_store(
                 StatusCode::BAD_REQUEST,
-                json!({ "ok": false, "error": "認識サーバーの AI から返事がありませんでした" }),
+                json!({ "ok": false, "error": "別のパソコンの AI から返事がありませんでした" }),
             ),
             Ok(Err(e)) => {
                 json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
@@ -2473,7 +2489,7 @@ async fn post_llm_models(State(ctx): State<Arc<AppContext>>, Json(body): Json<Va
     if provider == "server" {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "認識サーバー側で設定されたモデルを使います" }),
+            json!({ "ok": false, "error": "別のパソコンで決めた AI を使います" }),
         );
     }
     if provider == "chatgpt" {
@@ -2533,7 +2549,7 @@ async fn post_server_model(
     else {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "不明な音声認識モデルです" }),
+            json!({ "ok": false, "error": "知らない聞き取りの種類です" }),
         );
     };
     let cfg_now = ctx.config.lock().unwrap().clone();
@@ -2545,7 +2561,7 @@ async fn post_server_model(
     if !allowed {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "登録されていないサーバーへは切り替えできません" }),
+            json!({ "ok": false, "error": "使うパソコンに入っていないので、切り替えられません" }),
         );
     }
     let trans = Arc::clone(&ctx.transcriber);
@@ -2603,7 +2619,7 @@ async fn post_local_setup(
     else {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "不明な音声認識モデルです" }),
+            json!({ "ok": false, "error": "知らない聞き取りの種類です" }),
         );
     };
     {
@@ -3889,6 +3905,78 @@ mod tests {
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// 保存値が `ollama` で場所が「このパソコン」のとき、画面の「頼む AI」は「使わない」に見える。
+    /// その状態でほかの設定を変えても（全項目送信で `llm_provider: ""` が来ても）AI の設定を消さない
+    #[tokio::test]
+    async fn post_settings_keeps_old_ollama_provider_when_screen_did_not_change_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        ctx.update_config(|cfg| {
+            cfg.llm_provider = "ollama".into();
+            cfg.recognition_place = "local".into();
+            cfg.server_urls.clear();
+        })
+        .unwrap();
+
+        // 画面には「使わない」と見える（設定を読む API が返す値）
+        assert_eq!(ui_llm_provider(&ctx.config.lock().unwrap()), "");
+
+        // 別の設定（音）だけ変えた全項目送信。AI の欄は見えていた値のまま
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({ "recognition_place": "local", "llm_provider": "", "beep_enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = ClientConfig::load(&ctx.config_path);
+        assert_eq!(saved.llm_provider, "ollama");
+        assert!(!saved.beep_enabled);
+
+        // 「頼む AI」を送らないときも保つ
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({ "recognition_place": "local", "beep_enabled": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = ClientConfig::load(&ctx.config_path);
+        assert_eq!(saved.llm_provider, "ollama");
+        assert!(saved.beep_enabled);
+
+        // 利用者が選び直したときは、その値にする
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({ "recognition_place": "local", "llm_provider": "openai" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ClientConfig::load(&ctx.config_path).llm_provider, "openai");
+
+        // ふつうの値のときに「使わない」が来たら消す（これまでどおり）
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({ "recognition_place": "local", "llm_provider": "" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ClientConfig::load(&ctx.config_path).llm_provider, "");
+    }
+
     #[tokio::test]
     async fn post_server_model_rejects_unlisted_url_and_unknown_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -4658,6 +4746,25 @@ mod tests {
         assert!(html.contains(r#"id="btn-cap-cancel""#));
         assert!(src.contains("\"/api/capture_cancel_key\""));
         assert!(!src.contains("cancel_key: $(\"#set-cancel-key\")"));
+        // 履歴の一覧は中にボタンがあるので listbox ではなく list（選んだ行は aria-current）
+        assert!(html.contains(r#"id="hist-list" role="list""#));
+        assert!(!html.contains("listbox") && !src.contains(r#""role", "option""#));
+        // 入力欄を持たない見出しを <label> にしない（つながる先の無いラベルを作らない）
+        assert!(!html.contains(r#"<label class="lbl">"#) && !html.contains(r#"<label class="field-label">"#));
+        // 「もう一度文字にする」は本体の返事（文字にし終えた結果）を待って知らせる
+        let retry = &src[src.find("async function retryEntry(").unwrap()..];
+        let retry = &retry[..retry.find("\n  }\n").unwrap()];
+        assert!(retry.contains("await api(\"/api/retry\"") && !retry.contains("setTimeout"), "{retry}");
+        // まちがいの知らせは時間で消さない
+        assert!(src.contains("if (kind === \"err\" && ms === null)"));
+        // 札やキー表示にピル型・等幅を使わない
+        let css = include_str!("../../../client/web/style.css");
+        assert!(!css.contains("border-radius: 999px"));
+        for sel in [".keycap {", ".hotkey-pill kbd {", ".chip {"] {
+            let block = &css[css.find(sel).unwrap()..];
+            let block = &block[..block.find('}').unwrap()];
+            assert!(!block.contains("monospace") && !block.contains("99px"), "{block}");
+        }
         let notice = serde_json::to_string(UPDATE_FAILED_NOTICE).unwrap();
         let checks = format!(
             r#"

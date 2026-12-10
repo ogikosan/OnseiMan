@@ -66,9 +66,25 @@ const OnseiManLogic = (() => {
     for (let i = 0; i < all.length - MAX_TOASTS; i++) all[i].remove();
   }
   function toast(msg, kind = "ok", ms = null) {
-    const duration = ms ?? (kind === "err" ? 6000 : 2800);
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
+    // まちがいの知らせは読み切れるように、× で閉じるまで残す（数が増えたら古いものから消える）
+    if (kind === "err" && ms === null) {
+      el.classList.add("toast-action");
+      const span = document.createElement("span");
+      span.textContent = msg;
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "icon-x toast-close";
+      close.textContent = "×";
+      close.title = "閉じる";
+      close.setAttribute("aria-label", "この知らせを閉じる");
+      close.addEventListener("click", () => el.remove());
+      el.append(span, close);
+      pushToast(el);
+      return;
+    }
+    const duration = ms ?? 2800;
     el.textContent = msg;
     pushToast(el);
     setTimeout(() => el.classList.add("is-leaving"), Math.max(0, duration - 220));
@@ -114,7 +130,7 @@ const OnseiManLogic = (() => {
   // ボタンつきのお知らせ（「元に戻す」など）。少し長めに出す
   function toastAction(msg, label, onClick, ms = 6000) {
     const el = document.createElement("div");
-    el.className = "toast ok toast-action";
+    el.className = "toast ok toast-action toast-undo";
     const span = document.createElement("span");
     span.textContent = msg;
     const btn = document.createElement("button");
@@ -127,7 +143,7 @@ const OnseiManLogic = (() => {
     });
     el.append(span, btn);
     // 「元に戻す」は直前の 1 件だけ出す（前の分は「消した候補」などから戻せる）
-    $$("#toasts .toast-action").forEach((old) => old.remove());
+    $$("#toasts .toast-undo").forEach((old) => old.remove());
     pushToast(el);
     setTimeout(() => el.classList.add("is-leaving"), Math.max(0, ms - 220));
     setTimeout(() => el.remove(), ms);
@@ -200,6 +216,17 @@ const OnseiManLogic = (() => {
   let localModels = [];
   let lastLocalSetup = null;
   let localSetupTimer = null;
+  // 「このパソコン」で選んでいる聞き取りの種類
+  function selectedLocalModel() {
+    return ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+  }
+  // 選んでいる聞き取りのデータを、このパソコンに用意する
+  async function startLocalSetup() {
+    try {
+      await api("/api/local/setup", { model: selectedLocalModel() });
+      pollLocalSetup();
+    } catch (e) { toast(e.message, "err"); }
+  }
   function renderLocalModels(models, setupState) {
     if (Array.isArray(models)) localModels = models;
     if (setupState !== undefined) lastLocalSetup = setupState;
@@ -220,7 +247,7 @@ const OnseiManLogic = (() => {
     applyBadge("#local-model-st-haas", "haas-ja-v1.0");
     applyBadge("#local-model-st-cohere", "cohere-transcribe-2.0");
 
-    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    const sel = selectedLocalModel();
     const selMeta = findMeta(sel);
     const row = $("#local-model-setup-row");
     const btn = $("#btn-local-model-setup");
@@ -246,7 +273,7 @@ const OnseiManLogic = (() => {
         stEl.textContent = `用意できませんでした: ${lastLocalSetup.error}`;
         stEl.classList.add("err-text");
       } else {
-        stEl.textContent = "選ぶだけでは保存設定のみ変わります。ボタンを押すとこのパソコンにデータを用意します";
+        stEl.textContent = "選んだだけでは使えません。ボタンを押すと、このパソコンに聞き取りのデータを用意します";
       }
     } else if (lastLocalSetup && lastLocalSetup.error && lastLocalSetup.model === sel) {
       row.hidden = false;
@@ -263,7 +290,7 @@ const OnseiManLogic = (() => {
     const note = $("#local-fb-note");
     if (!note) return;
     const isServer = (($('input[name="rec_place"]:checked') || {}).value || "local") === "server";
-    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    const sel = selectedLocalModel();
     const m = localModels.find((x) => x.id === sel);
     const running = !!(lastLocalSetup && lastLocalSetup.running);
     note.hidden = !(isServer && $("#set-local-fb").checked && m && !m.ready);
@@ -274,13 +301,7 @@ const OnseiManLogic = (() => {
       : `このパソコンにも用意する（${(m && m.size_label) || "約 0.66 GB"}）`;
   }
   $("#set-local-fb").addEventListener("change", updateLocalFbNote);
-  $("#btn-local-fb-setup").addEventListener("click", async () => {
-    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
-    try {
-      await api("/api/local/setup", { model: sel });
-      pollLocalSetup();
-    } catch (e) { toast(e.message, "err"); }
-  });
+  $("#btn-local-fb-setup").addEventListener("click", startLocalSetup);
   let localSetupFails = 0;
   async function pollLocalSetup() {
     clearTimeout(localSetupTimer);
@@ -314,13 +335,7 @@ const OnseiManLogic = (() => {
   $$('input[name="local_model"]').forEach((r) => r.addEventListener("change", () => {
     renderLocalModels(localModels, lastLocalSetup);
   }));
-  $("#btn-local-model-setup").addEventListener("click", async () => {
-    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
-    try {
-      await api("/api/local/setup", { model: sel });
-      pollLocalSetup();
-    } catch (e) { toast(e.message, "err"); }
-  });
+  $("#btn-local-model-setup").addEventListener("click", startLocalSetup);
 
   // ---- 辞書をほかのパソコンと合わせる ----
   function dictShareValue() {
@@ -393,13 +408,17 @@ const OnseiManLogic = (() => {
       preferredServer = "";
     }
     $("#set-servers").value = lines.join("\n");
-    renderFound(foundServers);
-    syncLlmServerUi();
-    renderServerModelBox();
+    refreshServerUi(foundServers);
     const nm = serverNames[s.url] || s.name;
     const msg = use ? `✓「${nm}」を使います。このまま話せば文字になります` : `「${nm}」を使うのをやめました`;
     $("#find-status").textContent = msg;
     autoSaveServers(use ? `✓「${nm}」を使います` : "✓ 使うパソコンを変えました");
+  }
+  // 見つかったパソコンの一覧と、それに合わせる AI・聞き取りの種類の表示をまとめて描き直す
+  function refreshServerUi(list) {
+    renderFound(list);
+    syncLlmServerUi();
+    renderServerModelBox();
   }
   function renderFound(list) {
     foundServers = list;
@@ -416,7 +435,7 @@ const OnseiManLogic = (() => {
         empty.className = "found-empty";
         empty.innerHTML = `<b>まだ見つかっていません</b>
           <ul>
-            <li>任せたいパソコンで、OnseiMan のサーバーは動いていますか</li>
+            <li>使いたい別のパソコンで、OnseiMan は動いていますか</li>
             <li>このパソコンと同じ Wi-Fi（または Tailscale）につながっていますか</li>
           </ul>
           <button type="button" class="btn sm" data-act="guide">準備のしかたを見る</button>`;
@@ -451,7 +470,7 @@ const OnseiManLogic = (() => {
       let stateCls = "";
       if (s.saved) {
         if (searchedOnce && !lastFoundUrls.has(s.url)) {
-          stateText = "見つかりません（電源が入っているか、サーバーが動いているか確かめてください）";
+          stateText = "見つかりません（電源が入っているか、そのパソコンで OnseiMan が動いているか確かめてください）";
           stateCls = "bad";
         }
       } else if (s.ready) {
@@ -459,7 +478,7 @@ const OnseiManLogic = (() => {
         stateText = "使えます" + (sp ? ` ・ ${sp}` : "");
         stateCls = "ok";
       } else {
-        stateText = "準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
+        stateText = "準備中です（聞き取りのデータを読み込み中）。少し待ってから、もう一度さがしてください";
         stateCls = "wait";
       }
 
@@ -470,7 +489,7 @@ const OnseiManLogic = (() => {
         `${/^100\./.test(ip) ? "Tailscale" : "家のネットワーク"} ${ip}`,
         viaWord,
         rawModel ? shortModelLabel(rawModel) : "",
-        s.saved ? "" : (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? "GPU" : "CPU"),
+        s.saved ? "" : (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? "速い部品（GPU）で動作" : "ふつうの部品（CPU）で動作"),
         !s.saved && s.ai_available ? "AI 整形あり" : "",
         !s.saved && s.ms ? `返事 ${Number(s.ms) || 0}ms` : "",
       ].filter(Boolean).join(" ・ ");
@@ -522,9 +541,7 @@ const OnseiManLogic = (() => {
       const prefBtn = row.querySelector('[data-act="pref"]');
       if (prefBtn) prefBtn.addEventListener("click", () => {
         preferredServer = s.url;
-        renderFound(foundServers);
-        syncLlmServerUi();
-        renderServerModelBox();
+        refreshServerUi(foundServers);
         autoSaveServers(`✓ いつも「${serverNames[s.url] || s.name}」を使います`);
       });
       box.appendChild(row);
@@ -591,15 +608,13 @@ const OnseiManLogic = (() => {
       }
       searchedOnce = true;
       lastFoundUrls = new Set(expanded.map((s) => s.url));
-      renderFound(displayList);
-      syncLlmServerUi();
-      renderServerModelBox();
+      refreshServerUi(displayList);
       const readyList = expanded.filter((s) => s.ready);
       const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
         st.textContent = existing.length ? "新しいパソコンは見つかりませんでした" : "見つかりませんでした";
       } else if (!readyList.length) {
-        st.textContent = "見つかりましたが、まだ準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
+        st.textContent = "見つかりましたが、まだ準備中です（聞き取りのデータを読み込み中）。少し待ってから、もう一度さがしてください";
       } else if (newReady.length) {
         st.textContent = `${readyList.length} 台見つかりました。使いたいパソコンの「使う」を押してください`;
       } else {
@@ -627,9 +642,7 @@ const OnseiManLogic = (() => {
   // 「アドレスを自分で書く」欄を直したら、上のチェックも合わせる
   $("#set-servers").addEventListener("input", () => {
     const searched = foundServers.filter((s) => !s.saved);
-    renderFound(searched.length ? searched : savedAsFound());
-    syncLlmServerUi();
-    renderServerModelBox();
+    refreshServerUi(searched.length ? searched : savedAsFound());
   });
 
   let serverModelSwitching = false;
@@ -652,7 +665,7 @@ const OnseiManLogic = (() => {
       return;
     }
     box.hidden = false;
-    labelEl.textContent = `${meta.name} で使う音声認識モデル`;
+    labelEl.textContent = `${meta.name} で使う聞き取りの種類`;
     choices.innerHTML = "";
     const curId = meta.info.model_id || (meta.info.engine === "cohere" ? "cohere-transcribe-2.0" : "haas-ja-v1.0");
     for (const m of models) {
@@ -660,7 +673,7 @@ const OnseiManLogic = (() => {
       opt.className = "place-opt" + (m.ready ? "" : " disabled");
       const active = curId === m.id;
       const stateText = !m.ready
-        ? "未導入（サーバー側で用意が必要です）"
+        ? "まだ入っていません（そのパソコンで用意が必要です）"
         : active
           ? "使用中"
           : "切り替え可能";
@@ -678,7 +691,7 @@ const OnseiManLogic = (() => {
           if (r.server_info) serverInfo = { ...r.server_info };
           statusEl.classList.add("ok-text");
           statusEl.textContent = `✓ ${m.name} に切り替えました`;
-          toast(`サーバーのモデルを ${m.name} に切り替えました`);
+          toast(`${meta.name} の聞き取りの種類を ${m.name} に切り替えました`);
         } catch (e) {
           statusEl.classList.add("err-text");
           statusEl.textContent = `切り替えられませんでした: ${e.message}`;
@@ -693,7 +706,7 @@ const OnseiManLogic = (() => {
       choices.appendChild(opt);
     }
     if (!serverModelSwitching && !statusEl.textContent) {
-      statusEl.textContent = "サーバーに入っているモデルをその場で切り替えられます";
+      statusEl.textContent = "そのパソコンに入っている聞き取りの種類を、ここで切り替えられます";
     }
   }
 
@@ -748,13 +761,26 @@ const OnseiManLogic = (() => {
   let updateInProgress = false;
   let pollFailCount = 0;
 
+  let focusBeforeUpdateOverlay = null;
   function setUpdateOverlayOpen(open) {
     const ov = $("#update-overlay");
+    if (open && ov && ov.hidden) focusBeforeUpdateOverlay = document.activeElement;
     if (ov) ov.hidden = !open;
     const tb = $(".topbar");
     const mn = $(".main");
     if (tb) tb.inert = open;
     if (mn) mn.inert = open;
+    // 出したら中へフォーカスを移す（後ろは操作できないので、読み上げとキー操作が迷わないように）
+    if (open && ov) ov.focus();
+    else if (!open && focusBeforeUpdateOverlay && document.contains(focusBeforeUpdateOverlay)) {
+      focusBeforeUpdateOverlay.focus();
+      focusBeforeUpdateOverlay = null;
+    }
+  }
+  // 更新の画面のボタンを出し、そこへフォーカスを移す
+  function showUpdateOverlayActions() {
+    $("#upd-ov-actions").hidden = false;
+    $("#btn-upd-ov-close").focus();
   }
 
   function markPollOk() {
@@ -893,7 +919,7 @@ const OnseiManLogic = (() => {
         $("#upd-ov-err").textContent = "自動で開き直らない場合は、OnseiMan を起動し直してください。";
         $("#upd-ov-err").hidden = false;
         $("#btn-upd-ov-close").textContent = "閉じる";
-        $("#upd-ov-actions").hidden = false;
+        showUpdateOverlayActions();
         $("#btn-upd-ov-close").onclick = () => {
           setUpdateOverlayOpen(false);
           updateInProgress = false;
@@ -922,7 +948,7 @@ const OnseiManLogic = (() => {
         $("#upd-ov-err").hidden = false;
         $("#ver-status").textContent = judged.message;
         $("#btn-upd-ov-close").textContent = "閉じる";
-        $("#upd-ov-actions").hidden = false;
+        showUpdateOverlayActions();
         $("#btn-upd-ov-close").onclick = () => {
           setUpdateOverlayOpen(false);
           updateInProgress = false;
@@ -937,7 +963,7 @@ const OnseiManLogic = (() => {
         $("#upd-ov-title").textContent = "OnseiMan を起動し直しました";
         $("#upd-ov-sub").textContent = "新しく開いた OnseiMan の画面で、更新できたかを確かめてください。更新できなかったときは、その画面にお知らせが出ます。この古い画面は閉じて大丈夫です。";
         $("#btn-upd-ov-close").textContent = "この画面を閉じる";
-        $("#upd-ov-actions").hidden = false;
+        showUpdateOverlayActions();
         $("#btn-upd-ov-close").onclick = () => {
           try { window.close(); } catch {}
           setUpdateOverlayOpen(false);
@@ -951,7 +977,7 @@ const OnseiManLogic = (() => {
       $("#upd-ov-title").textContent = `${verTag(doneVer)} への更新が完了しました`;
       $("#upd-ov-sub").textContent = "新しく開いた OnseiMan の画面をお使いください。この古い画面は閉じて大丈夫です。";
       $("#btn-upd-ov-close").textContent = "この画面を閉じる";
-      $("#upd-ov-actions").hidden = false;
+      showUpdateOverlayActions();
       $("#btn-upd-ov-close").onclick = () => {
         try { window.close(); } catch {}
         setUpdateOverlayOpen(false);
@@ -976,7 +1002,7 @@ const OnseiManLogic = (() => {
       $("#upd-ov-err").hidden = false;
       $("#ver-status").textContent = `更新できませんでした: ${msg}`;
       $("#btn-upd-ov-close").textContent = "閉じる";
-      $("#upd-ov-actions").hidden = false;
+      showUpdateOverlayActions();
       $("#btn-upd-ov-close").onclick = () => {
         setUpdateOverlayOpen(false);
         updateInProgress = false;
@@ -1038,7 +1064,7 @@ const OnseiManLogic = (() => {
     box.hidden = false;
     box.dataset.key = key;
     const names = list.map((s) => `${s.name}（${s.version}）`).join("、");
-    $("#sob-title").textContent = `サーバーが古い版です: ${names}`;
+    $("#sob-title").textContent = `別のパソコン（サーバー）の OnseiMan が古い版です: ${names}`;
   }
   // 録音キーが読めない・見張りを始められなかったときの知らせ（直るまで出し続ける）
   function renderHotkeyWarning(text) {
@@ -1224,7 +1250,7 @@ const OnseiManLogic = (() => {
     const mTag = st.active_model && (isLan || isLoc) ? `（${shortModelLabel(st.active_model)}）` : "";
     $("#hdr-backend").textContent = st.server_name && isLan
       ? `${st.server_name} で認識${mTag}` : `${friendlyStatus(st.backend)}${mTag}`;
-    $("#conn").title = st.backend ? `認識先の設定を開く（いま: ${st.backend}）` : "認識先の設定を開く";
+    $("#conn").title = st.backend ? `声を文字にする場所の設定を開く（いま: ${st.backend}）` : "声を文字にする場所の設定を開く";
     $("#conn").dataset.state = (isLan || isLoc) ? "ok" : isDown ? "down" : "idle";
     $("#hdr-hotkey").textContent = friendlyKey(st.hotkey || "ralt") + (st.hotkey_extra ? ` / ${friendlyKey(st.hotkey_extra)}` : "");
     $$(".help-hk").forEach((k) => { k.textContent = friendlyKey(st.hotkey || "ralt"); });
@@ -1339,14 +1365,14 @@ const OnseiManLogic = (() => {
   // 「LAN (cpu)」「LAN-cpu+AI」などを、使う人に分かる言葉に
   function friendlyStatus(s) {
     s = s || "";
-    if (s.startsWith("LAN")) return "サーバーで認識";
+    if (s.startsWith("LAN")) return "別のパソコンで認識";
     if (s.startsWith("Local")) return "このパソコンで認識";
     if (s === "未接続") return "つながっていません";
     return s || "準備中";
   }
   function friendlyBackend(b, stripAi = false) {
     b = b || "";
-    let label = b.startsWith("LAN") ? "サーバー" : b.startsWith("Local") ? "このパソコン" : b.split(/[+×]/)[0];
+    let label = b.startsWith("LAN") ? "別のパソコン" : b.startsWith("Local") ? "このパソコン" : b.split(/[+×]/)[0];
     if (b.includes("整えずに")) label += "（AI を待たずに入力）";
     else if (!stripAi && b.includes("+AI")) label += "＋AI整形";
     else if (b.includes("整理")) label += "＋言い直し整理";
@@ -1449,8 +1475,9 @@ const OnseiManLogic = (() => {
       const div = document.createElement("div");
       div.className = "hist-item" + (isSel ? " selected" : "") + (h.failed ? " is-failed" : "");
       div.dataset.idx = String(h._idx);
-      div.setAttribute("role", "option");
-      div.setAttribute("aria-selected", String(isSel));
+      // 中にボタンがあるので listbox/option ではなく list/listitem にし、選んでいる行は aria-current で示す
+      div.setAttribute("role", "listitem");
+      if (isSel) div.setAttribute("aria-current", "true");
       div.tabIndex = isSel ? 0 : -1;
       div.innerHTML = `
         <div class="hist-meta">
@@ -1460,7 +1487,7 @@ const OnseiManLogic = (() => {
           ${h.failed ? "" : `<span class="tag" title="${esc(h.backend)}">${esc(friendlyBackend(h.backend, true))} · ${secs(h.elapsed_ms)}</span>`}
         </div>
         ${h.failed
-          ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? '<button type="button" class="btn sm retry-btn">もう一度文字にする</button>' : ""}</div>`
+          ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? `<button type="button" class="btn sm retry-btn"${retryBusy ? " disabled" : ""}>もう一度文字にする</button>` : ""}</div>`
           : `<div class="hist-text">${esc(h.text)}</div>`}
         ${!h.failed && h.ai_error ? `<div class="hist-ai-error">AI で整えられませんでした（${esc(h.ai_error)}）。整える前の文を入力しました</div>` : ""}`;
       frag.appendChild(div);
@@ -1482,7 +1509,7 @@ const OnseiManLogic = (() => {
     }
     setDetailEmpty(false);
     $("#detail-meta").textContent = h.failed ? h.timestamp : `${h.timestamp} · ${friendlyBackend(h.backend)}（${secs(h.elapsed_ms)}）`;
-    $("#btn-retry-sel").disabled = !h.has_audio;
+    $("#btn-retry-sel").disabled = retryBusy || !h.has_audio;
     if (!detailDirty) {
       $("#detail-raw").value = h.raw_text || h.text;
       if (document.activeElement !== $("#detail-final")) {
@@ -1598,19 +1625,19 @@ const OnseiManLogic = (() => {
     $("#detail-meta").textContent = h.failed ? h.timestamp : `${h.timestamp} · ${friendlyBackend(h.backend)}（${secs(h.elapsed_ms)}）`;
     $("#detail-raw").value = h.raw_text || h.text;
     $("#detail-final").value = h.text;
-    $("#btn-retry-sel").disabled = !h.has_audio;
+    $("#btn-retry-sel").disabled = retryBusy || !h.has_audio;
     syncPlayButtons();
     const list = $("#hist-list");
     const prev = list.querySelector(".hist-item.selected");
     if (prev) {
       prev.classList.remove("selected");
-      prev.setAttribute("aria-selected", "false");
+      prev.removeAttribute("aria-current");
       prev.tabIndex = -1;
     }
     const next = list.querySelector(`.hist-item[data-idx="${idx}"]`);
     if (next) {
       next.classList.add("selected");
-      next.setAttribute("aria-selected", "true");
+      next.setAttribute("aria-current", "true");
       next.tabIndex = 0;
     }
   }
@@ -1635,14 +1662,33 @@ const OnseiManLogic = (() => {
     if (selectedIdx >= 0) detailDirty = true;
   });
 
+  // 「もう一度文字にする」: 本体は文字にし終えてから返事をするので、その返事を待って結果を知らせる
+  let retryBusy = false;
+  const RETRY_LABEL = "もう一度文字にする";
+  function syncRetryButtons() {
+    const sel = state.history[selectedIdx];
+    const main = $("#btn-retry-sel");
+    main.disabled = retryBusy || !(sel && sel.has_audio);
+    main.textContent = retryBusy ? "文字にしています…" : RETRY_LABEL;
+    $$("#hist-list .retry-btn").forEach((b) => { b.disabled = retryBusy; });
+  }
   async function retryEntry(h) {
+    if (retryBusy) return;
     if (!h || !h.has_audio) return toast("この履歴の音声は残っていません", "err");
+    retryBusy = true;
+    syncRetryButtons();
+    toast("もう一度文字にしています…（長い録音は時間がかかります）");
     try {
-      await api("/api/retry", { timestamp: h.timestamp, audio: h.audio });
-      toast("もう一度文字にしています…（できたらコピーします）");
-      setTimeout(loadState, 1500);
-      setTimeout(loadState, 4000);
-    } catch (e) { toast(e.message, "err"); }
+      const r = await api("/api/retry", { timestamp: h.timestamp, audio: h.audio });
+      if (r.text) toast("文字にし直しました（結果をコピーしました）");
+      else toast("文字にし直しましたが、聞き取れる言葉がありませんでした", "err");
+    } catch (e) {
+      toast(`文字にし直せませんでした: ${e.message}`, "err");
+    } finally {
+      retryBusy = false;
+      syncRetryButtons();
+      loadState();
+    }
   }
 
   async function copyCurrent() {
@@ -1923,6 +1969,7 @@ const OnseiManLogic = (() => {
       const add = document.createElement("input");
       add.className = "src-add";
       add.placeholder = "＋ 言い方を追加";
+      add.setAttribute("aria-label", `「${dst}」の聞き間違えた言い方を追加`);
       add.addEventListener("keydown", async (e) => {
         if (e.key !== "Enter" || e.isComposing) return;
         const v = add.value.trim();
@@ -2379,7 +2426,7 @@ const OnseiManLogic = (() => {
     const lines = serverLines();
     const target = (preferredServer && lines.includes(preferredServer)) ? preferredServer : (lines[0] || "");
     const info = findServerInfoByUrl(target);
-    const name = (target && (findServerNameByUrl(target) || (info && info.name) || ipOf(target))) || "認識サーバー";
+    const name = (target && (findServerNameByUrl(target) || (info && info.name) || ipOf(target))) || "別のパソコン";
     let aiTarget = "";
     let aiInfo = null;
     if (place === "server") {
@@ -2410,20 +2457,20 @@ const OnseiManLogic = (() => {
       opt.textContent = meta.aiAvailable
         ? `${meta.aiName} の AI（Ollama）を使う（おすすめ）`
         : (meta.place === "server" && meta.target)
-          ? `${meta.name}（サーバー）の AI を使う（おすすめ）`
-          : "サーバーの AI を使う（Mac 等・おすすめ）";
+          ? `${meta.name}（別のパソコン）の AI を使う（おすすめ）`
+          : "別のパソコンの AI を使う（Mac など・おすすめ）";
     }
     const el = $("#llm-server-status");
     if (el) {
       el.classList.remove("ok-text", "err-text");
       if (meta.place !== "server" || !meta.target) {
-        el.textContent = "先に「声を文字にする場所」で「別のパソコン（サーバー）」を設定してください";
+        el.textContent = "先に「声を文字にする場所」で「別のパソコン」を設定してください";
         el.classList.add("err-text");
       } else if (meta.aiAvailable) {
         el.textContent = `✓ ${meta.aiName} の AI（${meta.aiModel || "設定済み"}）を使えます`;
         el.classList.add("ok-text");
       } else if (meta.info) {
-        el.textContent = `${meta.name} のサーバー側で AI 整形が有効になっていません（サーバー側で許可設定すると使えます）`;
+        el.textContent = `${meta.name} で AI で整える機能がオンになっていません（そのパソコンの設定でオンにすると使えます）`;
       } else {
         el.textContent = `${meta.name} の状態を確認中です（「接続テスト」で確かめられます）`;
       }
@@ -2436,8 +2483,8 @@ const OnseiManLogic = (() => {
     const isChatgpt = p === "chatgpt";
     const isServer = p === "server";
     $("#llm-intro").textContent = isServer
-      ? "話した文を、サーバー（Mac 等）の内部にある AI で整えます。音声も文字も外部の会社に送られず、Ollama の外部公開も不要です。"
-      : "話した文を外部の AI サーバーに送って、句読点や誤変換・言い直しを整えます。送るのは文字だけで、音声は送りません。";
+      ? "話した文を、別のパソコン（Mac など）の中にある AI で整えます。音声も文字も、外部の会社には送りません。"
+      : "話した文を外部の会社の AI に送って、句読点や誤変換・言い直しを整えます。送るのは文字だけで、音声は送りません。";
     $("#llm-fields").hidden = !p;
     $("#llm-server-row").hidden = !isServer;
     $("#llm-server-note").hidden = !isServer;
@@ -2670,7 +2717,7 @@ const OnseiManLogic = (() => {
       server_names: Object.fromEntries(serverLines().filter((u) => serverNames[u]).map((u) => [u, serverNames[u]])),
       preferred_server: serverLines().includes(preferredServer) ? preferredServer : "",
       recognition_place: ($('input[name="rec_place"]:checked') || {}).value || "local",
-      local_model: ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0",
+      local_model: selectedLocalModel(),
       local_fallback: $("#set-local-fb").checked,
       dict_share: dictShareValue(),
       dict_share_name: $("#set-dict-name").value.trim() || "shared",
