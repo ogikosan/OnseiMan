@@ -398,10 +398,14 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
 }
 
 /// 取ってきて、確認の値が合えば dest に置く。途中で止まったものは、次は続きから取る。
+///
+/// `expected_len` は、取ってくるものの大きさが前もって分かるときに渡す。
+/// 前回すでに最後まで取り終えていた（`.part` がその大きさ以上ある）なら、通信せずに確かめへ進む。
 fn download(
     url: &str,
     dest: &Path,
     sha256: &str,
+    expected_len: Option<u64>,
     label: &str,
     progress: Progress,
 ) -> Result<(), String> {
@@ -414,18 +418,32 @@ fn download(
         dest.file_name().unwrap_or_default().to_string_lossy()
     ));
     let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if expected_len.is_some_and(|n| n > 0 && have >= n) {
+        // 前回、取り終えたところで止まっていた。続きを頼むと配布元に断られる（416）ので、そのまま確かめる
+        return finish_download(&part, dest, sha256, label);
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(60))
         .user_agent("OnseiMan")
         .build();
-    let mut req = agent.get(url);
-    if have > 0 {
-        req = req.set("Range", &format!("bytes={have}-"));
+    let request = |from: u64| {
+        let mut req = agent.get(url);
+        if from > 0 {
+            req = req.set("Range", &format!("bytes={from}-"));
+        }
+        req.call().map_err(Box::new)
+    };
+    let resp = match request(have) {
+        Err(e) if have > 0 && matches!(*e, ureq::Error::Status(416, _)) => {
+            // 続きが無いと言われた（取り終えた .part か、配布元のものと合わない）。消してはじめから取り直す
+            let _ = fs::remove_file(&part);
+            have = 0;
+            request(0)
+        }
+        r => r,
     }
-    let resp = req
-        .call()
-        .map_err(|e| format!("{label}: ダウンロードできませんでした（{e}）"))?;
+    .map_err(|e| format!("{label}: ダウンロードできませんでした（{e}）"))?;
     if have > 0 && resp.status() != 206 {
         have = 0; // 続きから取れない場所だった。はじめから
     }
@@ -454,13 +472,19 @@ fn download(
         progress(label, done, total);
     }
     drop(file);
-    if sha256_of(&part).map_err(io)? != sha256 {
-        let _ = fs::remove_file(&part);
+    finish_download(&part, dest, sha256, label)
+}
+
+/// 取り終えた `.part` の確認の値を確かめて、合えば dest に置く。合わなければ `.part` を消す（次ははじめから取る）
+fn finish_download(part: &Path, dest: &Path, sha256: &str, label: &str) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("{label}: {e}");
+    if sha256_of(part).map_err(io)? != sha256 {
+        let _ = fs::remove_file(part);
         return Err(format!(
             "{label}: ダウンロードしたものが正しいものと一致しませんでした"
         ));
     }
-    fs::rename(&part, dest).map_err(io)
+    fs::rename(part, dest).map_err(io)
 }
 
 /// zip を dest の中に開く。dest の外へ出る名前が入っていたら、何も書かずにやめる。
@@ -521,7 +545,14 @@ pub fn ensure_tool(root: &Path, progress: Progress) -> Result<bool, String> {
         let z = tmp.path().join(name);
         let url =
             format!("https://github.com/nyosegawa/speech.cpp/releases/download/v{VERSION}/{name}");
-        download(&url, &z, sha, "聞き取りの道具（speech.cpp）", progress)?;
+        download(
+            &url,
+            &z,
+            sha,
+            None,
+            "聞き取りの道具（speech.cpp）",
+            progress,
+        )?;
 
         let tools_parent = root.join("tools");
         fs::create_dir_all(&tools_parent).map_err(|e| e.to_string())?;
@@ -590,6 +621,7 @@ pub fn ensure_for(root: &Path, model: AsrModel, progress: Progress) -> Result<bo
             &url,
             &m,
             model.sha256(),
+            Some(model.bytes()),
             model.download_label(),
             progress,
         )?;
@@ -644,6 +676,171 @@ mod tests {
             assert!(!tmp.path().join("tools").join("evil.txt").exists());
             assert!(!tmp.path().join("tools").join("speech_evil").exists());
         }
+    }
+
+    /// 試験用の小さな配布元。`Range` に応じて続きを返す。`refuse_range` なら続きの頼みを 416 で断る。
+    /// 届いた `Range` の中身（無ければ None）を順に記録する
+    fn serve(
+        body: Vec<u8>,
+        refuse_range: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        use std::io::BufRead;
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cl = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                        range = Some(v.trim().to_string());
+                    }
+                }
+                seen_cl.lock().unwrap().push(range.clone());
+                let from = range
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("bytes="))
+                    .and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
+                let (head, data): (String, &[u8]) = match from {
+                    Some(f) if refuse_range || f >= body.len() => (
+                        format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0", body.len()),
+                        &[],
+                    ),
+                    Some(f) => (
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {f}-{}/{}\r\nContent-Length: {}",
+                            body.len() - 1,
+                            body.len(),
+                            body.len() - f
+                        ),
+                        &body[f..],
+                    ),
+                    None => (
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                        &body[..],
+                    ),
+                };
+                let _ = stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(data);
+            }
+        });
+        (url, seen)
+    }
+
+    fn sha_hex(data: &[u8]) -> String {
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn no_progress() -> impl FnMut(&str, u64, u64) {
+        |_: &str, _: u64, _: u64| {}
+    }
+
+    #[test]
+    fn download_resumes_from_part() {
+        let body: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, seen) = serve(body.clone(), false);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("m").join("model.gguf");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest.with_file_name("model.gguf.part"), &body[..4000]).unwrap();
+        let mut p = no_progress();
+        download(
+            &url,
+            &dest,
+            &sha_hex(&body),
+            Some(body.len() as u64),
+            "試験",
+            &mut p,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert!(!dest.with_file_name("model.gguf.part").exists());
+        assert_eq!(*seen.lock().unwrap(), vec![Some("bytes=4000-".to_string())]);
+    }
+
+    #[test]
+    fn finished_part_is_checked_without_asking_again() {
+        // 取り終えた .part が残っていたら、通信せずに確かめて置く（続きを頼むと 416 で止まっていた）
+        let body = b"finished model".to_vec();
+        let (url, seen) = serve(body.clone(), false);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.gguf");
+        fs::write(tmp.path().join("model.gguf.part"), &body).unwrap();
+        let mut p = no_progress();
+        download(
+            &url,
+            &dest,
+            &sha_hex(&body),
+            Some(body.len() as u64),
+            "試験",
+            &mut p,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert!(seen.lock().unwrap().is_empty(), "通信しない");
+    }
+
+    #[test]
+    fn range_refused_with_416_starts_over() {
+        // 大きさが分からないものでも、416 が返ったら .part を消して、はじめから取り直す
+        let body = b"tool zip body".to_vec();
+        for refuse in [false, true] {
+            let (url, seen) = serve(body.clone(), refuse);
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("tool.zip");
+            // refuse=false のときは、取り終えた .part（続きが無いので 416）
+            let stale: &[u8] = if refuse { b"tool" } else { &body };
+            fs::write(tmp.path().join("tool.zip.part"), stale).unwrap();
+            let mut p = no_progress();
+            download(&url, &dest, &sha_hex(&body), None, "試験", &mut p).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), body);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert!(seen[0].is_some() && seen[1].is_none(), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_hash_removes_part_and_next_try_starts_over() {
+        let body = b"tampered body".to_vec();
+        let (url, seen) = serve(body.clone(), false);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.gguf");
+        let part = tmp.path().join("model.gguf.part");
+        let wrong = sha_hex(b"something else");
+        let mut p = no_progress();
+        let err =
+            download(&url, &dest, &wrong, Some(body.len() as u64), "試験", &mut p).unwrap_err();
+        assert!(err.contains("一致しませんでした"), "{err}");
+        assert!(!part.exists() && !dest.exists());
+        // 取り終えた大きさの .part が合わなかったときも消す（次ははじめから取る）
+        fs::write(&part, &body).unwrap();
+        assert!(download(&url, &dest, &wrong, Some(body.len() as u64), "試験", &mut p).is_err());
+        assert!(!part.exists());
+        download(
+            &url,
+            &dest,
+            &sha_hex(&body),
+            Some(body.len() as u64),
+            "試験",
+            &mut p,
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![None, None]);
     }
 
     #[test]

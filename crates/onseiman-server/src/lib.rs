@@ -187,6 +187,8 @@ pub struct Limits {
     pub max_dict_files: usize,
     pub max_refine_chars: usize,
     pub max_concurrent_refine: usize,
+    /// 音声の送信を受け取り終えるまでの上限。送る側が途中で眠る・止まると、待ち枠が埋まったままになるのを防ぐ
+    pub body_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -201,6 +203,7 @@ impl Default for Limits {
             max_dict_files: 50,
             max_refine_chars: 5000,
             max_concurrent_refine: 2,
+            body_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -702,88 +705,38 @@ fn recognize(
     )
 }
 
-async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
-    // 大きな音声データを RAM に読み込む前にキュー上限と実行枠を確保し、未認証クライアントの OOM DoS を防ぐ
+/// `/transcribe` の送信から取り出したもの
+struct TranscribeForm {
+    audio: Option<Bytes>,
+    hotwords: String,
+    keywords: String,
+    keywords_alpha: Option<f32>,
+    transcript_mode: Option<TranscriptMode>,
+}
+
+async fn transcribe(State(st): State<Shared>, form: Multipart) -> Response {
+    // 大きな音声データを RAM に読み込む前に待ち枠を確保し、未認証クライアントの OOM DoS を防ぐ
     let Ok(queue_permit) = st.transcribe_queue.clone().try_acquire_owned() else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
     };
-    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
-    };
-    let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
-    let mut keywords_alpha: Option<f32> = None;
-    let mut transcript_mode: Option<TranscriptMode> = None;
-    let (
-        mut seen_audio,
-        mut seen_hotwords,
-        mut seen_keywords,
-        mut seen_alpha,
-        mut seen_transcript_mode,
-    ) = (false, false, false, false, false);
-    loop {
-        let field = match form.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => return fail(e.status(), "Invalid form"),
-        };
-        let name = field.name().unwrap_or("").to_string();
-        // language と itn は、前の版のアプリが送ってくる（Haas-ja は日本語専用なので使わない）
-        let data = match field.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                return fail(
-                    e.status(),
-                    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                        "Request too large"
-                    } else {
-                        "Invalid form"
-                    },
-                )
-            }
-        };
-        match name.as_str() {
-            "audio" => {
-                if seen_audio {
-                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
-                }
-                seen_audio = true;
-                audio = Some(data);
-            }
-            "hotwords" => {
-                if seen_hotwords {
-                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
-                }
-                seen_hotwords = true;
-                hotwords = String::from_utf8_lossy(&data).into_owned();
-            }
-            "keywords" => {
-                if seen_keywords {
-                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
-                }
-                seen_keywords = true;
-                keywords = String::from_utf8_lossy(&data).into_owned();
-            }
-            "keywords_alpha" => {
-                if seen_alpha {
-                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
-                }
-                seen_alpha = true;
-                if let Ok(v) = String::from_utf8_lossy(&data).trim().parse::<f32>() {
-                    if v.is_finite() && (0.05..=5.0).contains(&v) {
-                        keywords_alpha = Some(v);
-                    }
-                }
-            }
-            "transcript_mode" => {
-                if seen_transcript_mode {
-                    return fail(StatusCode::BAD_REQUEST, "Duplicate form field");
-                }
-                seen_transcript_mode = true;
-                transcript_mode = TranscriptMode::parse(&String::from_utf8_lossy(&data));
-            }
-            _ => {}
+    // 受け取りには時間の上限を付ける（送る側が途中でスリープしても、枠が埋まったままにならない）。
+    // 実行枠は受け取り終えてから取る（遅い送信が、ほかの人の聞き取りを止めない）
+    let received = tokio::time::timeout(st.cfg.limits.body_timeout, read_transcribe_form(form));
+    let parsed = match received.await {
+        Ok(Ok(f)) => f,
+        Ok(Err((status, detail))) => return fail(status, detail),
+        Err(_) => {
+            log!("音声の受け取りが時間内に終わらなかったため打ち切りました");
+            return fail(StatusCode::REQUEST_TIMEOUT, "Upload took too long");
         }
-    }
+    };
+    let TranscribeForm {
+        audio,
+        mut hotwords,
+        keywords,
+        keywords_alpha,
+        transcript_mode,
+    } = parsed;
     let Some(audio) = audio.filter(|a| !a.is_empty()) else {
         return fail(StatusCode::BAD_REQUEST, "Empty audio file");
     };
@@ -795,6 +748,9 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
         hotwords = hotwords.chars().take(limits.max_hotwords_chars).collect();
     }
     let readings = parse_readings(&keywords, limits.max_hotwords_chars);
+    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
+    };
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _queue = queue_permit;
@@ -814,6 +770,91 @@ async fn transcribe(State(st): State<Shared>, mut form: Multipart) -> Response {
         Ok(Err((status, detail))) => fail(status, detail),
         Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "Recognition failed"),
     }
+}
+
+/// 送信（multipart）を最後まで受け取って、項目ごとに分ける。おかしな送信なら、返す番号と理由を Err にする
+async fn read_transcribe_form(mut form: Multipart) -> Result<TranscribeForm, Failure> {
+    let (mut audio, mut hotwords, mut keywords) = (None::<Bytes>, String::new(), String::new());
+    let mut keywords_alpha: Option<f32> = None;
+    let mut transcript_mode: Option<TranscriptMode> = None;
+    let (
+        mut seen_audio,
+        mut seen_hotwords,
+        mut seen_keywords,
+        mut seen_alpha,
+        mut seen_transcript_mode,
+    ) = (false, false, false, false, false);
+    loop {
+        let field = match form.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return Err((e.status(), "Invalid form")),
+        };
+        let name = field.name().unwrap_or("").to_string();
+        // language と itn は、前の版のアプリが送ってくる（Haas-ja は日本語専用なので使わない）
+        let data = match field.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                return Err((
+                    e.status(),
+                    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        "Request too large"
+                    } else {
+                        "Invalid form"
+                    },
+                ))
+            }
+        };
+        match name.as_str() {
+            "audio" => {
+                if seen_audio {
+                    return Err((StatusCode::BAD_REQUEST, "Duplicate form field"));
+                }
+                seen_audio = true;
+                audio = Some(data);
+            }
+            "hotwords" => {
+                if seen_hotwords {
+                    return Err((StatusCode::BAD_REQUEST, "Duplicate form field"));
+                }
+                seen_hotwords = true;
+                hotwords = String::from_utf8_lossy(&data).into_owned();
+            }
+            "keywords" => {
+                if seen_keywords {
+                    return Err((StatusCode::BAD_REQUEST, "Duplicate form field"));
+                }
+                seen_keywords = true;
+                keywords = String::from_utf8_lossy(&data).into_owned();
+            }
+            "keywords_alpha" => {
+                if seen_alpha {
+                    return Err((StatusCode::BAD_REQUEST, "Duplicate form field"));
+                }
+                seen_alpha = true;
+                if let Ok(v) = String::from_utf8_lossy(&data).trim().parse::<f32>() {
+                    if v.is_finite() && (0.05..=5.0).contains(&v) {
+                        keywords_alpha = Some(v);
+                    }
+                }
+            }
+            "transcript_mode" => {
+                if seen_transcript_mode {
+                    return Err((StatusCode::BAD_REQUEST, "Duplicate form field"));
+                }
+                seen_transcript_mode = true;
+                transcript_mode = TranscriptMode::parse(&String::from_utf8_lossy(&data));
+            }
+            _ => {}
+        }
+    }
+    Ok(TranscribeForm {
+        audio,
+        hotwords,
+        keywords,
+        keywords_alpha,
+        transcript_mode,
+    })
 }
 
 // ---- 辞書を預かる（各パソコンの OnseiMan が、ここを通して辞書を合わせる） ----

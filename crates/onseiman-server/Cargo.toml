@@ -11,7 +11,8 @@ onseiman-core = { path = "../onseiman-core" }
 onseiman-speech = { path = "../onseiman-speech" }
 serde_json = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "multipart", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }
+socket2 = "0.6"
 tempfile = "3"
 gethostname = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

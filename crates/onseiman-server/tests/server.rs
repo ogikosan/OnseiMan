@@ -698,6 +698,47 @@ fn model_can_be_switched_and_cohere_sends_transcript_mode_without_keywords() {
 }
 
 #[test]
+fn stalled_upload_times_out_and_frees_the_slots() {
+    // 送信の途中で相手が止まっても（スリープなど）、時間で打ち切って 408 を返し、受付の枠を戻す
+    let limits = Limits {
+        max_concurrent_transcribe: 1, // 待ち枠は 2
+        body_timeout: Duration::from_millis(800),
+        ..Limits::default()
+    };
+    let s = Arc::new(start_with(&[], limits));
+    let audio = wav(1.0);
+    let stalled = |addr: SocketAddr| {
+        std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            // 長さは 10 万バイトと言って、頭だけ送って止まる
+            let head = "--b\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF";
+            let req = format!(
+                "POST /transcribe HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 100000\r\n\r\n{head}"
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp)
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0)
+        })
+    };
+    let stuck: Vec<_> = (0..2).map(|_| stalled(s.addr)).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    // 止まった送信が待ち枠を全部使っている間は、混んでいると断る
+    assert_eq!(s.post_audio(&audio, &[]).0, 503);
+    for h in stuck {
+        assert_eq!(h.join().unwrap(), 408);
+    }
+    // 打ち切ったあとは枠が戻り、ふつうに聞き取れる
+    let (status, body) = s.post_audio(&audio, &[]);
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
 fn transcribe_rejects_excess_concurrent_requests_with_503() {
     let limits = Limits {
         max_concurrent_transcribe: 1,

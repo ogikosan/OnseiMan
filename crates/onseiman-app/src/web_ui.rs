@@ -29,7 +29,7 @@ use onseiman_core::history::HistoryStore;
 use onseiman_core::http_util::read_json_limited;
 use onseiman_core::learner::{CandidateStore, LearningCandidate};
 use onseiman_core::llm_refine::{LlmRefiner, TEST_TEXT};
-use onseiman_platform::binding::parse_binding;
+use onseiman_platform::binding::{parse_binding, Binding};
 use onseiman_platform::clipboard;
 use onseiman_platform::hotkey::{GlobalHotkey, HotkeyConfig};
 use onseiman_platform::paste::{capture_paste_target, paste_text, send_undo_shortcut};
@@ -277,6 +277,8 @@ pub struct AppContext {
     health_check_in_flight: Arc<AtomicBool>,
     bootstrap_codes: Mutex<HashMap<String, std::time::Instant>>,
     pub just_updated_from: Mutex<Option<String>>,
+    /// 録音キーの見張りを始められなかったときの理由（空なら問題なし）
+    pub hotkey_start_error: Mutex<String>,
 }
 
 impl AppContext {
@@ -319,6 +321,7 @@ impl AppContext {
             health_check_in_flight: Arc::new(AtomicBool::new(false)),
             bootstrap_codes: Mutex::new(HashMap::new()),
             just_updated_from: Mutex::new(None),
+            hotkey_start_error: Mutex::new(String::new()),
         }
     }
 
@@ -730,6 +733,14 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
+    let hotkey_warning = {
+        let start_error = ctx
+            .hotkey_start_error
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        hotkey_warning_text(&cfg.hotkey, &start_error)
+    };
 
     if params.header_only == Some(1) {
         let history_rev = ctx.history.lock().unwrap().revision();
@@ -756,6 +767,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
                 "last_ai_preview": last_ai_preview,
                 "update": update,
                 "just_updated_from": just_updated_from,
+                "hotkey_warning": hotkey_warning,
                 "version": env!("CARGO_PKG_VERSION"),
                 "ui_theme": cfg.ui_theme,
                 "server_outdated": [],
@@ -857,6 +869,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
     obj.insert("last_ai_preview".into(), json!(last_ai_preview));
     obj.insert("update".into(), update);
     obj.insert("just_updated_from".into(), json!(just_updated_from));
+    obj.insert("hotkey_warning".into(), json!(hotkey_warning));
     obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     obj.insert("ui_theme".into(), json!(cfg.ui_theme));
     obj.insert("server_outdated".into(), json!([]));
@@ -2507,6 +2520,36 @@ pub fn retranscribe_latest(ctx: &Arc<AppContext>) -> Result<String, String> {
     retranscribe_audio_file(ctx, &name)
 }
 
+/// config.json の録音キー名が読めないときに使うキー（右 Alt）
+pub const DEFAULT_HOTKEY: &str = "ralt";
+
+/// config.json の録音キー名を読む。読めなければ既定のキー（右 Alt）と、ログに残す説明を返す
+pub fn primary_binding_or_default(raw: &str) -> (Binding, Option<String>) {
+    match parse_binding(raw) {
+        Ok(b) => (b, None),
+        Err(e) => (
+            parse_binding(DEFAULT_HOTKEY).expect("既定の録音キーは必ず読める"),
+            Some(format!(
+                "録音キー「{raw}」を読み取れないため、右 Alt キー（{DEFAULT_HOTKEY}）で起動しました: {e}"
+            )),
+        ),
+    }
+}
+
+/// 録音キーについてメイン画面で知らせる文。問題がなければ空
+pub fn hotkey_warning_text(hotkey: &str, start_error: &str) -> String {
+    if !start_error.trim().is_empty() {
+        return "録音キーの見張りを始められなかったため、録音キーが効きません。OnseiMan を終了して、もう一度起動してください。".into();
+    }
+    if parse_binding(hotkey).is_err() {
+        return format!(
+            "設定の録音キー「{}」を読み取れないため、右 Alt キーで録音します。設定の「基本」で録音キーを選び直してください。",
+            hotkey.trim()
+        );
+    }
+    String::new()
+}
+
 pub fn sync_hotkey_from_config(cfg: &ClientConfig) {
     if let Ok(primary) = parse_binding(&cfg.hotkey) {
         let extra = if cfg.hotkey_extra.trim().is_empty() {
@@ -3856,5 +3899,71 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("public, max-age=86400")
         );
+    }
+
+    #[test]
+    fn unreadable_hotkey_falls_back_to_ralt_with_message() {
+        let (b, msg) = primary_binding_or_default("f9");
+        assert_eq!(b, parse_binding("f9").unwrap());
+        assert!(msg.is_none());
+        let (b, msg) = primary_binding_or_default("ふしぎなキー");
+        assert_eq!(b, parse_binding("ralt").unwrap());
+        assert!(msg.unwrap().contains("ふしぎなキー"));
+    }
+
+    #[test]
+    fn hotkey_warning_tells_about_bad_key_name_or_start_failure() {
+        assert_eq!(hotkey_warning_text("ralt", ""), "");
+        let w = hotkey_warning_text("ふしぎなキー", "");
+        assert!(w.contains("ふしぎなキー") && w.contains("右 Alt"), "{w}");
+        // 見張りを始められなかったことのほうを先に知らせる
+        let w = hotkey_warning_text("ふしぎなキー", "エラー番号 5");
+        assert!(w.contains("起動してください"), "{w}");
+        assert!(
+            !w.contains("エラー番号"),
+            "専門的な中身は画面に出さない: {w}"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_includes_hotkey_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(uri)
+                            .header(header::HOST, "127.0.0.1:18765")
+                            .header(AUTH_TOKEN_HEADER, &token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let v: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                v
+            }
+        };
+        let before = get("/api/state?header_only=1").await;
+        assert_eq!(before["hotkey_warning"], json!(""));
+        *ctx.hotkey_start_error.lock().unwrap() = "エラー番号 5".into();
+        for uri in ["/api/state?header_only=1", "/api/state"] {
+            let st = get(uri).await;
+            let w = st["hotkey_warning"].as_str().unwrap();
+            assert!(w.contains("録音キーが効きません"), "{uri}: {w}");
+        }
     }
 }

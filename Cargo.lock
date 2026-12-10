@@ -1105,6 +1105,7 @@ dependencies = [
  "onseiman-core",
  "onseiman-speech",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "ureq",

@@ -916,6 +916,17 @@
     const names = list.map((s) => `${s.name}（${s.version}）`).join("、");
     $("#sob-title").textContent = `サーバーが古い版です: ${names}`;
   }
+  // 録音キーが読めない・見張りを始められなかったときの知らせ（直るまで出し続ける）
+  function renderHotkeyWarning(text) {
+    const box = $("#hotkey-warn-banner");
+    if (!box) return;
+    const msg = String(text || "");
+    box.hidden = !msg;
+    if (!msg) return;
+    $("#hkw-text").textContent = msg;
+    // キー名の問題なら設定で選び直せる。見張りを始められないときは起動し直すしかないので、ボタンは出さない
+    $("#btn-hotkey-warn-open").hidden = !msg.includes("選び直して");
+  }
   $("#btn-server-old-later").addEventListener("click", () => {
     try { sessionStorage.setItem("onseiman.serverOldLater", $("#server-old-banner").dataset.key || ""); } catch {}
     $("#server-old-banner").hidden = true;
@@ -1075,6 +1086,7 @@
     renderJustUpdated(st.just_updated_from, st.version);
     renderUpdate(st.update);
     renderServerOutdated(st.server_outdated);
+    renderHotkeyWarning(st.hotkey_warning);
     renderVersionCard(st);
     // 右上の版のボタン: 新しい版があれば色を変えて知らせる
     const pill = $("#ver-btn");

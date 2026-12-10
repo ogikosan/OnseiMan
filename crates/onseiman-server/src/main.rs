@@ -351,6 +351,11 @@ fn main() {
         axum::serve(
             listener.tap_io(|s| {
                 let _ = s.set_nodelay(true);
+                // 相手が眠った・線が切れたつながりを、OS に見つけてもらう（受け取り途中で止まったままにしない）
+                let keepalive = socket2::TcpKeepalive::new()
+                    .with_time(std::time::Duration::from_secs(30))
+                    .with_interval(std::time::Duration::from_secs(10));
+                let _ = socket2::SockRef::from(&*s).set_tcp_keepalive(&keepalive);
             }),
             router,
         )

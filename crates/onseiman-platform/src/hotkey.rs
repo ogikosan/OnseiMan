@@ -126,6 +126,28 @@ impl BindingTracker {
     }
 }
 
+/// フックを張り直す間隔（Windows が知らせずにフックを外すことがあるため、定期的に付け直す）
+const REHOOK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// 1 秒ごとの見回りがこれ以上空いたら、スリープ復帰か見張りの係の詰まりとみなして張り直す
+const TICK_GAP_LIMIT: Duration = Duration::from_secs(3);
+
+/// フックを張り直すべきかを決める。
+/// - `tick_gap`: 前の見回りからの経過（スリープ復帰・詰まりで大きくなる）
+/// - `since_rehook`: 前に張ってからの経過
+/// - `hook_missing`: いまフックが張れていない（前の張り直しに失敗した）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rehook_due(tick_gap: Duration, since_rehook: Duration, hook_missing: bool) -> bool {
+    hook_missing || tick_gap >= TICK_GAP_LIMIT || since_rehook >= REHOOK_INTERVAL
+}
+
+/// 見張りの係から「フックを張れたか」の知らせを待つ。張れなかった・係が止まったときは Err
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wait_hook_ready(rx: std::sync::mpsc::Receiver<Result<u32, String>>) -> Result<u32, String> {
+    rx.recv().map_err(|_| {
+        "録音キーの見張りを始められませんでした（見張りの係が止まりました）".to_string()
+    })?
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -135,7 +157,7 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PostThreadMessageW, SetTimer,
@@ -145,6 +167,7 @@ mod imp {
     };
 
     const WM_SYNC_MOUSE_HOOK: u32 = WM_APP + 1;
+    const WM_REHOOK: u32 = WM_APP + 2;
     static HOOK_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
     static WATCHED_VKS: [AtomicU64; 4] = [
         AtomicU64::new(0),
@@ -206,6 +229,30 @@ mod imp {
 
     pub fn heartbeat() -> &'static AtomicU64 {
         &HOOK_HEARTBEAT
+    }
+
+    /// フックの張り直しを見張りの係に頼む（詰まりを見つけたときなど。Windows に外されている恐れがある）
+    pub fn request_rehook() {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_REHOOK, 0, 0);
+            }
+        }
+    }
+
+    /// キーボードのフック（とマウスのフック）を、同じ係の上で外して付け直す。キーボードが張れたら true
+    unsafe fn reinstall_hooks(kbd: &mut HHOOK, mouse: &mut HHOOK) -> bool {
+        if !kbd.is_null() {
+            UnhookWindowsHookEx(*kbd);
+        }
+        *kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), ptr::null_mut(), 0);
+        if !mouse.is_null() {
+            UnhookWindowsHookEx(*mouse);
+            // 張れなければ空のままにして、次の見回り（sync_mouse）で付け直す
+            *mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0);
+        }
+        !kbd.is_null()
     }
 
     use crate::binding::{format_vk_name, is_disallowed_capture_vk, MouseButton};
@@ -340,17 +387,21 @@ mod imp {
                 tx,
                 capture: None,
             });
-            let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
             let join = thread::spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
-                HOOK_THREAD_ID.store(tid, Ordering::Release);
-                let _ = tid_tx.send(tid);
-                let kbd_hook =
+                let mut kbd_hook =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), ptr::null_mut(), 0);
                 if kbd_hook.is_null() {
-                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                    let code = GetLastError();
+                    let _ = ready_tx.send(Err(format!(
+                        "録音キーの見張りを始められませんでした（Windows のエラー番号 {code}）"
+                    )));
                     return;
                 }
+                // フックが張れてから、成功を知らせる
+                HOOK_THREAD_ID.store(tid, Ordering::Release);
+                let _ = ready_tx.send(Ok(tid));
                 let mut mouse_hook: HHOOK = ptr::null_mut();
                 let sync_mouse = |mh: &mut HHOOK| {
                     let want = NEEDS_MOUSE_HOOK.load(Ordering::Acquire)
@@ -365,20 +416,39 @@ mod imp {
                 sync_mouse(&mut mouse_hook);
                 HOOK_HEARTBEAT.store(crate::watchdog::now_ms(), Ordering::Relaxed);
                 let timer_id = SetTimer(ptr::null_mut(), 0, 1000, None);
+                // スリープ中に Instant が進まない場合に備え、壁の時計の飛びも見る
+                let mut last_tick = (Instant::now(), std::time::SystemTime::now());
+                let mut last_rehook = Instant::now();
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     HOOK_HEARTBEAT.store(crate::watchdog::now_ms(), Ordering::Relaxed);
-                    if msg.message == WM_TIMER && CAPTURE_ACTIVE.load(Ordering::Relaxed) {
-                        if let Some(lock) = STATE.get() {
-                            if let Ok(mut g) = lock.try_lock() {
-                                if let Some(st) = g.as_mut() {
-                                    if st
-                                        .capture
-                                        .as_ref()
-                                        .is_some_and(|(t, _)| t.elapsed() > CAPTURE_TIMEOUT)
-                                    {
-                                        st.capture = None;
-                                        CAPTURE_ACTIVE.store(false, Ordering::Release);
+                    if msg.message == WM_TIMER {
+                        let now = (Instant::now(), std::time::SystemTime::now());
+                        let gap = now
+                            .0
+                            .saturating_duration_since(last_tick.0)
+                            .max(now.1.duration_since(last_tick.1).unwrap_or_default());
+                        last_tick = now;
+                        if rehook_due(
+                            gap,
+                            now.0.saturating_duration_since(last_rehook),
+                            kbd_hook.is_null(),
+                        ) {
+                            reinstall_hooks(&mut kbd_hook, &mut mouse_hook);
+                            last_rehook = now.0;
+                        }
+                        if CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+                            if let Some(lock) = STATE.get() {
+                                if let Ok(mut g) = lock.try_lock() {
+                                    if let Some(st) = g.as_mut() {
+                                        if st
+                                            .capture
+                                            .as_ref()
+                                            .is_some_and(|(t, _)| t.elapsed() > CAPTURE_TIMEOUT)
+                                        {
+                                            st.capture = None;
+                                            CAPTURE_ACTIVE.store(false, Ordering::Release);
+                                        }
                                     }
                                 }
                             }
@@ -386,6 +456,9 @@ mod imp {
                         sync_mouse(&mut mouse_hook);
                     } else if msg.message == WM_SYNC_MOUSE_HOOK {
                         sync_mouse(&mut mouse_hook);
+                    } else if msg.message == WM_REHOOK {
+                        reinstall_hooks(&mut kbd_hook, &mut mouse_hook);
+                        last_rehook = Instant::now();
                     }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -395,14 +468,23 @@ mod imp {
                 }
                 HOOK_HEARTBEAT.store(0, Ordering::Relaxed);
                 HOOK_THREAD_ID.store(0, Ordering::Release);
-                UnhookWindowsHookEx(kbd_hook);
+                if !kbd_hook.is_null() {
+                    UnhookWindowsHookEx(kbd_hook);
+                }
                 if !mouse_hook.is_null() {
                     UnhookWindowsHookEx(mouse_hook);
                 }
             });
-            let thread_id = tid_rx
-                .recv()
-                .map_err(|_| "フックスレッドの起動に失敗しました".to_string())?;
+            let thread_id = match wait_hook_ready(ready_rx) {
+                Ok(tid) => tid,
+                Err(e) => {
+                    let _ = join.join();
+                    if let Ok(mut g) = lock.lock() {
+                        *g = None;
+                    }
+                    return Err(e);
+                }
+            };
             Ok(Self {
                 thread_id,
                 join: Some(join),
@@ -467,6 +549,9 @@ mod imp {
     pub fn heartbeat() -> &'static AtomicU64 {
         &HOOK_HEARTBEAT
     }
+
+    /// Mac ではフックの張り直しは要らない（何もしない）
+    pub fn request_rehook() {}
 
     type CGEventTapProxy = *mut c_void;
     type CGEventRef = *mut c_void;
@@ -723,6 +808,8 @@ mod imp {
         &HOOK_HEARTBEAT
     }
 
+    pub fn request_rehook() {}
+
     pub struct GlobalHotkey;
 
     impl GlobalHotkey {
@@ -734,7 +821,7 @@ mod imp {
     }
 }
 
-pub use imp::{heartbeat, GlobalHotkey};
+pub use imp::{heartbeat, request_rehook, GlobalHotkey};
 
 #[cfg(test)]
 mod tests {
@@ -749,6 +836,39 @@ mod tests {
             cancel: Some(Binding::Key(0x1B)),
             suppress: true,
         }
+    }
+
+    #[test]
+    fn rehook_happens_periodically_after_sleep_or_when_missing() {
+        let tick = Duration::from_secs(1);
+        // ふだんの見回りでは張り直さない
+        assert!(!rehook_due(tick, Duration::from_secs(60), false));
+        // 数分たったら張り直す
+        assert!(rehook_due(tick, REHOOK_INTERVAL, false));
+        // スリープ復帰・詰まり（見回りが大きく空いた）なら、すぐ張り直す
+        assert!(rehook_due(
+            Duration::from_secs(600),
+            Duration::from_secs(10),
+            false
+        ));
+        assert!(rehook_due(TICK_GAP_LIMIT, Duration::ZERO, false));
+        // 前の張り直しに失敗して張れていないなら、毎回試す
+        assert!(rehook_due(tick, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn hook_start_failure_is_reported_to_start() {
+        // 張れなかった知らせは、そのまま start の失敗になる
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("張れませんでした".to_string())).unwrap();
+        assert_eq!(wait_hook_ready(rx), Err("張れませんでした".to_string()));
+        // 知らせずに係が終わっても、成功扱いにしない
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+        drop(tx);
+        assert!(wait_hook_ready(rx).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(42)).unwrap();
+        assert_eq!(wait_hook_ready(rx), Ok(42));
     }
 
     #[test]

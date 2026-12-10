@@ -101,9 +101,9 @@ use onseiman_app::chatgpt_auth;
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::web_ui::{
-    open_browser, open_or_focus_browser, refresh_latest_update, retranscribe_latest,
-    revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste, AppContext,
-    LastPasteRecord,
+    open_browser, open_or_focus_browser, primary_binding_or_default, refresh_latest_update,
+    retranscribe_latest, revert_last_ai_paste, router, sync_hotkey_from_config, undo_last_paste,
+    AppContext, LastPasteRecord,
 };
 
 struct Args {
@@ -671,7 +671,11 @@ fn start_hotkey_loop(
     overlay_gen: Arc<AtomicU64>,
 ) -> Option<GlobalHotkey> {
     let cfg = ctx.config.lock().unwrap().clone();
-    let primary = parse_binding(&cfg.hotkey).ok()?;
+    // キー名が読めなくても録音できないままにせず、右 Alt で始める（画面の知らせは get_state が出す）
+    let (primary, bad_key) = primary_binding_or_default(&cfg.hotkey);
+    if let Some(msg) = bad_key {
+        append_log(&ctx.root_dir, &msg);
+    }
     let extra = if cfg.hotkey_extra.trim().is_empty() {
         None
     } else {
@@ -702,7 +706,14 @@ fn start_hotkey_loop(
     ) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("ホットキー監視を開始できませんでした: {e}");
+            // リリース版では eprintln! が見えないので、ログと画面（get_state の hotkey_warning）で知らせる
+            append_log(
+                &ctx.root_dir,
+                &format!("ホットキー監視を開始できませんでした: {e}"),
+            );
+            if let Ok(mut g) = ctx.hotkey_start_error.lock() {
+                *g = e;
+            }
             return None;
         }
     };

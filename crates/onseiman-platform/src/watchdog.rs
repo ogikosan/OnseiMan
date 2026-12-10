@@ -66,7 +66,7 @@ pub struct HookWatchdog {
 }
 
 impl HookWatchdog {
-    /// フックの心拍（`heartbeat`）を監視し、2.5 秒以上応答が止まったら修飾キー解放＋コールバックを呼ぶ。
+    /// フックの心拍（`heartbeat`）を監視し、2.5 秒以上応答が止まったら修飾キー解放＋フックの張り直し依頼＋コールバックを呼ぶ。
     pub fn start<F>(heartbeat: &'static AtomicU64, on_stall: F) -> Self
     where
         F: Fn(u64) + Send + 'static,
@@ -108,6 +108,9 @@ impl HookWatchdog {
                 let stale = now_ms().saturating_sub(beat);
                 if stale > STALE_LIMIT_MS {
                     release_stuck_modifiers();
+                    // 詰まっている間に Windows がフックを外していることがあるので、張り直しを頼む
+                    // （見張りの係が動き出したところで張り直される）
+                    crate::hotkey::request_rehook();
                     on_stall(stale);
                     // 連続発火を防ぐため次の猶予を入れる
                     grace_until = Instant::now() + Duration::from_secs(5);
