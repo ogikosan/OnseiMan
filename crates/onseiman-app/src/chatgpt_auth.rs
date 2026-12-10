@@ -15,10 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use onseiman_core::http_util::read_json_limited;
-use onseiman_core::llm_refine::{
-    strip_transcript_tags, wrap_transcript, LlmResult, REFINE_CORRECT_SYSTEM_PROMPT,
-    REFINE_SYSTEM_PROMPT,
-};
+use onseiman_core::llm_refine::{build_refine_messages, strip_transcript_tags, LlmResult};
 use onseiman_platform::secret_store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -343,6 +340,7 @@ pub fn refine_dictation(root: &Path, model: &str, spoken_text: &str) -> Result<L
         spoken_text,
         "restructure",
         "",
+        None,
         DEFAULT_REFINE_TIMEOUT_SEC,
     )
 }
@@ -374,31 +372,26 @@ pub fn refine_dictation_with_context(
         spoken_text,
         "restructure",
         extra_instructions,
+        None,
         DEFAULT_REFINE_TIMEOUT_SEC,
     )
 }
 
 /// 整形モード（`"correct"` = 部分修正 / `"restructure"` = 読みやすく整理）を指定して Responses API を呼び出す。
 /// `timeout_sec` は送り直しも含めた全体の待ち時間（設定の `llm_timeout_sec`）。
+/// `left_context`（カーソルの前の文章）は利用者メッセージ側の `<context>` に入れる。
+#[allow(clippy::too_many_arguments)]
 pub fn refine_dictation_with_mode(
     root: &Path,
     model: &str,
     spoken_text: &str,
     mode: &str,
     extra_instructions: &str,
+    left_context: Option<&str>,
     timeout_sec: f64,
 ) -> Result<LlmResult, String> {
-    let base_prompt = if mode == "correct" {
-        REFINE_CORRECT_SYSTEM_PROMPT
-    } else {
-        REFINE_SYSTEM_PROMPT
-    };
-    let instructions = if extra_instructions.trim().is_empty() {
-        base_prompt.to_string()
-    } else {
-        format!("{base_prompt}\n{extra_instructions}")
-    };
-    let wrapped_input = wrap_transcript(spoken_text);
+    let (instructions, wrapped_input) =
+        build_refine_messages(spoken_text, mode, extra_instructions, left_context);
     let timeout = Duration::from_secs_f64(timeout_sec.clamp(MIN_ATTEMPT_SEC, 600.0));
     let mut res = call_responses_sse(root, model, &instructions, &wrapped_input, timeout)?;
     res.text = strip_transcript_tags(&res.text);

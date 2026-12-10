@@ -23,9 +23,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use onseiman_core::audio::{decode_wav, AudioError};
 use onseiman_core::dict_format::{clean_data, valid_name};
-use onseiman_core::llm_refine::{
-    build_left_context_instruction, guard_llm_output, LlmGuardOptions, LlmRefiner,
-};
+use onseiman_core::llm_refine::{guard_llm_output, LlmGuardOptions, LlmRefiner};
 use onseiman_core::segmenter::{
     join_segments, split_on_pauses_tagged, AudioSegment, CutKind, SegmentOptions,
 };
@@ -1072,11 +1070,8 @@ fn extract_clean_terms(val: Option<&Value>, max_items: usize) -> Vec<String> {
     terms
 }
 
-fn build_refine_extra(
-    hints_val: Option<&Value>,
-    chat_mode: bool,
-    left_context: Option<&str>,
-) -> String {
+/// システム指示に足す辞書のヒントなど。カーソルの前の文章は利用者メッセージ側の `<context>` で渡す。
+fn build_refine_extra(hints_val: Option<&Value>, chat_mode: bool) -> String {
     let mut parts = Vec::new();
     let terms = extract_clean_terms(hints_val, 60);
     if !terms.is_empty() {
@@ -1084,9 +1079,6 @@ fn build_refine_extra(
             "以下の用語・固有名詞は、文脈に合う場合この表記を優先してください: {}",
             terms.join("、")
         ));
-    }
-    if let Some(ctx_line) = left_context.and_then(build_left_context_instruction) {
-        parts.push(ctx_line);
     }
     if chat_mode {
         parts.push("チャットアプリ向けの自然な短文にし、文末の「。」は省いてください。".into());
@@ -1155,7 +1147,7 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let protected_terms = extract_clean_terms(obj.get("protected_terms"), 40);
-    let extra = build_refine_extra(obj.get("hints"), chat_mode, left_context.as_deref());
+    let extra = build_refine_extra(obj.get("hints"), chat_mode);
 
     let Ok(slot) = st.refine_slots.clone().acquire_owned().await else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
@@ -1165,7 +1157,8 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
         let _slot = slot;
         let refiner = LlmRefiner::new("ollama", &ai.model, "", &ai.base_url, ai.timeout_sec)?
             .with_keep_alive(&ai.keep_alive);
-        let res = refiner.refine_dictation_with_mode(&text, &mode, &extra)?;
+        let res =
+            refiner.refine_dictation_with_mode(&text, &mode, &extra, left_context.as_deref())?;
         let guard_opts = LlmGuardOptions {
             mode: &mode,
             left_context: left_context.as_deref(),

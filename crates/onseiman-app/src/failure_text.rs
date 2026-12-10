@@ -3,6 +3,18 @@
 /// AI で整えるのに失敗したときの技術的なエラー文を、短い理由に言い換える。
 pub fn ai_failure_reason(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
+    // AI の返事は来たが、使えない中身だったとき（onseiman_core::llm_refine の REJECT_*）
+    if err.starts_with("AI の返事が") || err.starts_with("AI の返事で") {
+        return if err.contains("質問に答えて") {
+            "質問に答えてしまいました"
+        } else if err.contains("短すぎる") {
+            "文が欠けていました"
+        } else if err.contains("辞書の言葉") {
+            "辞書の言葉が消えました"
+        } else {
+            "使えない返事でした"
+        };
+    }
     if err.contains("サインイン") || err.contains("サインアウト") || err.contains("HTTP 401") {
         "サインインが切れています"
     } else if err.contains("API キーが入っていません") {
@@ -133,6 +145,13 @@ mod tests {
                 "別のパソコンの AI が使えません",
             ),
             ("ChatGPT のエラー（weird_code）", "AI からエラーが返りました"),
+            (
+                onseiman_core::llm_refine::REJECT_ANSWERED,
+                "質問に答えてしまいました",
+            ),
+            (onseiman_core::llm_refine::REJECT_TOO_SHORT, "文が欠けていました"),
+            (onseiman_core::llm_refine::REJECT_TERM_LOST, "辞書の言葉が消えました"),
+            (onseiman_core::llm_refine::REJECT_MALFORMED, "使えない返事でした"),
         ];
         for (err, want) in cases {
             assert_eq!(ai_failure_reason(err), want, "{err}");

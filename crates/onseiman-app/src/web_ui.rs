@@ -649,6 +649,7 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
     Router::new()
         .route("/api/state", get(get_state))
         .route("/api/dict", get(get_dict).post(post_dict))
+        .route("/api/dict/preview", post(post_dict_preview))
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/ui-request", get(get_ui_request))
         .route("/api/dict-sync", get(get_dict_sync))
@@ -673,6 +674,8 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/api/clear_extra_hotkey", post(post_clear_extra_hotkey))
         .route("/api/capture_ai_hotkey", post(post_capture_ai_hotkey))
         .route("/api/clear_ai_hotkey", post(post_clear_ai_hotkey))
+        .route("/api/capture_cancel_key", post(post_capture_cancel_key))
+        .route("/api/reset_cancel_key", post(post_reset_cancel_key))
         .route("/api/dict-sync/now", post(post_dict_sync_now))
         .route("/api/update/check", post(post_update_check))
         .route("/api/update/run", post(post_update_run))
@@ -897,7 +900,10 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        hotkey_warning_text(&cfg.hotkey, &start_error)
+        let mut parts = vec![hotkey_warning_text(&cfg.hotkey, &start_error)];
+        parts.extend(other_key_warnings(&cfg));
+        parts.retain(|p| !p.is_empty());
+        parts.join(" ")
     };
     let notices = ctx.notices.lock().map(|g| g.clone()).unwrap_or_default();
 
@@ -1686,6 +1692,25 @@ async fn post_quick_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Va
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }
 
+/// ためし変換。画面がいま編集中の置き換えルールで、本番と同じ関数（`apply_replacements`）を使って変換する。
+/// （かなだけの言い方は、カタカナの語として出たときも置き換わる。画面だけで単純に置き換えると結果が違う）
+async fn post_dict_preview(Json(body): Json<Value>) -> Response {
+    let text: String = body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(MAX_TEXT_CHARS)
+        .collect();
+    let dict = CustomDictionary::from_value(&json!({
+        "replacements": body.get("replacements").cloned().unwrap_or(Value::Null),
+    }));
+    json_no_store(
+        StatusCode::OK,
+        json!({ "ok": true, "text": dict.apply_replacements(&text) }),
+    )
+}
+
 /// 辞書の画面に見せる形（フィラーが未設定なら既定のフィラー）
 fn dict_screen_view(data: &Map<String, Value>) -> Value {
     let fillers: Value = match data.get("fillers") {
@@ -1777,18 +1802,17 @@ async fn post_dict(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) 
 }
 
 async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
-    let cancel = body
+    // やめるキーは「キーを変える」で選ぶので、画面の保存では送られない。送られたときだけ変える
+    let cancel = match body
         .get("cancel_key")
         .and_then(|v| v.as_str())
-        .unwrap_or("esc")
-        .trim()
-        .to_string();
-    let cancel = if cancel.is_empty() {
-        "esc".to_string()
-    } else {
-        cancel
+        .map(str::trim)
+    {
+        None => None,
+        Some("") => Some("esc".to_string()),
+        Some(k) => Some(k.to_string()),
     };
-    if let Err(e) = parse_binding(&cancel) {
+    if let Some(Err(e)) = cancel.as_deref().map(parse_binding) {
         return json_no_store(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }));
     }
     let max_sec = body
@@ -1897,7 +1921,7 @@ fn apply_settings_body(
     body: &Value,
     urls: &[String],
     llm_provider: &str,
-    cancel: String,
+    cancel: Option<String>,
     max_sec: f64,
     silence_sec: f64,
     auto_cnt: i64,
@@ -1932,7 +1956,9 @@ fn apply_settings_body(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     cfg.silence_stop_sec = silence_sec;
-    cfg.cancel_key = cancel;
+    if let Some(cancel) = cancel {
+        cfg.cancel_key = cancel;
+    }
     cfg.max_duration_sec = max_sec;
     let mic = body
         .get("microphone")
@@ -2165,6 +2191,10 @@ fn after_settings_saved(
     let retention_changed = cfg.retention_policy != prev_cfg.retention_policy;
     let retention_policy = cfg.retention_policy.clone();
     let local_model_changed = cfg.local_model != prev_cfg.local_model;
+    // キーの見張りは再起動を待たずに新しいキーへ切り替える
+    if keys_changed(&prev_cfg, &cfg) {
+        sync_hotkey_from_config(&cfg);
+    }
     // 動作中の設定は try_update_config の中でそろえ済み
     if local_model_changed {
         ctx.transcriber.reset_local_engine();
@@ -2759,6 +2789,34 @@ pub fn hotkey_warning_text(hotkey: &str, start_error: &str) -> String {
     String::new()
 }
 
+/// キーの見張りに関わる設定（録音キー・予備の録音キー・AI のキー・やめるキー）が変わったか
+pub fn keys_changed(prev: &ClientConfig, cfg: &ClientConfig) -> bool {
+    prev.hotkey != cfg.hotkey
+        || prev.hotkey_extra != cfg.hotkey_extra
+        || prev.ai_hotkey != cfg.ai_hotkey
+        || prev.cancel_key != cfg.cancel_key
+        || prev.suppress_hotkey != cfg.suppress_hotkey
+}
+
+/// 録音キー以外のキー（予備の録音キー・AI のキー・やめるキー）で、名前を読み取れないものの知らせ。
+/// 録音キーの知らせ（`hotkey_warning_text`）と並べてメイン画面に出す
+pub fn other_key_warnings(cfg: &ClientConfig) -> Vec<String> {
+    let keys = [
+        ("2 つ目の録音キー", &cfg.hotkey_extra, "基本"),
+        ("AI で整えるキー", &cfg.ai_hotkey, "AI で整える"),
+        ("やめるキー", &cfg.cancel_key, "録音"),
+    ];
+    keys.iter()
+        .filter(|(_, raw, _)| !raw.trim().is_empty() && parse_binding(raw).is_err())
+        .map(|(label, raw, sec)| {
+            format!(
+                "設定の{label}「{}」を読み取れないため、このキーは効きません。設定の「{sec}」で選び直してください。",
+                raw.trim()
+            )
+        })
+        .collect()
+}
+
 pub fn sync_hotkey_from_config(cfg: &ClientConfig) {
     if let Ok(primary) = parse_binding(&cfg.hotkey) {
         let extra = if cfg.hotkey_extra.trim().is_empty() {
@@ -2834,7 +2892,13 @@ async fn post_candidates_approve(
                     a.push(Value::String(dst.clone()));
                 }
             }
-            let _ = write_json_obj(&ctx.dict_path, &data);
+            if let Err(e) = write_json_obj(&ctx.dict_path, &data) {
+                // 辞書に書けなかったときは候補も残す（もう一度押せるように）
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": format!("辞書を保存できませんでした: {e}") }),
+                );
+            }
         }
         ctx.reload_dict();
         ctx.candidates.lock().unwrap().approve(&raw_src, &raw_dst);
@@ -2893,6 +2957,7 @@ async fn post_candidates_restore(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            updated_at: 0,
         };
         ctx.candidates.lock().unwrap().restore(item);
     }
@@ -2907,7 +2972,10 @@ fn start_capture_for(ctx: Arc<AppContext>, field: &'static str) {
 
 /// 読み取ったキーを保存し、結果を画面へ伝えるために残す（時間切れのときは呼ばれない）。
 fn finish_key_capture(ctx: &AppContext, field: &'static str, captured: Option<String>) {
-    if !matches!(field, "hotkey" | "hotkey_extra" | "ai_hotkey") {
+    if !matches!(
+        field,
+        "hotkey" | "hotkey_extra" | "ai_hotkey" | "cancel_key"
+    ) {
         return;
     }
     let before = ctx
@@ -2916,6 +2984,7 @@ fn finish_key_capture(ctx: &AppContext, field: &'static str, captured: Option<St
         .map(|c| match field {
             "hotkey" => c.hotkey.clone(),
             "hotkey_extra" => c.hotkey_extra.clone(),
+            "cancel_key" => c.cancel_key.clone(),
             _ => c.ai_hotkey.clone(),
         })
         .unwrap_or_default();
@@ -2924,6 +2993,7 @@ fn finish_key_capture(ctx: &AppContext, field: &'static str, captured: Option<St
         let saved = ctx.update_config(|cfg| match field {
             "hotkey" => cfg.hotkey = key,
             "hotkey_extra" => cfg.hotkey_extra = key,
+            "cancel_key" => cfg.cancel_key = key,
             _ => cfg.ai_hotkey = key,
         });
         match saved {
@@ -2956,6 +3026,25 @@ async fn post_clear_extra_hotkey(State(ctx): State<Arc<AppContext>>) -> Response
 async fn post_capture_ai_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
     start_capture_for(ctx, "ai_hotkey");
     json_no_store(StatusCode::OK, json!({ "ok": true }))
+}
+
+async fn post_capture_cancel_key(State(ctx): State<Arc<AppContext>>) -> Response {
+    start_capture_for(ctx, "cancel_key");
+    json_no_store(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// やめるキーを Esc に戻す（Esc は「キーを変える」の中止に使うので、押して選べない）
+async fn post_reset_cancel_key(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.update_config(|cfg| cfg.cancel_key = "esc".into()) {
+        Ok(cfg) => {
+            sync_hotkey_from_config(&cfg);
+            json_no_store(StatusCode::OK, json!({ "ok": true }))
+        }
+        Err(e) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
 }
 
 async fn post_clear_ai_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -4240,6 +4329,184 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn approve_candidate_reports_dict_write_failure_and_keeps_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        ctx.candidates
+            .lock()
+            .unwrap()
+            .record_edit("くろーどを使う", "Claudeを使う");
+        // 辞書のファイルの場所がフォルダになっていて書けない
+        let _ = std::fs::remove_file(&ctx.dict_path);
+        std::fs::create_dir_all(&ctx.dict_path).unwrap();
+        let (status, v) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/candidates/approve",
+            json!({"src": "くろーど", "dst": "Claude"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(v["ok"], json!(false));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("辞書を保存できませんでした"));
+        // 候補は残る（直してからもう一度押せる）
+        assert!(ctx
+            .candidates
+            .lock()
+            .unwrap()
+            .candidates()
+            .iter()
+            .any(|c| c.src == "くろーど"));
+
+        // 書けるようになれば登録でき、候補から消える
+        std::fs::remove_dir(&ctx.dict_path).unwrap();
+        let (status, v) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/candidates/approve",
+            json!({"src": "くろーど", "dst": "Claude"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            read_json_obj(&ctx.dict_path)["replacements"]["くろーど"],
+            json!("Claude")
+        );
+        assert!(ctx.candidates.lock().unwrap().candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dict_preview_uses_the_same_rules_as_real_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        let reps = json!({"らんく": "LAN", "おんせいまん": "OnseiMan"});
+        for (text, want) in [
+            // かなだけの言い方は、カタカナの語として出たときも置き換わる
+            ("ランクにつなぐ", "LANにつなぐ"),
+            ("おんせいまんを使う", "OnseiManを使う"),
+            ("フランクな話", "フランクな話"),
+        ] {
+            let (status, v) = call(
+                &app,
+                &token,
+                Method::POST,
+                "/api/dict/preview",
+                json!({"text": text, "replacements": reps}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let real = CustomDictionary::from_value(&json!({"replacements": reps}))
+                .apply_replacements(text);
+            assert_eq!(v["text"], json!(real), "{text}");
+            assert_eq!(v["text"], json!(want), "{text}");
+        }
+        // 保存済みの辞書ではなく、送られた（画面で編集中の）内容で変換する
+        let (_, v) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/dict/preview",
+            json!({"text": "ランク", "replacements": {}}),
+        )
+        .await;
+        assert_eq!(v["text"], json!("ランク"));
+    }
+
+    #[test]
+    fn cancel_key_change_is_detected_and_bad_names_are_reported() {
+        let base = ClientConfig::default();
+        let mut c = base.clone();
+        assert!(!keys_changed(&base, &c));
+        c.cancel_key = "f8".into();
+        assert!(keys_changed(&base, &c));
+        let mut c = base.clone();
+        c.ai_hotkey = "f9".into();
+        assert!(keys_changed(&base, &c));
+
+        assert!(other_key_warnings(&base).is_empty());
+        let bad = ClientConfig {
+            cancel_key: "ふしぎなキー".into(),
+            hotkey_extra: "へんなキー".into(),
+            ai_hotkey: "f9".into(),
+            ..base.clone()
+        };
+        let w = other_key_warnings(&bad);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w
+            .iter()
+            .any(|m| m.contains("やめるキー「ふしぎなキー」") && m.contains("選び直して")));
+        assert!(w
+            .iter()
+            .any(|m| m.contains("2 つ目の録音キー「へんなキー」")));
+    }
+
+    #[tokio::test]
+    async fn cancel_key_is_kept_by_settings_save_and_changed_by_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        // 押して選ぶ
+        finish_key_capture(&ctx, "cancel_key", Some("f8".into()));
+        assert_eq!(ctx.config.lock().unwrap().cancel_key, "f8");
+        assert_eq!(ClientConfig::load(&ctx.config_path).cancel_key, "f8");
+        // ほかの設定の保存では変わらない（画面は cancel_key を送らない）
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({"recognition_place": "local"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ClientConfig::load(&ctx.config_path).cancel_key, "f8");
+        // 読めない名前は受け付けない
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/settings",
+            json!({"recognition_place": "local", "cancel_key": "ふしぎなキー"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(ClientConfig::load(&ctx.config_path).cancel_key, "f8");
+        // Esc に戻す
+        let (status, _) = call(
+            &app,
+            &token,
+            Method::POST,
+            "/api/reset_cancel_key",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ctx.config.lock().unwrap().cancel_key, "esc");
+
+        // 設定ファイルに読めない名前が入っていたら、録音キーの知らせと同じ所で知らせる
+        ctx.update_config(|cfg| cfg.cancel_key = "ふしぎなキー".into())
+            .unwrap();
+        for uri in ["/api/state?header_only=1", "/api/state"] {
+            let (_, st) = call(&app, &token, Method::GET, uri, Value::Null).await;
+            let w = st["hotkey_warning"].as_str().unwrap();
+            assert!(w.contains("やめるキー「ふしぎなキー」"), "{uri}: {w}");
+        }
+    }
+
     async fn call(app: &Router, token: &str, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(method.clone())
@@ -4337,6 +4604,24 @@ mod tests {
         let logic = &src[start..end];
         // 本体とつながらないときの言い換えを api() が使っている
         assert!(src.contains("Logic.apiFailureMessage({ offline: true })"));
+        // 学習の候補の「辞書に登録」も、辞書の画面と同じ短い言葉の確認を通してから登録する
+        let approve = src.find("\"/api/candidates/approve\"").expect("候補の登録");
+        let ok_check = src[..approve]
+            .rfind("okToReplace(c.src, c.dst)")
+            .expect("候補の登録の前に短い言葉を確かめる");
+        assert!(approve - ok_check < 200, "確認は登録の直前");
+        assert!(src.contains("if (!Logic.isShortWord(src)) return true;"));
+        // ためし変換は本体（本番と同じ関数）に頼む
+        let preview = &src[src.find("function updatePreview()").unwrap()..];
+        let preview = &preview[..preview.find("\n  }\n").unwrap()];
+        assert!(preview.contains("/api/dict/preview"), "{preview}");
+        assert!(!preview.contains(".split("), "{preview}");
+        // やめるキーは手で打つ欄ではなく、押して選ぶ
+        let html = include_str!("../../../client/web/index.html");
+        assert!(!html.contains(r#"<input type="text" id="set-cancel-key""#));
+        assert!(html.contains(r#"id="btn-cap-cancel""#));
+        assert!(src.contains("\"/api/capture_cancel_key\""));
+        assert!(!src.contains("cancel_key: $(\"#set-cancel-key\")"));
         let notice = serde_json::to_string(UPDATE_FAILED_NOTICE).unwrap();
         let checks = format!(
             r#"
@@ -4360,6 +4645,11 @@ assert.deepStrictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.16", notic
 assert.strictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.16", notices: [] }}).kind, "failed");
 assert.strictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.17", notices: [] }}).kind, "done");
 assert.strictEqual(L.judgeUpdateResult("2.3.16", null).kind, "unknown");
+// 短い言葉（3 文字以下）は登録の前に確かめる
+assert.strictEqual(L.isShortWord("今"), true);
+assert.strictEqual(L.isShortWord("らんく"), true);
+assert.strictEqual(L.isShortWord("おんせい"), false);
+assert.strictEqual(L.isShortWord("𠮷野"), true);
 console.log("ok");
 "#
         );

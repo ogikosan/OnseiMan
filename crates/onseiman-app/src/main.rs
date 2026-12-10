@@ -50,6 +50,23 @@ fn append_log(root: &Path, msg: &str) {
     }
 }
 
+/// 履歴・学習の候補の保存に失敗していたらログに残す（続く失敗は最初の 1 回だけ届く）。
+fn log_store_save_errors(ctx: &AppContext) {
+    let errs = [
+        ctx.history
+            .lock()
+            .ok()
+            .and_then(|mut h| h.take_save_error()),
+        ctx.candidates
+            .lock()
+            .ok()
+            .and_then(|mut c| c.take_save_error()),
+    ];
+    for e in errs.into_iter().flatten() {
+        append_log(&ctx.root_dir, &e);
+    }
+}
+
 fn default_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -226,6 +243,7 @@ async fn main() {
                 }
             }
         }
+        log_store_save_errors(&ctx);
     }
 
     if args.check_only {
@@ -609,6 +627,15 @@ async fn main() {
             {
                 restore_idle_tray(&ctx_re, &tray_re);
             }
+        });
+    }
+
+    // 画面の操作（候補の登録・消去など）で起きた保存の失敗も、少し待ってからログに残す
+    {
+        let ctx_save = ctx.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(30));
+            log_store_save_errors(&ctx_save);
         });
     }
 
@@ -1475,6 +1502,7 @@ fn start_hotkey_loop(
                         }
                     }
                 }
+                log_store_save_errors(&ctx_job);
                 queue_job.mark_done(seq);
                 // やめた発話は、押したときに出した「やめました」をそのまま残す
                 if !showed_done && !canceled() {

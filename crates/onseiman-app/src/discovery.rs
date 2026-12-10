@@ -495,10 +495,19 @@ mod tests {
             while !stop_cl.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0u8; 2048];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        // Windows では受け付けた接続が待たない設定を引き継ぐ。そのままだと要求が届く前に
+                        // 読んで空になり、404 を返してしまうことがある。待つ設定に戻し、見出しの終わりまで読む
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 64 * 1024 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
                         let path = req
                             .lines()
                             .next()
@@ -582,6 +591,37 @@ mod tests {
         assert!(parse_tailscale_status_json("not json").is_empty());
     }
 
+    /// 試験用の問い合わせ係。本番の短い待ち時間だと、テストを並べて動かしたとき間に合わないことがある
+    fn patient_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .redirects(0)
+            .build()
+    }
+
+    #[test]
+    fn mock_server_waits_for_slow_request() {
+        // 要求がつながったあと遅れて届いても、空として扱わずに最後まで読む
+        let (port, stop, h) = spawn_mock_http_server(|path| {
+            if path == "/health" {
+                ("200 OK", r#"{"status":"ok"}"#.to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        s.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(150));
+        s.write_all(b"Host: x\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
+    }
+
     #[test]
     fn probe_candidate_reports_ready_and_loading_states() {
         let (ok_port, stop1, h1) = spawn_mock_http_server(|path| {
@@ -594,7 +634,9 @@ mod tests {
                 ("404 Not Found", "{}".to_string())
             }
         });
-        let ok_srv = probe_candidate(Ipv4Addr::LOCALHOST, ok_port, "Fallback").unwrap();
+        let agent = patient_agent();
+        let ok_srv =
+            probe_candidate_with_agent(&agent, Ipv4Addr::LOCALHOST, ok_port, "Fallback").unwrap();
         assert!(ok_srv.ready);
         assert_eq!(ok_srv.name, "Mac");
         assert_eq!(ok_srv.provider, "speech.cpp-gpu");
@@ -613,7 +655,8 @@ mod tests {
                 ("404 Not Found", "{}".to_string())
             }
         });
-        let load_srv = probe_candidate(Ipv4Addr::LOCALHOST, load_port, "MyMac").unwrap();
+        let load_srv =
+            probe_candidate_with_agent(&agent, Ipv4Addr::LOCALHOST, load_port, "MyMac").unwrap();
         assert!(!load_srv.ready);
         assert_eq!(load_srv.name, "MyMac");
         stop2.store(true, Ordering::Relaxed);

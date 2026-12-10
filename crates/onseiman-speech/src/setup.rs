@@ -368,14 +368,56 @@ pub fn verify_model_for(root: &Path, model: AsrModel) -> Result<(), String> {
             model.bytes()
         ));
     }
-    let actual = sha256_of(&path)
+    let stamp = verified_stamp_path(root, model);
+    let actual = hash_unless_stamped(&path, &meta, model.sha256(), &stamp, sha256_of)
         .map_err(|e| format!("{label} のモデルファイルを読み込めませんでした: {e}"))?;
     if actual != model.sha256() {
+        let _ = fs::remove_file(&stamp);
         return Err(format!(
             "{label} のモデルファイルの SHA-256 が一致しません。ファイルが破損しているか書き換わっています。削除して再取得してください"
         ));
     }
     Ok(())
+}
+
+/// 確かめ済みの印（大きさ・更新時刻・SHA-256）を置くファイル。モデルと同じ models の下に置く。
+pub fn verified_stamp_path(root: &Path, model: AsrModel) -> PathBuf {
+    root.join("models").join(model.dir_name()).join(".verified")
+}
+
+/// 印に書く「大きさ 更新時刻(ナノ秒)」。更新時刻が取れないときは None（毎回確かめる）。
+fn stamp_key(meta: &fs::Metadata) -> Option<String> {
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{} {mtime}", meta.len()))
+}
+
+/// 印の大きさ・更新時刻が今のファイルと同じで、印の値が期待値と同じなら、読み込まずにその値を返す。
+/// 違えば `hasher` で計算し直し、期待値と合えば印を書き直す。印が壊れていても計算し直すだけ。
+fn hash_unless_stamped(
+    path: &Path,
+    meta: &fs::Metadata,
+    expected: &str,
+    stamp: &Path,
+    hasher: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let key = stamp_key(meta);
+    if let (Some(key), Ok(saved)) = (&key, fs::read_to_string(stamp)) {
+        let mut lines = saved.lines();
+        if lines.next() == Some(key.as_str()) && lines.next() == Some(expected) {
+            return Ok(expected.to_string());
+        }
+    }
+    let actual = hasher(path)?;
+    if let Some(key) = key.filter(|_| actual == expected) {
+        // 印が書けなくても確かめはできているので、次回また計算するだけ
+        let _ = fs::write(stamp, format!("{key}\n{actual}\n"));
+    }
+    Ok(actual)
 }
 
 /// Haas-ja のモデルファイルサイズと SHA-256 を検証する（後方互換用ラッパー）。
@@ -869,6 +911,81 @@ mod tests {
         let cerr = verify_model_for(tmp.path(), AsrModel::CohereTranscribe2).unwrap_err();
         assert!(cerr.contains("サイズ"));
         assert!(cerr.contains("cohere-transcribe-2.0"));
+    }
+
+    #[test]
+    fn verified_stamp_skips_hash_until_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("m.gguf");
+        let stamp = tmp.path().join(".verified");
+        fs::write(&f, b"model body").unwrap();
+        let good = sha_hex(b"model body");
+        let calls = std::cell::Cell::new(0);
+        let count = |p: &Path| {
+            calls.set(calls.get() + 1);
+            sha256_of(p)
+        };
+        let meta = fs::metadata(&f).unwrap();
+        // 1 回目は計算して印を残す
+        assert_eq!(
+            hash_unless_stamped(&f, &meta, &good, &stamp, count).unwrap(),
+            good
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(stamp.exists());
+        // 変わっていなければ計算しない
+        assert_eq!(
+            hash_unless_stamped(&f, &meta, &good, &stamp, count).unwrap(),
+            good
+        );
+        assert_eq!(calls.get(), 1);
+        // 中身と更新時刻が変われば計算し直す（合わないので印は書かない）
+        fs::write(&f, b"model bodX").unwrap();
+        let t = std::time::SystemTime::now() + Duration::from_secs(5);
+        File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        let meta2 = fs::metadata(&f).unwrap();
+        assert_ne!(
+            hash_unless_stamped(&f, &meta2, &good, &stamp, count).unwrap(),
+            good
+        );
+        assert_eq!(calls.get(), 2);
+        assert_ne!(
+            hash_unless_stamped(&f, &meta2, &good, &stamp, count).unwrap(),
+            good
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn broken_verified_stamp_is_recomputed_without_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("m.gguf");
+        let stamp = tmp.path().join(".verified");
+        fs::write(&f, b"abc").unwrap();
+        let good = sha_hex(b"abc");
+        let meta = fs::metadata(&f).unwrap();
+        for junk in [&b""[..], b"\xff\xfe\x00garbage", b"3 1\nnot-the-hash\n"] {
+            fs::write(&stamp, junk).unwrap();
+            assert_eq!(
+                hash_unless_stamped(&f, &meta, &good, &stamp, sha256_of).unwrap(),
+                good
+            );
+            // 計算し直した後は正しい印に置き換わる
+            let saved = fs::read_to_string(&stamp).unwrap();
+            assert!(saved.ends_with(&format!("{good}\n")), "{saved}");
+        }
+        // 印の場所がフォルダで書けなくても落ちない
+        let dir_stamp = tmp.path().join("stampdir");
+        fs::create_dir_all(&dir_stamp).unwrap();
+        assert_eq!(
+            hash_unless_stamped(&f, &meta, &good, &dir_stamp, sha256_of).unwrap(),
+            good
+        );
     }
 
     #[test]

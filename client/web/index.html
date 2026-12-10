@@ -429,9 +429,13 @@
                 <input type="number" step="0.2" min="0.5" max="10" id="set-silence-sec" class="inp inp-num">
                 <span class="muted">秒で入力</span>
               </div>
-              <div class="form-row">
-                <label class="lbl" for="set-cancel-key">やめるキー</label>
-                <input type="text" id="set-cancel-key" class="inp inp-sm">
+              <div class="form-row key-row">
+                <label class="lbl">やめるキー</label>
+                <kbd class="keycap" id="set-cancel-key">Esc</kbd>
+                <span class="key-btns">
+                  <button type="button" class="btn sm" id="btn-cap-cancel" title="次に押したキーを、録音をやめるキーにします">キーを変える</button>
+                  <button type="button" class="btn sm" id="btn-reset-cancel" hidden>Esc に戻す</button>
+                </span>
               </div>
               <div class="form-row">
                 <label class="lbl" for="set-max-sec">録音の上限</label>

@@ -4,9 +4,7 @@ use onseiman_core::config::ClientConfig;
 use onseiman_core::dict_format::sanitize_single_line;
 use onseiman_core::dictionary::{strip_trailing_period, CustomDictionary};
 use onseiman_core::http_util::{read_json_limited, read_string_limited};
-use onseiman_core::llm_refine::{
-    build_left_context_instruction, guard_llm_output, LlmGuardOptions, LlmRefiner,
-};
+use onseiman_core::llm_refine::{check_llm_output, LlmGuardOptions, LlmRefiner};
 use onseiman_platform::secret_store;
 
 #[derive(Debug, Clone)]
@@ -135,11 +133,9 @@ fn collect_protected_terms_in_text(dict: &CustomDictionary, text: &str) -> Vec<S
     out
 }
 
-fn build_llm_context_hint(
-    dict: &CustomDictionary,
-    target_app: Option<&str>,
-    left_context: Option<&str>,
-) -> String {
+/// システム指示に足す辞書のヒントなど。カーソルの前の文章（ほかのアプリの文字）はここに入れず、
+/// 利用者メッセージ側の `<context>` タグで渡す。
+fn build_llm_context_hint(dict: &CustomDictionary, target_app: Option<&str>) -> String {
     let mut parts = Vec::new();
     let terms = collect_llm_hint_terms(dict);
     if !terms.is_empty() {
@@ -147,9 +143,6 @@ fn build_llm_context_hint(
             "以下の用語・固有名詞は、文脈に合う場合この表記を優先してください: {}",
             terms.join("、")
         ));
-    }
-    if let Some(ctx_line) = left_context.and_then(build_left_context_instruction) {
-        parts.push(ctx_line);
     }
     if is_chat_app(target_app) {
         parts.push("チャットアプリ向けの自然な短文にし、文末の「。」は省いてください。".into());
@@ -430,21 +423,20 @@ pub fn format_utterance_with_hooks(
                     timeout_sec: timeout,
                 };
                 match refine_via_server_list(&urls, &text, &srv_opts) {
-                    Ok(res) => {
-                        if let Some(cleaned) =
-                            guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
-                        {
+                    Ok(res) => match check_llm_output(&res.text, &pre_llm_text, &guard_opts) {
+                        Ok(cleaned) => {
                             text = cleaned;
                             used_llm = true;
                         }
-                    }
+                        Err(reason) => llm_error = Some(reason.to_string()),
+                    },
                     Err(e) => {
                         llm_error = Some(e);
                     }
                 }
             }
         } else if effective_provider == "chatgpt" {
-            let context_hint = build_llm_context_hint(dict, target_app, active_left_ctx);
+            let context_hint = build_llm_context_hint(dict, target_app);
             if let Some(root) = root_dir {
                 match crate::chatgpt_auth::refine_dictation_with_mode(
                     root,
@@ -452,14 +444,16 @@ pub fn format_utterance_with_hooks(
                     &text,
                     refine_mode,
                     &context_hint,
+                    active_left_ctx,
                     cfg.llm_timeout_sec.clamp(5.0, 120.0),
                 ) {
                     Ok(res) if !res.text.trim().is_empty() => {
-                        if let Some(cleaned) =
-                            guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
-                        {
-                            text = cleaned;
-                            used_llm = true;
+                        match check_llm_output(&res.text, &pre_llm_text, &guard_opts) {
+                            Ok(cleaned) => {
+                                text = cleaned;
+                                used_llm = true;
+                            }
+                            Err(reason) => llm_error = Some(reason.to_string()),
                         }
                     }
                     Ok(_) => {}
@@ -469,7 +463,7 @@ pub fn format_utterance_with_hooks(
                 }
             }
         } else {
-            let context_hint = build_llm_context_hint(dict, target_app, active_left_ctx);
+            let context_hint = build_llm_context_hint(dict, target_app);
             let stored = cfg
                 .llm_api_keys
                 .get(effective_provider)
@@ -484,13 +478,19 @@ pub fn format_utterance_with_hooks(
                 cfg.llm_timeout_sec.clamp(5.0, 120.0),
             ) {
                 Ok(refiner) => {
-                    match refiner.refine_dictation_with_mode(&text, refine_mode, &context_hint) {
+                    match refiner.refine_dictation_with_mode(
+                        &text,
+                        refine_mode,
+                        &context_hint,
+                        active_left_ctx,
+                    ) {
                         Ok(res) if !res.text.trim().is_empty() => {
-                            if let Some(cleaned) =
-                                guard_llm_output(&res.text, &pre_llm_text, &guard_opts)
-                            {
-                                text = cleaned;
-                                used_llm = true;
+                            match check_llm_output(&res.text, &pre_llm_text, &guard_opts) {
+                                Ok(cleaned) => {
+                                    text = cleaned;
+                                    used_llm = true;
+                                }
+                                Err(reason) => llm_error = Some(reason.to_string()),
                             }
                         }
                         Ok(_) => {}
@@ -526,6 +526,7 @@ pub fn format_utterance_with_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onseiman_core::llm_refine::guard_llm_output;
     use serde_json::json;
 
     #[test]
@@ -608,8 +609,19 @@ mod tests {
                 while !stop_cl.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Windows では受け付けた接続が待たない設定を引き継ぐ。要求が届く前に読み終えて
+                            // 返事を返すと、本体側が送り終える前に切れることがあるので、待つ設定で見出しの終わりまで読む
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut req = Vec::new();
                             let mut buf = [0u8; 2048];
-                            let _ = stream.read(&mut buf);
+                            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                                }
+                            }
                             let resp = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
@@ -645,6 +657,27 @@ mod tests {
         assert!(out.llm_error.is_none());
         stop1.store(true, Ordering::Relaxed);
         let _ = h1.join();
+
+        // AI が質問に答えてしまったら、整える前の文を使い、理由を llm_error に入れる
+        let (url_ans, stop_ans, h_ans) = start_mock(
+            "200 OK",
+            r#"{"text":"明日の天気は晴れのち曇りで、降水確率は20%の予報です。","model":"m","elapsed_ms":1.0}"#,
+        );
+        let cfg_ans = ClientConfig {
+            server_urls: vec![url_ans],
+            llm_protect_terms: false,
+            ..cfg.clone()
+        };
+        let out = format_utterance_full("明日の天気は？", &cfg_ans, &dict, false, None, None);
+        assert!(!out.used_llm);
+        assert_eq!(out.text, out.pre_llm_text);
+        assert!(!out.text.contains("晴れ"), "{}", out.text);
+        assert_eq!(
+            out.llm_error.as_deref(),
+            Some(onseiman_core::llm_refine::REJECT_ANSWERED)
+        );
+        stop_ans.store(true, Ordering::Relaxed);
+        let _ = h_ans.join();
 
         let test_opts = ServerRefineOptions {
             mode: "restructure",

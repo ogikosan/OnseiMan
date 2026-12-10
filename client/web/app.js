@@ -33,7 +33,12 @@ const OnseiManLogic = (() => {
     }
     return { kind: "done", message: "" };
   }
-  return { apiFailureMessage, shouldRetryPoll, POLL_MAX_FAILS, keyCaptureMessage, judgeUpdateResult };
+  // 置き換え元がこの長さ以下なら、ふだんの言葉まで変わってしまうので登録前に確かめる
+  const SHORT_WORD_MAX = 3;
+  function isShortWord(src) {
+    return [...String(src || "")].length <= SHORT_WORD_MAX;
+  }
+  return { apiFailureMessage, shouldRetryPoll, POLL_MAX_FAILS, keyCaptureMessage, judgeUpdateResult, isShortWord };
 })();
 // ---- 判断だけの関数 ここまで ----
 
@@ -1772,6 +1777,8 @@ const OnseiManLogic = (() => {
           <button type="button" class="icon-x" data-act="no" title="この候補を消します（同じ直しをまたしたら、もう一度出します）" aria-label="この候補を消す">×</button>
         </div>`;
       card.querySelector('[data-act="ok"]').addEventListener("click", async () => {
+        // 辞書の画面と同じく、短い言葉は登録の前に確かめる
+        if (!(await okToReplace(c.src, c.dst))) return;
         try {
           await api("/api/candidates/approve", { src: c.src, dst: c.dst });
           toast(`辞書に登録しました: ${c.src} → ${c.dst}`);
@@ -1962,7 +1969,7 @@ const OnseiManLogic = (() => {
 
   // 短い言葉を置き換えると、ふだんの言葉まで変わってしまう。そのときだけ確かめる
   async function okToReplace(src, dst) {
-    if ([...src].length > 3) return true;
+    if (!Logic.isShortWord(src)) return true;
     return askConfirm(
       "短い言葉です",
       `「${src}」は短い言葉なので、ふだん「${src}」と話したときも、全部「${dst}」になります。\n登録しますか？`,
@@ -2162,21 +2169,31 @@ const OnseiManLogic = (() => {
     });
   }
 
+  // ためし変換は本体に頼む（本番と同じ決まりで変換するため。かなの言い方はカタカナの語にも効く）
+  let previewSeq = 0;
+  let previewTimer = null;
   function updatePreview() {
     const sample = $("#rep-test-in").value;
     const outEl = $("#rep-test-out");
+    const seq = ++previewSeq;
+    clearTimeout(previewTimer);
     if (!sample) {
       outEl.textContent = "（結果）";
       outEl.classList.add("is-empty");
       return;
     }
-    let out = sample;
-    const entries = Object.entries(dictData.replacements || {}).sort((a, b) => b[0].length - a[0].length);
-    for (const [src, dst] of entries) {
-      out = out.split(src).join(dst);
-    }
-    outEl.textContent = out;
-    outEl.classList.remove("is-empty");
+    previewTimer = setTimeout(async () => {
+      try {
+        const r = await api("/api/dict/preview", { text: sample, replacements: dictData.replacements || {} });
+        if (seq !== previewSeq) return;
+        outEl.textContent = r.text;
+        outEl.classList.remove("is-empty");
+      } catch (e) {
+        if (seq !== previewSeq) return;
+        outEl.textContent = `変換できませんでした（${e.message}）`;
+        outEl.classList.add("is-empty");
+      }
+    }, 150);
   }
 
   // ---- Settings ----
@@ -2208,7 +2225,9 @@ const OnseiManLogic = (() => {
     $("#set-double-tap").checked = s.double_tap_handsfree !== false;
     $("#set-auto-stop").checked = !!s.auto_stop_on_silence;
     $("#set-silence-sec").value = s.silence_stop_sec;
-    $("#set-cancel-key").value = s.cancel_key;
+    const cancelKey = s.cancel_key || "esc";
+    $("#set-cancel-key").textContent = friendlyKey(cancelKey);
+    $("#btn-reset-cancel").hidden = cancelKey.trim().toLowerCase() === "esc";
     $("#set-max-sec").value = s.max_duration_sec;
     const micSel = $("#set-mic");
     micSel.innerHTML = "";
@@ -2599,6 +2618,18 @@ const OnseiManLogic = (() => {
   $("#btn-cap-ai").addEventListener("click", () => captureKey(
     $("#btn-cap-ai"), "/api/capture_ai_hotkey", "ai_hotkey",
     "10 秒以内に割り当てたいキーを押してください（Esc で中止）", currentAiHotkey));
+  // やめるキーも、ほかのキーと同じく押して選ぶ（Esc は中止に使うので「Esc に戻す」で戻す）
+  $("#btn-cap-cancel").addEventListener("click", () => captureKey(
+    $("#btn-cap-cancel"), "/api/capture_cancel_key", "cancel_key",
+    "録音をやめるキーにしたいキーを押してください（Esc で中止）"));
+  $("#btn-reset-cancel").addEventListener("click", async () => {
+    try {
+      await api("/api/reset_cancel_key", {});
+      toast("やめるキーを Esc に戻しました");
+      await loadSettings();
+      loadHeader();
+    } catch (e) { toast(e.message, "err"); }
+  });
   $("#btn-clr-ai").addEventListener("click", async () => {
     try {
       await api("/api/clear_ai_hotkey", {});
@@ -2620,7 +2651,6 @@ const OnseiManLogic = (() => {
       privacy_guard: $("#set-privacy-guard").checked,
       auto_stop_on_silence: $("#set-auto-stop").checked,
       silence_stop_sec: parseFloat($("#set-silence-sec").value || "1.8"),
-      cancel_key: $("#set-cancel-key").value.trim(),
       max_duration_sec: parseInt($("#set-max-sec").value || "120", 10),
       microphone: $("#set-mic").value,
       startup_enabled: $("#set-startup").checked,
@@ -2684,7 +2714,7 @@ const OnseiManLogic = (() => {
       try {
         await saveSettings(true);
         noteSaved("✓ 保存しました");
-        if (e.target.name === "rec_place" || e.target.name === "hotkey_mode" || e.target.id === "set-cancel-key") {
+        if (e.target.name === "rec_place" || e.target.name === "hotkey_mode") {
           setTimeout(loadHeader, 400);
         }
       } catch (err) {

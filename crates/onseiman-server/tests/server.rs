@@ -593,7 +593,8 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
     );
     assert_eq!(s.raw(bad_host_req.as_bytes()), 403);
 
-    // mode="correct" + left_context のときは部分修正用プロンプトと左文脈ヒントが使われる
+    // mode="correct" + left_context のときは部分修正用プロンプトが使われ、
+    // 左文脈（ほかのアプリの文字）はシステム指示ではなく利用者メッセージの <context> に入る
     let (status, body) = TestServer::finish(
         ureq::post(&s.url("/refine"))
             .set("Content-Type", "application/json")
@@ -609,10 +610,18 @@ fn refine_uses_server_pinned_local_ollama_and_enforces_limits_and_guard() {
         let last_sys = calls.last().unwrap()["messages"][0]["content"]
             .as_str()
             .unwrap();
+        let last_usr = calls.last().unwrap()["messages"][1]["content"]
+            .as_str()
+            .unwrap();
         assert!(last_sys.contains("部分校正専用エンジン"), "{last_sys}");
         assert!(
-            last_sys.contains("明日の予定についてですが、"),
+            !last_sys.contains("明日の予定についてですが、"),
             "{last_sys}"
+        );
+        assert!(last_sys.contains("<context>タグ"), "{last_sys}");
+        assert!(
+            last_usr.starts_with("<context>\n明日の予定についてですが、\n</context>\n<transcript>"),
+            "{last_usr}"
         );
     }
 

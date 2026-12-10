@@ -143,6 +143,10 @@ pub struct HistoryStore {
     revision: u64,
     last_pruned: Option<(NaiveDate, i64)>,
     stats_cache: StatsCache,
+    /// 直前の書き込みが失敗していたか（続けて失敗したときに同じ知らせを何度も出さないため）
+    save_failing: bool,
+    /// まだ知らせていない書き込みの失敗
+    pending_error: Option<String>,
 }
 
 impl HistoryStore {
@@ -156,6 +160,8 @@ impl HistoryStore {
             revision: 1,
             last_pruned: None,
             stats_cache: StatsCache::default(),
+            save_failing: false,
+            pending_error: None,
         };
         store.load_recent();
         store
@@ -163,6 +169,28 @@ impl HistoryStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// 書き込みの結果を覚える。失敗が続くあいだは最初の 1 回だけ知らせる。
+    fn note_save_result(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => {
+                self.save_failing = false;
+                self.pending_error = None;
+            }
+            Err(e) => {
+                if !self.save_failing {
+                    self.pending_error = Some(format!("履歴を保存できませんでした: {e}"));
+                }
+                self.save_failing = true;
+            }
+        }
+    }
+
+    /// 書き込みの失敗をまだ知らせていなければ、その文を返す（続けて失敗しても 1 回だけ）。
+    /// 呼び出し側でログに残す。
+    pub fn take_save_error(&mut self) -> Option<String> {
+        self.pending_error.take()
     }
 
     pub fn bump_revision(&mut self) {
@@ -262,20 +290,46 @@ impl HistoryStore {
         self.stats_cache
             .accumulate(&entry.timestamp, entry.duration_sec, &entry.text);
         self.revision = self.revision.wrapping_add(1);
-        if let Ok(mut f) = OpenOptions::new()
+        let res = self.append_line(&entry);
+        self.note_save_result(res);
+        entry
+    }
+
+    fn append_line(&mut self, entry: &HistoryEntry) -> Result<(), String> {
+        let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+        let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.history_jsonl)
-        {
-            if let Ok(line) = serde_json::to_string(&entry) {
-                let _ = writeln!(f, "{line}");
-                if let Ok(meta) = f.metadata() {
-                    self.stats_cache.file_len = meta.len();
-                    self.stats_cache.file_mtime = meta.modified().ok();
+            .map_err(|e| e.to_string())?;
+        writeln!(f, "{line}").map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        if let Ok(meta) = f.metadata() {
+            self.stats_cache.file_len = meta.len();
+            self.stats_cache.file_mtime = meta.modified().ok();
+        }
+        Ok(())
+    }
+
+    /// 残す履歴でファイルを書き直す（一時ファイルに書いてから置き換える）。
+    fn rewrite_file(&self, kept: &[HistoryEntry]) -> Result<(), String> {
+        let tmp = self.history_jsonl.with_extension("jsonl.tmp");
+        let write = || -> std::io::Result<()> {
+            let f = fs::File::create(&tmp)?;
+            let mut bw = BufWriter::new(f);
+            for e in kept {
+                if let Ok(line) = serde_json::to_string(e) {
+                    writeln!(bw, "{line}")?;
                 }
             }
-        }
-        entry
+            bw.flush()?;
+            drop(bw);
+            fs::rename(&tmp, &self.history_jsonl)
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 
     pub fn record_failure(
@@ -353,6 +407,7 @@ impl HistoryStore {
         let mut kept: Vec<HistoryEntry> = Vec::new();
         let mut removed = 0usize;
         let mut kept_audio: HashSet<String> = HashSet::new();
+        let mut removed_audio: Vec<String> = Vec::new();
 
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) else {
@@ -366,13 +421,27 @@ impl HistoryStore {
             if is_old {
                 removed += 1;
                 if is_safe_wav_filename(&entry.audio) {
-                    let _ = fs::remove_file(audio_dir.join(&entry.audio));
+                    removed_audio.push(entry.audio.clone());
                 }
             } else {
                 if !entry.audio.is_empty() {
                     kept_audio.insert(entry.audio.clone());
                 }
                 kept.push(entry);
+            }
+        }
+
+        if removed > 0 {
+            // 録音は履歴を書き直せてから消す（先に消すと、書き直しに失敗したとき音のない履歴が残る）
+            let res = self.rewrite_file(&kept);
+            let failed = res.is_err();
+            self.note_save_result(res);
+            if failed {
+                // 次の機会にやり直す（last_pruned は進めない）
+                return 0;
+            }
+            for name in &removed_audio {
+                let _ = fs::remove_file(audio_dir.join(name));
             }
         }
 
@@ -410,18 +479,6 @@ impl HistoryStore {
         }
 
         if removed > 0 {
-            let tmp = self.history_jsonl.with_extension("jsonl.tmp");
-            if let Ok(f) = fs::File::create(&tmp) {
-                let mut bw = BufWriter::new(f);
-                for e in &kept {
-                    if let Ok(line) = serde_json::to_string(e) {
-                        let _ = writeln!(bw, "{line}");
-                    }
-                }
-                let _ = bw.flush();
-                drop(bw);
-                let _ = fs::rename(&tmp, &self.history_jsonl);
-            }
             self.stats_cache.reset_empty();
             for e in &kept {
                 self.stats_cache
@@ -596,5 +653,68 @@ mod tests {
         assert!(st.get_history().is_empty());
         assert!(!audio.join("new.wav").exists());
         assert!(!legacy_txt.exists());
+    }
+
+    #[test]
+    fn append_failure_is_reported_once_until_it_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = HistoryStore::open(tmp.path(), 50);
+        st.record_transcription("LAN", 1.0, 1.0, "a", "a", "", "");
+        assert!(st.take_save_error().is_none());
+        // 履歴のファイルがフォルダになっていて書けない
+        fs::remove_file(&st.history_jsonl).unwrap();
+        fs::create_dir_all(&st.history_jsonl).unwrap();
+        st.record_transcription("LAN", 1.0, 1.0, "b", "b", "", "");
+        let err = st.take_save_error().expect("失敗を知らせる");
+        assert!(err.contains("履歴を保存できませんでした"), "{err}");
+        // 続けて失敗しても、もう知らせない
+        st.record_transcription("LAN", 1.0, 1.0, "c", "c", "", "");
+        assert!(st.take_save_error().is_none());
+        // 直ったあと、また失敗したら知らせる
+        fs::remove_dir(&st.history_jsonl).unwrap();
+        st.record_transcription("LAN", 1.0, 1.0, "d", "d", "", "");
+        assert!(st.take_save_error().is_none());
+        fs::remove_file(&st.history_jsonl).unwrap();
+        fs::create_dir_all(&st.history_jsonl).unwrap();
+        st.record_transcription("LAN", 1.0, 1.0, "e", "e", "", "");
+        assert!(st.take_save_error().is_some());
+    }
+
+    #[test]
+    fn prune_keeps_audio_when_history_cannot_be_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("old.wav"), b"old").unwrap();
+        let old_entry = HistoryEntry {
+            timestamp: "2020-01-01 00:00:00".into(),
+            backend: "LAN".into(),
+            elapsed_ms: 50.0,
+            duration_sec: 1.0,
+            raw_text: "古い".into(),
+            text: "古い。".into(),
+            audio: "old.wav".into(),
+            failed: String::new(),
+            ai_error: String::new(),
+        };
+        fs::write(
+            tmp.path().join("history.jsonl"),
+            format!("{}\n", serde_json::to_string(&old_entry).unwrap()),
+        )
+        .unwrap();
+        let mut st = HistoryStore::open(tmp.path(), 50);
+        // 書き直し用の一時ファイルを作れない
+        let tmp_file = st.history_jsonl.with_extension("jsonl.tmp");
+        fs::create_dir_all(&tmp_file).unwrap();
+        assert_eq!(st.prune_older_than_daily(14, &audio), 0);
+        assert!(audio.join("old.wav").exists(), "録音を残す");
+        assert_eq!(st.get_history().len(), 1);
+        assert!(st.take_save_error().is_some());
+        // 直れば、次の機会に消せる（同じ日でもやり直す）
+        fs::remove_dir(&tmp_file).unwrap();
+        assert_eq!(st.prune_older_than_daily(14, &audio), 1);
+        assert!(!audio.join("old.wav").exists());
+        assert!(st.get_history().is_empty());
+        assert!(st.take_save_error().is_none());
     }
 }
