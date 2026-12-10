@@ -1102,6 +1102,7 @@ dependencies = [
  "axum",
  "chrono",
  "gethostname",
+ "http-body-util",
  "onseiman-core",
  "onseiman-speech",
  "serde_json",

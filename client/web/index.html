@@ -69,25 +69,6 @@
       <button type="button" class="btn sm" id="btn-notice-close">閉じる</button>
     </div>
   </div>
-  <div class="update-banner glass" id="server-old-banner" hidden>
-    <div class="ub-text">
-      <b id="sob-title">別のパソコン（サーバー）の OnseiMan が古い版です</b>
-      <details>
-        <summary>更新のしかた（そのパソコンの前で）</summary>
-        <div class="ub-notes">
-          <p><b>Mac のとき</b>：GitHub の Releases から Mac 用の zip（OnseiMan-…-Mac.zip）を取ってきて、
-          中身を Mac の OnseiMan フォルダに上書きし、<code>server_mac.command</code> をダブルクリック。聞き取りのデータは取り直しません。</p>
-          <p><b>Windows のとき</b>：GitHub の Releases から Windows 用の zip（OnseiMan-…-Windows.zip）を取ってきて、
-          中身を Windows の OnseiMan フォルダに上書きし、<code>server_windows.bat</code> を起動し直してください。</p>
-          <p><a href="https://github.com/ogikosan/OnseiMan/releases" target="_blank" rel="noopener noreferrer">GitHub の Releases を開く</a></p>
-        </div>
-      </details>
-      <span class="muted">古いままでも声を文字にするのは使えます。新しい機能（辞書を預けるなど）が使えないことがあります。</span>
-    </div>
-    <div class="btn-row">
-      <button type="button" class="btn sm" id="btn-server-old-later">あとで</button>
-    </div>
-  </div>
   <div class="update-banner updated-done-banner glass" id="updated-done-banner" hidden>
     <div class="ub-text">
       <b id="udb-title">新しい版に更新しました</b>
@@ -577,7 +558,7 @@
 
             <div class="setting-card" data-sec="sync">
               <h3>辞書の共有</h3>
-              <p class="muted">どれか 1 台で登録した言葉（辞書・定型文）を、ほかのパソコンと自動でそろえます。</p>
+              <p class="muted">どれか 1 台で登録した言葉（辞書・定型文）を、ほかのパソコンと自動でそろえます（10 分ごと。すぐそろえたいときは「今すぐ合わせる」）。</p>
               <div class="place-choice">
                 <label class="place-opt">
                   <input type="radio" name="dict_share" value="">

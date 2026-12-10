@@ -425,11 +425,38 @@ async fn guard_key(State(st): State<Shared>, req: Request, next: Next) -> Respon
         Some(given) if passphrase::same(given, expected.as_bytes()) => next.run(req).await,
         Some(_) => {
             st.auth_failures.record_failure(peer, now);
+            drain_body(req).await;
             unauthorized()
         }
         // 付けていないだけなら数えない（古いクライアントが何度つないでも締め出さない）
-        None => unauthorized(),
+        None => {
+            drain_body(req).await;
+            unauthorized()
+        }
     }
+}
+
+/// 断る前に、送られてくる本体を読み捨てる（ためこまない）。
+/// 読まずに返事をして接続を閉じると、音声を送っている途中の相手には
+/// 「合言葉が違います」ではなく「つながりません」に見えてしまうため。
+/// 大きさと時間に上限を付け、超えたらそこで打ち切る。
+async fn drain_body(req: Request) {
+    use http_body_util::BodyExt as _;
+    const DRAIN_MAX_BYTES: usize = 32 * 1024 * 1024;
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut body = req.into_body();
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        let mut seen = 0usize;
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Some(data) = frame.data_ref() {
+                seen = seen.saturating_add(data.len());
+                if seen > DRAIN_MAX_BYTES {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 fn unauthorized() -> Response {

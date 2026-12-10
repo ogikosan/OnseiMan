@@ -13,6 +13,7 @@ serde_json = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "multipart", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }
 socket2 = "0.6"
+http-body-util = "0.1"
 tempfile = "3"
 gethostname = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

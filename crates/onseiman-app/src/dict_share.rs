@@ -102,3 +102,55 @@ pub(crate) fn run_dict_sync_blocking(ctx: &AppContext) -> Result<&'static str, S
     }
     Ok("ok")
 }
+
+/// 辞書を合わせて、結果（最後にうまくいった時刻・最後の失敗）を画面用に覚える。
+/// 戻り値は `run_dict_sync_blocking` と同じ。
+pub(crate) fn sync_and_record(ctx: &AppContext) -> Result<&'static str, String> {
+    let res = run_dict_sync_blocking(ctx);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let st = match &res {
+        Ok(tag) if *tag == "off" => json!({}),
+        Ok(_) => json!({ "last_ok": now, "last_error": "" }),
+        Err(e) => json!({ "last_error": e }),
+    };
+    if let Ok(mut g) = ctx.dict_sync_status.lock() {
+        *g = st;
+    }
+    res
+}
+
+/// 起動して少ししてからと、その後は決まった間隔で、辞書を自動で合わせる
+/// （「別のパソコンに預ける」を選んでいるときだけ。録音中・聞き取り中は次の回に回す）。
+/// 失敗は、内容が変わったときだけログに残す（同じ失敗でログを埋めない）。
+pub fn spawn_auto_sync(ctx: std::sync::Arc<AppContext>) {
+    const FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    std::thread::spawn(move || {
+        std::thread::sleep(FIRST_DELAY);
+        let mut last_error = String::new();
+        loop {
+            let on = ctx
+                .config
+                .lock()
+                .map(|c| c.dict_share == "server")
+                .unwrap_or(false);
+            if on && ctx.voice_busy_reason().is_none() {
+                match sync_and_record(&ctx) {
+                    Ok(_) => last_error.clear(),
+                    Err(e) => {
+                        if e != last_error {
+                            crate::app_log::append_log(
+                                &ctx.root_dir,
+                                &format!("辞書を自動で合わせられませんでした: {e}"),
+                            );
+                            last_error = e;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(INTERVAL);
+        }
+    });
+}

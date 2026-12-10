@@ -1114,18 +1114,6 @@ const OnseiManLogic = (() => {
     showSettingsSection("place");
   });
 
-  // ---- 認識役のサーバーが古い版のとき ----
-  function renderServerOutdated(list) {
-    const box = $("#server-old-banner");
-    const key = (list || []).map((s) => `${s.url}@${s.version}`).join(",");
-    let later = "";
-    try { later = sessionStorage.getItem("onseiman.serverOldLater") || ""; } catch {}
-    if (!list || !list.length || later === key) { box.hidden = true; return; }
-    box.hidden = false;
-    box.dataset.key = key;
-    const names = list.map((s) => `${s.name}（${s.version}）`).join("、");
-    $("#sob-title").textContent = `別のパソコン（サーバー）の OnseiMan が古い版です: ${names}`;
-  }
   // 録音キーが読めない・見張りを始められなかったときの知らせ（直るまで出し続ける）
   function renderHotkeyWarning(text) {
     const box = $("#hotkey-warn-banner");
@@ -1156,10 +1144,6 @@ const OnseiManLogic = (() => {
   $("#btn-notice-close").addEventListener("click", async () => {
     $("#notice-banner").hidden = true;
     try { await api("/api/notices/ack", {}); } catch {}
-  });
-  $("#btn-server-old-later").addEventListener("click", () => {
-    try { sessionStorage.setItem("onseiman.serverOldLater", $("#server-old-banner").dataset.key || ""); } catch {}
-    $("#server-old-banner").hidden = true;
   });
 
   // ---- マイクテスト（設定の「マイク」の「試す」） ----
@@ -1328,7 +1312,6 @@ const OnseiManLogic = (() => {
     cc.classList.toggle("has-items", candCount > 0);
     renderJustUpdated(st.just_updated_from, st.version);
     renderUpdate(st.update);
-    renderServerOutdated(st.server_outdated);
     renderHotkeyWarning(st.hotkey_warning);
     renderNotices(st.notices);
     renderVersionCard(st);

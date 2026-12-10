@@ -1,147 +1,239 @@
-# OnseiMan 詳細仕様（AI 向け）
+# OnseiMan 詳細仕様（開発者向け）
 
-人間向けの概要は `docs/index.html`。ここは実装の要点と、変えるときに守る条件。
+人間向けの概要は `docs/index.html`、利用者向けは `README.md`。ここは Rust 版の全体像と、変えるときに守る決まり。
+細かい値はコードの定数が正（ここに書いた値と違ったらコードに合わせて直す）。
 
-## 全体の流れ
+## 全体の構成
 
-1. 録音キー（既定 右Alt、`hotkey_mode=toggle`）を押す → 録音開始（`client/recorder.py`）。
-   - マイクは開いたまま待機し、押す 0.4 秒前から録る（`keep_mic_open`, `preroll_sec`）。
-   - 録音中はほかのアプリの音を消す（`client/audio_mute.py`、`mute_other_audio`）。落ちても次の起動で戻す。
-2. 話しながら、切れ目（0.6 秒の無音）ごとに区切って裏で認識する（`shared/segmenter.py`, `client/live_session.py`）。
-3. もう一度押す（またはカプセルの左の印）→ 残りを認識してつなぐ。黙ったら自動で確定する設定（`auto_stop_on_silence`）もあるが、初期設定はオフ。
-4. 文を整える（`client/main.py: _format_recognized_text`）：言いよどみを消す → 辞書の置き換え → 標準の変換（漢数字・略語）→ 声のコマンド（改行・記号）→ 文末の「。」。標準の変換・声のコマンド・「今のなし」は、はじめはオフ。
-   言い直し（「あ、違う」等）を機械的に整理する仕組みは持たない（言葉だけでは見分けられず、大事なところまで消していた）。整えたいときは「AI で整える」。
-5. 入力先のウィンドウに Ctrl+V で貼る（`client/paste.py`）。「今のなし」で取り消し。
+Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] version` の 1 か所）。
 
-## 認識する場所
+| クレート | 役割 |
+|---|---|
+| `onseiman-core` | OS に依らない処理。設定（`config`）、辞書（`dictionary`・`dict_format`・`dict_sync`）、言いよどみ（`fillers`）、略語の大文字化（`acronyms`）、音声コマンド（`voice_commands`）、区切り（`segmenter`）、履歴（`history`）、学習候補（`learner`）、AI で整える（`llm_refine`）、WAV（`audio`）、上限付きの読み込み（`http_util`） |
+| `onseiman-speech` | 聞き取り。speech.cpp の worker を動かす（`engine`）、道具とモデルを取ってきて確かめる（`setup`） |
+| `onseiman-platform` | OS ごとの土台。キーとマウスの見張り（`hotkey`・`watchdog`・`binding`）、録音（`recorder`）、ほかのアプリの音を消す（`audio_mute`）、貼り付け（`paste`・`clipboard`・`caret`）、カプセル（`overlay`）、トレイ（`tray`）、効果音（`beep`）、手直しの見張り（`uia_watcher`）、秘密の保存（`secret_store`）、自動起動（`startup`）、画面の窓（`window`）。Windows が本命で、Mac は一部だけ |
+| `onseiman-server` | 別のパソコンで動かす認識役（`onseiman-server`）。axum の HTTP サーバー（`lib.rs`）、起動と引数（`main.rs`）、合言葉（`passphrase`） |
+| `onseiman-app` | アプリ本体（`onseiman`）。下の地図を参照 |
 
-- `recognition_place`: `"local"`（このパソコン）/ `"server"`（別のパソコン）。空なら `server_urls` があれば server。
-- サーバー：`server/app.py`（`GET /health`, `POST /transcribe`、既定ポート 8765）。
-- クライアントは最後に成功したサーバーを先に使い、失敗したものは 60 秒後回し（`client/transcriber.py`）。
-- 「パソコンをさがす」：Tailscale の相手と同じ /24 のホストの `:8765/health` を調べる（`client/discovery.py`）。
-  同じパソコンが Tailscale と家のネットワークの両方で見つかったら 1 つにまとめ、Tailscale のアドレスを残す
-  （判定: サーバーが返す `id`、または Tailscale の `CurAddr`/`Addrs` にある相手の家のアドレス）。
-  両方を登録すると、外出先で家のアドレスの待ちが毎回かかるなど不安定になる。
-- 使う順番: `preferred_server`（画面の「いつも使う」）→ 最後に成功したサーバー → ほかの登録順。
-  失敗したサーバーは 60 秒後回し。初めて探したときは返事がいちばん速いものを「いつも使う」にする。
+`onseiman-app` の中の地図:
 
-## 聞き取り（Haas-ja を speech.cpp で動かす。`shared/speechcpp_engine.py`・`shared/speechcpp_setup.py`）
+| モジュール | 役割 |
+|---|---|
+| `main.rs` | 起動と組み立てだけ（引数、置き場所、二重起動の防止、裏の仕事の起動） |
+| `app_context` | アプリ全体で共有する状態 `AppContext` |
+| `session/` | 録音キーから貼り付けまで。`mod.rs` が録音の開始と終了、`utterance.rs` が 1 回の発話の処理、`display.rs` が音・カプセル・トレイの表示 |
+| `voice_queue` | 発話に番号を振り、話した順に 1 つずつ処理する。やめるキーの判定 |
+| `transcriber` | 聞き取りの切り替え（別のパソコン → だめならこのパソコン） |
+| `pipeline` | 聞き取った文の整形（`format_utterance`） |
+| `paste_actions` | 直前の貼り付けの取り消し、AI で整える前の文への差し戻し |
+| `retranscribe` | 残した録音をもう一度文字にする |
+| `discovery` | 家のネットワークと Tailscale から認識役を探す |
+| `server_key` | 別のパソコンの合言葉の保存と送信 |
+| `dict_store`・`dict_share` | `dict.json` の読み書き、別のパソコンに預けた辞書との合わせ込み |
+| `hotkeys`・`tray_menu`・`browser` | 録音キーの設定の反映、トレイのメニュー、設定画面をブラウザーで開く |
+| `chatgpt_auth` | ChatGPT でのサインイン（PKCE、`127.0.0.1` で受け取る） |
+| `update`・`update_pubkey` | 新しい版の確認、入れ替えのスクリプト、署名の公開鍵 |
+| `housekeeping` | 起動時の片付けとログの大きさの上限 |
+| `failure_text`・`app_log`・`secure` | 失敗の文、`logs/onseiman.log`、合言葉の生成と比較 |
+| `web/` | 設定画面の HTTP サーバー（`mod.rs` が経路、`security.rs` が守り、ほかは画面ごとの受け口） |
 
-- 聞き取りはこれ 1 つ（アプリの「このパソコン」と、認識役の両方）。予備の聞き取りは持たない。
-- speech.cpp（nyosegawa/speech.cpp、MIT）の `speech worker <gguf> --device cpu|gpu` を 1 つ起動し、JSON Lines（protocol 4）で
-  やりとりする。録音は 16bit の PCM を base64 にして 4 秒ずつ `chunk` で送り、`transcribe` で文を受け取る。`progress` は読み飛ばす。
-  worker が落ちたら 1 回だけ起動し直す。
-- 優先語は `keywords`（1 行に 1 語、「書き方=読み,読み」）。読みは辞書の「聞き間違えた言い方」のうちカナだけのもの
-  （`CustomDictionary.keyword_readings`、1 語 5 つまで）。認識役には `keywords` 項目（JSON）で送る。断られたら優先語なしでやり直す。
-- 英字はすべて小文字で出るので、よく使う略語を大文字にする（`shared/acronyms.py`）。
-- 部品は版を固定して確認の値で確かめる: speech.cpp 0.11.2（Windows は Vulkan 版、Mac は Metal 版。`tools/speech/`）、
-  Haas-616M-ja-v1.0-Q8_0.gguf（0.66GB、HF のリビジョン固定。`models/haas-ja/`）。途中で止まったら続きから取る（Range）。
-  zip は取り出し先の外に書けない。
-- 動かす場所: Windows は CPU（内蔵 GPU では文の終わりが欠けたことがある）、Mac は Apple の GPU（`default_device`）。
-- 実測（いつもの 14 本、129 秒分）: reo-minipc の CPU 6.7 秒（1 本 0.24〜1.1 秒）、Mac M4 Pro の GPU 0.96 秒。
-- Haas は 1 回に 1 つの発話を渡す作り（いくつもの文が入った長い録音では、文がまるごと抜けることがある）。
-  区切りの上限は 15 秒（`MAX_SEGMENT_SEC`）。認識役がもっと短い長さを返せば、それに合わせる（`_max_segment_sec`）。
-  短い話は区切らずに通しで聞き取る（上限の 85% まで。区切ると前後のつながりが切れて聞き間違いが増える）。
-- アプリ: はじめて起動したとき、部品が無ければ準備の画面（`client/model_setup.py`）で取ってくる。履歴の backend は `Local-Haas`。
-- 認識役: `server/app.py`。部品が無ければ起動しない（準備の手順 `install.ps1 -Target server`・`setup_macos.sh` が取ってくる）。
-  `/health` は `engine: haas`・`max_segment_sec: 15`。アプリは `engine: haas` の認識役を先に並べ、はじめての「いつも使う」にする。
-- 辞書の優先語は新しく登録した順に 40 語まで。ひらがなだけ・1 文字の言葉は渡さない（`shared/dictionary.py: active_hotwords`）。
+画面は `client/web/`（`index.html`・`app.js`・`style.css`・`theme.js`・画像）。配布の exe には埋め込み、開発フォルダ（`.git` がある）ではファイルから読む。
 
-## インストーラー（`packaging/installer/`、Inno Setup 6）
+## 1 回の発話の流れ
 
-- アプリだけを入れる（管理者の権限なし、はじめは `%LOCALAPPDATA%\Programs\OnseiMan`）。ファイルを置いたあと
-  `tools/installer_run.ps1` で `install.ps1 -Target client` を動かす。聞き取りの部品は、はじめて起動したときに取ってくる。
-- `RedirectionGuard=no` が要る（有効だと子の手順にも引き継がれ、uv が Python のジャンクションを作れず os error 448 で失敗する）。
-- アンインストールで消すのは作り直せる大きなもの（専用の Python・部品・聞き取りの部品・控え）。設定・辞書・履歴は残す。
-- 公開は `python packaging\release.py`（テスト → zip 2 つ → インストーラー → main → タグ → GitHub に公開を全部）。
+1. キー: `session::start_hotkey_loop` が録音キー（既定 右Alt）を見張る。押すと `start_recording`。
+   マイクを開いたままにして押す少し前から録る（`keep_mic_open`・`preroll_sec`）。録音中はほかのアプリの音を消す。
+2. 録音: もう一度押すと `finish_recording`。短すぎる・無音のものは捨てる。最長は `max_duration_sec`（既定 120 秒、`MAX_RECORDING_SEC` = 300 秒まで）。
+   黙ったら止める設定（`auto_stop_on_silence`）は、はじめはオフ。
+3. 順番: 録音に番号を振って `voice_queue` に渡し、話した順に 1 つずつ処理する（続けて話しても前後が入れ替わらない）。
+4. 聞き取り: `Utterance::run` → `HybridTranscriber::transcribe_wav`（下の「聞き取り」）。結果は `clean_asr_text` で制御文字を空白にし、5000 文字までにする。
+5. 音声コマンド: 「今のなし」（`undo_voice_command`、はじめはオフ）は Ctrl+Z を送る。「そのままに戻して」は直前の AI で整えた文を元に戻す。
+6. 整形: `pipeline::format_utterance`（下の「整形の段」）。
+7. 貼り付け: クリップボードを退避して Ctrl+V（`paste_text_confirmed`）。貼り付け先が受け取らなかったら、文をクリップボードに残して知らせる。
+8. 記録: 履歴（`logs/history.jsonl`）と録音（`logs/audio/`）。`retention_policy` が `never` のときや、パスワード欄などへの入力では残さない。
+9. 学習: `learn_from_edits` がオンなら、貼り付けたあとの手直しを UI Automation で見る（パスワード欄は読まない）。
+   手直しは候補（`logs/learning_candidates.json`）になり、同じ手直しが `auto_learn_after_count` 回（既定 2）続き、4 文字以上なら辞書に入る。
 
-## AI で整える（`client/llm_refine.py`）
+やめるキー（既定 Esc）は、録音中・聞き取り中・AI で整えている間のどこでも効く。やめた発話も履歴には残す。
 
-- 頼む先 `llm_provider`: `""`（使わない）/ `openai` / `anthropic` / `gemini` / `ollama`（自分で動かす AI。Ollama か OpenAI と同じ形の API）。
-  どれも requests で直接呼ぶ（更新では部品を入れ直さないので、ライブラリを足さない）。モデルは `llm_model`、空なら `PROVIDERS` のはじめのモデル。
-- API キーは `llm_api_keys`（頼む先ごと）に、Windows の DPAPI で鍵をかけて保存する（`client/secret_store.py`、`dpapi:` で始まる）。
-  画面にはキーを返さず、入っているかだけを返す。1.2.28 までの `llm_base_url` だけの設定は `ollama` として引き継ぐ。
-- 使われ方: `llm_auto_refine` がオンなら毎回、`ai_hotkey` で話したときはその 1 回だけ整える。`ai_hotkey` で文を選んでいれば、話した指示で書き換える。
-  整えているあいだに録音キー（どれでも）を押すと、AI を待たずに整える前の文を入れる（`_refine_skippable`）。
-  整えられなかったときは、整える前の文を入れて理由を出す。
-- 画面の「試す」は `/api/llm/test`（例の文を整えて、結果と時間を出す）、「一覧を読み込む」は `/api/llm/models`。
+## 聞き取り
 
-## 辞書（`dict.json`）
+**場所の選び方**（`transcriber`）
 
-- 画面では「正しい言葉」ごとに 1 行。正しい言葉は自動で認識のヒントになる。聞き間違えた言い方（`replacements`）は任意。
-- かなだけの言い方は、カタカナの一続きの語として出たときだけ置き換える。
-- 3 文字以下の言い方は、画面で登録するときに確認を出す。自動学習でも自動登録しない（確認カードを出す）。
-- 自動学習（`shared/correction_learner.py`）は、両方に同じ助詞が付いているだけなら外して覚える。
+- `recognition_place`: `"local"`（このパソコン）/ `"server"`（別のパソコン）。空なら `server_urls` があれば別のパソコン。
+- 別のパソコンは、最後に成功したもの → `preferred_server`（画面の「いつも使う」）→ 登録順に試す。失敗したものは 60 秒後回しにし、裏で 15 秒ごとに `/health` を見直す。
+- 予備: `local_fallback`（既定オン）で、このパソコンに聞き取りのデータがそろっていれば、別のパソコンがだめなときにこのパソコンで聞き取る。どれも後回し中なら、はじめからこのパソコンで聞き取る。
+- 別のパソコンには `POST /transcribe`（multipart）。合言葉があれば `X-OnseiMan-Key` を付ける。どの通信もリダイレクトを追わない。
 
-## 定型文（`dict.json` の `snippets`）
+**探す**（`discovery`）: 登録済みの URL、自分の /24 の全部、Tailscale の相手（`tailscale status --json`）の `:8765/health` を調べる。
+探してよいのはループバック・プライベート・Tailscale（100.64.0.0/10）のアドレスだけ。同じ認識役（`/health` の `id` が同じ）は 1 つにまとめる。
 
-- 合言葉 → 入れる文。整えたあとの発話「全体」が合言葉と一致したときだけ展開する（文の途中では展開しない。前後の句読点は無視、かなはカタカナと同一視）。
-- 展開した文は登録したとおりに入れる（文末の「。」削り・AI 整形にかけない）。履歴の認識元に「+定型文」が付く。
-- 個人の情報（メールアドレス・住所）が入りうるので、友達用の一式には `dict.json` を入れない。
+**道具とモデル**（`onseiman-speech`。値は `setup.rs` の定数）
 
-## 辞書をほかのパソコンと合わせる（`shared/dict_sync.py`）
+- 道具: speech.cpp `0.14.0`（`VERSION`）。Windows は `speech-0.14.0-windows-x64-vulkan.zip`、Mac は `speech-0.14.0-macos-arm64-metal.zip`。
+  どちらも SHA-256 を固定して確かめ、`tools/speech/` に置く（版は `.speech-version`）。Windows x64 と Apple のチップの Mac 以外では動かない。
+- モデル（Hugging Face のリビジョン固定、SHA-256 を確かめる。途中で止まったら `.part` から続きを取る。確かめ済みの印 `.verified`）:
 
-- 設定 `dict_share`: `""`（合わせない）/ `"server"`（認識役のパソコンの `/dict/<名前>`）/ `"folder"`（同期フォルダの `OnseiMan-dict-<名前>.json`）。
-  名前は `dict_share_name`（英数字と `-` `_`、既定 `shared`）。サーバーは「いつも使う」もの、無ければ一覧の先頭。
-- 合わせるのは `hotwords`・`replacements`・`fillers`・`builtin_off`・`snippets`。ほかの項目（`_comment` など）はそのパソコンのまま。
-- 三方向の合わせ込み: 前回合わせたときの辞書（`logs/dict_sync.json`）と比べ、両方の足した・消した・変えたを 1 件ずつ合わせる。
-  同じ言葉を両方で変えたら、このパソコンの変更を使う。初めて・預け先が変わったときは、消さずに足し合わせる。
-- 預け先は版の番号を持ち、読んだあとに書き換えられていたら書き込みを断る（サーバーは 409）。読み直して合わせ直す。
-  合わせている途中に画面で辞書を直したら、書かずに読み直す（直した言葉を消さない）。
-- 起動時・設定や辞書を保存したとき・辞書のファイルが変わったとき・1 分ごとに合わせる。
-- サーバーは `server_data/dicts/<名前>.json` に置く（利用者のデータ。更新で消さない）。2MB まで、合わせる項目だけ残す。
+| モデル | ファイル | 大きさ | 置き場所 | 区切りの上限 | 優先語 |
+|---|---|---|---|---|---|
+| Haas-ja（既定） | `Haas-616M-ja-v1.0-Q8_0.gguf` | 656,381,472 バイト | `models/haas-ja/` | 9 秒 | 使う |
+| Cohere Transcribe 2 | `cohere-transcribe-2.1B-v2.0-Q8_0.gguf` | 2,294,619,296 バイト | `models/cohere-transcribe-2/` | 25 秒 | 使わない |
 
-## 履歴の録音
+- 動かし方（`engine.rs`）: `speech worker <モデル> --device cpu|gpu` を 1 つ起動し、標準入出力の JSON Lines（protocol 4）でやりとりする。
+  音声は 16bit PCM を base64 にして 4 秒ずつ `chunk` で送り、`transcribe` で文を受け取る。worker が落ちたら 1 回だけ起動し直す。
+  既定の device は Mac が `gpu`（Metal）、それ以外は `cpu`。
+- 優先語（Haas だけ）: 辞書の言葉を 1 行 1 語の `keywords`（`書き方=読み,読み`）で渡す。断られたら優先語なしでやり直す。
+- 長い録音は話の切れ目で区切って（`segmenter`）、区切りごとに聞き取ってつなぐ。区切りの長さはモデルの上限に合わせる。
+- 英字はすべて小文字で出るので、よく使う略語を大文字にする（`acronyms`）。
 
-- `GET /api/audio/<名前>.wav`（`logs/audio/` の wav だけ。Range 対応）。画面は音量を聞きやすい大きさに上げて再生する。
-- 履歴の `has_audio` が真の行にだけ ▶ と「再試行」を出す。
+## 整形の段
 
-## 表示
+`pipeline::format_utterance` の順:
 
-- 録音中・認識中・入力した・注意は、ひとつのカプセル（`client/pill.py`、レイヤードウィンドウ）で出す。フォーカスを奪わない。ドラッグで場所を固定（`overlay_position`）。
-- 設定・辞書・履歴・使い方は Web 画面（`client/web/`、`client/web_ui.py`、既定ポート 18765）。
+1. 言いよどみを消す（`remove_fillers`、既定オン）
+2. 辞書の置き換え（`apply_replacements`。画面の「ためし変換」も同じ関数を使う）
+3. 定型文（発話全体が登録した合言葉と一致したときだけ、登録した文に置き換える）
+4. 文末の「。」を削る（`strip_trailing_period`、既定オン）
+5. AI で整える（`llm_auto_refine` がオンのとき毎回、または AI のキーで話したときその 1 回）
+6. 貼り付け先がターミナルなら、改行を空白にする
 
-## 準備と更新（Windows）
+AI の頼み先（`llm_provider`）: `server`（別のパソコンの `/refine`）・`chatgpt`・`openai`・`anthropic`・`gemini`。空なら使わない。
+API キーは頼み先ごとに `llm_api_keys` へ、`secret_store`（Windows は DPAPI の `dpapi:`、Mac はキーチェーンの `keychain:`）で鍵をかけて保存し、画面には返さない。
+パスワード欄などへの入力と、やめるキーを押した後は AI に送らない。
 
-- `install_client.bat` → `tools\install.ps1 -Target client`。uv（版と SHA-256 を固定）を `tools\bin` に取得し、
-  専用の Python 3.11 を `tools\python` に置いて `.venv` を作る。Python が入っていなくてよい。最後に全部品の読み込みを確かめる。
-  uv を取得できないときは、入っている Python 3.11 以上で代用する。サーバーは `-Target server`（`.venv_server`、聞き取りの部品も取得）。
-- `update.bat` → `tools\update.ps1`。GitHub の `main` の zip で上書きし、`install.ps1` で部品を確かめる。
-  `config.json`・`dict.json`・`logs`・`models`・`.venv` には触らない。前の版は `backup\` に残す（`tools\bin`・`tools\python` は残さない）。
-  動いているかの確かめは、このフォルダから動いている OnseiMan だけ。git で管理しているフォルダ（開発用）は上書きしない。
-- 新しい版のお知らせ（`client/github_update.py`）: 起動時と 1 日 1 回、GitHub の `main` の `client/version.py` を見る。
-  新しければ画面の上に帯（何が変わったかは `変更点.md` の新しい版の節）、トレイは「新しい版にする（版）」。
-  「今すぐ更新」は確認してから `update.ps1 -WaitPid <この OnseiMan> -Restart` を新しい窓で動かして終了する。
-  update.ps1 は終わるのを待ってから入れ替え、起動し直す（失敗しても前の版のまま起動し直す）。開発用のフォルダ（git）では上書きせず、作業中の変更も手元だけの記録もないときだけ `origin/<いまのブランチ>` を早送りで足す（git pull --ff-only と同じ）。そうでなければ何も変えずに理由を出す。
-- 認識役が古いかのお知らせ（`shared/server_fingerprint.py`）: 認識役は `/health` で `version` と `fingerprint` を返す。
-  指紋は認識役が使うファイル（`SERVER_FILES`）の中身から作る（改行の違いは無視）。アプリは手元の同じファイルから指紋を作り、
-  違っていて、しかも認識役の版が古い（または版を返さない）ときだけ「認識役のパソコンが古い版です」の帯を出す。
-  Mac 用 zip には版を返すために `client/version.py` だけ入れる。認識役が使うファイルを足したら `SERVER_FILES` にも足す。
+AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当たったら返事を捨てて整える前の文を入れ、理由を履歴とカプセルに出す:
 
-- Windows の認識役を窓なしで常に動かすときは、ログイン時の自動起動に `wscript.exe "<OnseiMan>\server\start_server_hidden.vbs"` を登録する（準備前なら `start_server.bat` を開いて準備から。CPU の数の半分、2〜8 で動かし、記録は `logs\server.log`）。
+- 形: 制御文字・見えない文字・タグを除き、空・長すぎる（5000 文字、または元の 3 倍 + 200 文字を超える）ものは捨てる
+- 短すぎる: 元が 12 文字以上で、返事が元の 45%（整え方が `correct` 以外のときは 25%）未満
+- 答えてしまった: 元より 1.2 倍以上長く、元に無い文字が 4 文字以上あり、返事の文字のうち元にあるものが半分未満
+- 辞書の言葉が消えた（辞書の言葉を守る設定のとき）: 元の文にあった辞書の言葉が返事に無い
 
-## データの場所
+## データの置き場所
 
-- ソースで動かすとき：プロジェクト直下（`config.json`, `dict.json`, `logs/`, `models/`）。
-- exe 版：`%LOCALAPPDATA%\OnseiMan`（`client/paths.py`）。
-- 辞書を合わせた記録は `logs/dict_sync.json`。サーバーが預かった辞書は `server_data/dicts/`。
-- 録音は `logs/audio/` に新しい 100 件まで（履歴の「もう一度文字にする」「再試行」用）。
+置き場所（ルート）は exe のあるフォルダ（`--root` で変えられる）。`target/debug`・`target/release` から動かしたときは今いるフォルダ。
 
-## 守り（変えるときは `tests/test_security.py`・`tests/test_server_guard.py` を通す）
+| 場所 | 中身 |
+|---|---|
+| `config.json` | 設定 |
+| `dict.json` | 辞書・定型文 |
+| `chatgpt.json`・`chatgpt_tokens.enc` | ChatGPT のサインイン |
+| `logs/onseiman.log` | アプリの記録（2MB を超えたら `.1` に回す） |
+| `logs/history.jsonl` | 履歴 |
+| `logs/audio/` | 履歴の録音（`YYYYMMDD_HHMMSS_mmm.wav`） |
+| `logs/learning_candidates.json` | 学習の候補 |
+| `logs/dict_sync_base.json` | 前回合わせたときの辞書（三方向の合わせ込みの元） |
+| `logs/update_failed.txt` | 更新に失敗した理由（次の起動で読んで消す） |
+| `logs/browser_profile/` | 設定画面を開くブラウザーの置き場 |
+| `models/` | 聞き取りのモデル |
+| `tools/speech/` | speech.cpp |
+| `backup/` | 更新前の exe（`onseiman-v<版>.exe`） |
+| `server_data/`（認識役） | `passphrase.txt`（合言葉）、`dicts/<名前>.json`（預かった辞書）、`asr_config.json`（使うモデル）、`ai_config.json`（Ollama の設定） |
 
-- 設定画面（`client/web_ui.py`）: 127.0.0.1 のみ。Host が 127.0.0.1/localhost 以外は 403（DNS リバインディング）。
-  POST は Origin が自分・Content-Type が JSON のものだけ（CSRF）。Sec-Fetch-Site が same-origin / none 以外は 403（ほかのサイトからの読み込み・埋め込み）。
-  全応答に CSP（`script-src 'self'`・`frame-ancestors 'none'`・`connect-src 'self'`）・X-Frame-Options・nosniff・CORP。
-  画面の HTML に直接スクリプトを書かない（`theme.js`・`app.js` に置く）。`innerHTML` に入れる値は `esc()` か数値にする。
-- 認識サーバー（`server/app.py`）: 認証なし（信頼できるネットワーク前提）。RIFF/WAVE と M4A（先頭 4〜8 バイトが `ftyp`）以外は 400、30MB・300 秒超は 413。M4A は afconvert（無ければ ffmpeg、どちらも無ければ 415）で 16kHz モノラル WAV にする（15 秒・30MB で打ち切り）。18 秒（優先語が多いほど短く）を超える音声は、話の切れ目で区切って認識し、つないで返す。
-  `/docs` などは出さない。認識した文はログに書かない。
-  入口の `RequestGuard`（ASGI）: Host が IP・localhost・自分の名前以外は 403（DNS リバインディング）。送信は流れてきた量を数え、
-  長さを言わない送り方（chunked）でも 30MB を超えたところで 413 にして受け取りをやめる。WAV は上限の長さまでしか開かない
-  （縮めてある WAV の対策。`decode_wav_bytes(max_sec=)`）。聞き取りは同時に 4 件まで、預かる辞書は 50 個まで（超えたら 429）。
-- アプリ側: 認識役の返事は `clean_asr_text` で制御文字（改行・タブ・Esc）を消し、5000 文字までにしてから入力する。
-  手直しを見る仕組み（`client/uia_watcher.py`）はパスワード欄を読まない。会社の AI の API は、回されても付いていかない
-  （`allow_redirects=False`）。API キーが違うときの会社の返事は、画面とログに出さない。
-- zip の展開（`shared/speechcpp_setup.py`・`tools/update.ps1` の `Expand-ZipSafe`）は、展開先の外へ出る名前を断る。
-- 認識データ: `MODEL_SHA256`（配布元の値）と一致したものだけ展開。展開は `filter="data"`。
-- 履歴の録音・再試行: 名前は `logs/audio/` 直下の `.wav` だけ。
-- 公開リポジトリなので、コミット前に `packaging/private-patterns.txt` の言葉が混ざっていないか調べる。
+保存の決まり:
+
+- 書き換えは、同じフォルダの一時ファイルに書いてから rename で置き換える（`config.json`・`dict.json`・候補・履歴の書き直し・合言葉・預かった辞書）。
+- `config.json` の「読む → 変える → 保存」は、プロセス内のロックで 1 つずつ行う。`dict.json` の書き込みは `AppContext::dict_io` で順番待ちする。
+- 壊れた `config.json`: JSON として読めなければ `config.json.broken-<日時>` に移して初期値で始める。一部の項目だけおかしければ、その項目だけ初期値にする。
+  開けないときは初期値で動き、上書きはしない。どの場合も画面のお知らせに出す。
+- 預かった辞書（認識役）は 1 つ前を `.bak` に残し、壊れていたら `.broken` に移す。版の番号を持ち、読んだ後に書き換えられていたら 409 で断る。
+- 辞書の共有（`dict_share` = `"server"`）は、起動の少し後と 10 分ごと（`dict_share::spawn_auto_sync`）、および設定の「今すぐ合わせる」で、預けた辞書・手元の辞書・前回の辞書の三方向で合わせる（`dict_sync::merge3`）。
+
+## 設定画面と API
+
+- `127.0.0.1` で待ち受ける。ポートは既定で OS に選ばせる（`--port` で指定できる）。
+- 合言葉: 起動のたびに作り、`/api/*` には `x-onseiman-token` ヘッダーか、HttpOnly の Cookie `onseiman_session_<ポート>` が要る。
+  Cookie は `/auth?code=`（30 秒だけ、1 回だけ使えるコード）で渡す。2 つ目に起動したアプリは `/api/auth/bootstrap_code` でコードをもらって画面を開く。
+- 検査（`web/security.rs`）: Host は `127.0.0.1` か `localhost`（ポートも一致）、Sec-Fetch-Site は same-origin か none、
+  POST は Origin が自分で Content-Type が `application/json` のものだけ。本文は 2,000,000 バイトまで。
+- すべての返事に CSP（`script-src 'self'`・`connect-src 'self'`・`frame-ancestors 'none'` など）・`X-Frame-Options: DENY`・`nosniff`・`Cross-Origin-Resource-Policy`。API には `Cache-Control: no-store`。
+  画面の HTML に直接スクリプトを書かない（`theme.js`・`app.js` に置く）。
+
+| 経路 | 中身 |
+|---|---|
+| `GET /api/state` | 画面が定期的に読む状態（`header_only`・`since_history`・`since_candidates` で減らせる） |
+| `GET`・`POST /api/settings` | 設定 |
+| `GET`・`POST /api/dict`、`POST /api/dict/preview`、`POST /api/quick_dict` | 辞書、ためし変換、ひとこと登録 |
+| `GET /api/dict-sync`、`POST /api/dict-sync/now` | 辞書の共有の状態、今すぐ合わせる |
+| `GET /api/ui-request` | 画面に開いてほしいタブ |
+| `GET /api/mic_test`、`POST /api/mic_test/start` | マイクを試す（5 秒） |
+| `GET /api/audio/{name}` | 履歴の録音（`logs/audio/` 直下の `.wav` だけ） |
+| `POST /api/copy`、`POST /api/retranscribe`、`POST /api/retry`、`POST /api/revert_last_ai` | コピー、もう一度文字にする、AI の前に戻す |
+| `POST /api/llm/test`、`POST /api/llm/models` | AI の接続テスト、モデルの一覧 |
+| `POST /api/find_servers`、`POST /api/server/model`、`POST /api/server/passphrase` | 別のパソコンを探す、そのモデルを変える、合言葉を保存する |
+| `GET`・`POST /api/local/setup` | このパソコンの聞き取りデータの状態、準備 |
+| `POST /api/candidates/{approve,reject,restore}`、`POST /api/learn_manual` | 学習の候補 |
+| `POST /api/capture_*`・`/api/clear_*`・`/api/reset_cancel_key` | 録音キー・2 つ目のキー・AI のキー・やめるキーを押して選ぶ／外す |
+| `POST /api/update/{check,run,ack}` | 新しい版の確認、更新、更新後のお知らせを閉じる |
+| `POST /api/notices/ack`、`POST /api/theme` | お知らせを閉じる、見た目 |
+| `GET /api/chatgpt/status`、`POST /api/chatgpt/{signin,signout}` | ChatGPT のサインイン |
+| `POST /api/auth/bootstrap_code`、`GET /auth` | 画面を開くためのコード |
+| `GET /`・`GET /{*path}` | 画面のファイル |
+
+## 認識役のサーバー（onseiman-server）
+
+- 起動: `onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas|cohere] [--root <フォルダ>]`。
+  `setup` で道具とモデルを取ってくる（既定は Haas だけ）。`set-passphrase` で合言葉を付ける・外す（標準入力から 1 行。空なら外す）。
+  同じ値は環境変数 `ONSEIMAN_HOST`・`ONSEIMAN_PORT` などでも渡せる（コマンドラインが優先）。
+- Mac は `server_mac.command` → `server/setup_macos.sh` が準備し、LaunchAgent でログインしたときに動かす（異常終了したときだけ起動し直す）。
+  `--with-ai` で Ollama も入れる（待ち受けは既定で `127.0.0.1:11434`）。Windows は `server_windows.bat` が `setup` してから起動する（自動起動はしない）。
+
+| 経路 | 中身 |
+|---|---|
+| `GET /health` | 状態（`status`・`model`・`engine`・`max_segment_sec`・`supports_keywords`・`available_models`・`id`・`name`・`version`・`ai_available`・`auth` など）。合言葉は要らない |
+| `GET /auth/check` | 合言葉が合っているかだけを確かめる |
+| `POST /transcribe` | 音声（multipart の `audio`）を文字にする。`hotwords`・`keywords` も受け取る |
+| `POST /model` | 使うモデルを変える |
+| `POST /refine` | Ollama で文を整える |
+| `GET`・`PUT /dict/{name}` | 辞書を預かる |
+
+- 上限（`Limits` の既定）: 音声 30MB・300 秒、WAV（8〜48kHz）と M4A だけ（M4A は afconvert、無ければ ffmpeg で WAV にする。どちらも無ければ 415）。
+  受け取りは 30 秒まで（超えたら 408）、同時の聞き取り 4 件（待ちはその 2 倍。超えたら 503）、辞書は 50 個・1 つ 2MB、refine は 5000 文字・同時 2 件。
+  長さを言わない送り方でも、上限を超えたところで受け取りをやめる。エラーの本文は `{"detail": ...}`。
+- Host は IP・`localhost`・自分の名前（`.local`・Tailscale の名前を含む）だけ。Origin が Host と違う、Sec-Fetch-Site がよそのサイトなら 403。
+- 合言葉（任意、`server_data/passphrase.txt`）: あれば `/health` 以外のすべてで `X-OnseiMan-Key` か `Authorization: Bearer` を確かめる（無い・違うなら 401）。
+  比べ方は違う位置で時間が変わらないようにする。同じ相手が 60 秒に 10 回まちがえたら、その 60 秒が終わるまで 429。書き方の正しくないファイルがあれば起動しない。
+- 話した内容はログに書かない。`logs/server.log` は 5MB を超えたら `.1` に回す。
+
+## 自動更新（Windows だけ）
+
+1. 確認: 起動の 3 秒後と 24 時間ごと、または画面の「更新を確認」で `https://api.github.com/repos/ogikosan/OnseiMan/releases/latest` を読む。
+   タグの形を確かめ、今の版より新しければ画面に知らせる。開発フォルダ（`.git` がある）では更新を実行しない。Mac では実行しない。
+2. ダウンロード: 「今すぐ更新」（`POST /api/update/run`）。録音中・聞き取り中・実行中なら断る。
+   そのタグの `SHA256SUMS-windows-x64.txt` を取り、`onseiman-windows-x64.exe` の行（`<64 桁の 16 進>  <名前>`。名前の前の `*` は読み飛ばす）を探す。
+3. 署名: `update_pubkey::UPDATE_PUBLIC_KEYS` に公開鍵があれば、`SHA256SUMS-windows-x64.txt.sig`（Ed25519 の署名を base64 にした 1 行）を、SHA256SUMS の中身そのものに対して確かめる。
+   無い・合わないなら断って公開ページを案内する。**いまは公開鍵が空なので、署名は確かめない**。署名は `packaging/sign-release.sh` で作る。
+4. ハッシュ: exe（128MB まで）の SHA-256 が一覧と合ったものだけを `logs/onseiman-update-<乱数>.exe.new` に置く。
+5. 入れ替え: Windows PowerShell 5.1 で `update::update_script()` を動かす。アプリを終わらせ、ハッシュを確かめ直し、元の exe を `backup/` に控えてから入れ替え、`--updated-from <旧版>` を付けて起動する。
+6. 失敗したとき: 理由を `logs/update_failed.txt` に書き、入れ替えた後なら控えから戻して、元の exe を起動し直す。次の起動でお知らせに出す。
+
+## 起動時の片付け（housekeeping）
+
+開発フォルダ（`.git` がある）では何もしない。別のスレッドで動かし、設定画面はこれが終わってから開く（待つのは 10 秒まで）。
+
+- 昔の版が残したファイル（決め打ちの一覧。`update.bat`・`tools/update.ps1`・`logs/last_audio.wav` など）を消す
+- `backup/onseiman-v*.exe` は版の新しい 2 つだけ残す
+- `logs/browser_profile/` の下のキャッシュを消す（ブラウザーが開いているときは触らない。リンクはたどらない）
+- 空になった `tools/` を消す
+
+## 開発
+
+- 検査（変えたら通す。CI の `.github/workflows/ci.yml` が push と pull request で Windows と Mac の両方で回す）:
+  - `node --check client/web/app.js`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --workspace`
+- `cargo fmt` はまだ当てていない（`--check` は通らない）。Rust の版は固定していない（`rust-toolchain.toml` なし。手元は rustc 1.100.0、CI は stable）。
+- テストの方針: 一時フォルダと `127.0.0.1` だけを使い、外のネットワークにはつながない。
+  認識役のテスト（`crates/onseiman-server/tests/server.rs`）は speech.cpp の代わりに `fake-speech-worker`（`testing/fake_worker.rs`）を使う。
+  本物のマイク・クリップボード・ネットワークを使うテストは `#[ignore]`。画面の JS の一部を node で動かすテスト（`web/static_files.rs`）は、node が無いと飛ばす。
+- 公開の手順:
+  1. `Cargo.toml` の `[workspace.package] version` を上げ、`cargo check` で `Cargo.lock` を合わせる
+  2. 上の検査を通し、`chore: v<版>` でコミットする
+  3. `packaging/release.sh` を動かす。Windows のビルド、`build_dist/<版>/` への配布ファイル作り、チェックサム、署名（`ONSEIMAN_SIGN_KEY`）、
+     Mac でのビルド（`ONSEIMAN_MAC_SSH`）までをして、最後にタグ・push・`gh release create` のコマンドを表示する
+  4. 表示されたコマンドを確かめてから打つ
+  5. `packaging/release.sh verify` で、最新リリースの版と、直リンクの exe のハッシュを確かめる
+- 配布ファイル（8 つ。署名するときは `.sig` を足して 9 つ）:
+  `onseiman-windows-x64.exe`、`onseiman-server-windows-x64.exe`、`OnseiMan-<版>-Windows.zip`、`SHA256SUMS-windows-x64.txt`、
+  `onseiman-macos-arm64`、`onseiman-server-macos-arm64`、`OnseiMan-<版>-Mac.zip`、`SHA256SUMS-macos-arm64.txt`。
+  アプリの自動更新は `onseiman-windows-x64.exe` と `SHA256SUMS-windows-x64.txt`（と `.sig`）の名前に頼るので、変えない。
+- 公開リポジトリなので、機械の名前・IP アドレス・利用者名・手元のフォルダの場所・メールアドレスを書かない（必要な値は環境変数で渡す）。

@@ -28,9 +28,9 @@ echo.
 echo You probably downloaded "Code -> Download ZIP" or "Source code (zip)",
 echo which contains source code only (no .exe files).
 echo.
-echo Please download OnseiMan-windows-x64.zip from Releases:
+echo Please download OnseiMan-VERSION-Windows.zip from the Assets of the latest release:
 echo   https://github.com/ogikosan/OnseiMan/releases/latest
-echo Direct download:
-echo   https://github.com/ogikosan/OnseiMan/releases/latest/download/OnseiMan-windows-x64.zip
+echo Direct download (server only):
+echo   https://github.com/ogikosan/OnseiMan/releases/latest/download/onseiman-server-windows-x64.exe
 pause
 exit /b 1

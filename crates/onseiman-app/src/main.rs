@@ -459,6 +459,9 @@ async fn main() {
         });
     }
 
+    // 辞書の共有（別のパソコンに預ける）を選んでいるときは、自動で合わせる
+    onseiman_app::dict_share::spawn_auto_sync(ctx.clone());
+
     // 起動時と 24 時間ごとに新しい版の有無をバックグラウンドで確認する
     {
         let ctx_upd = ctx.clone();

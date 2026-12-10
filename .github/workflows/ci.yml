@@ -1,0 +1,62 @@
+# 自動検査: 画面の JS の構文、clippy（警告もまちがいとして扱う）、テストを Windows と Mac で回す。
+# 実機（マイク・クリップボード・外のネットワーク）を使うテストは #[ignore] にしてあり、ここでは動かさない。
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# 同じブランチで続けて push したら、前の検査は止める
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest は Apple Silicon（arm64）
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 画面の JS を確かめるテスト（web/static_files.rs）は node が無いと飛ばすので、必ず入れる
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: node と rust の版
+        shell: bash
+        run: |
+          node --version
+          rustc --version
+          cargo --version
+
+      - name: 画面の JS の構文
+        run: node --check client/web/app.js
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: テスト
+        run: cargo test --workspace

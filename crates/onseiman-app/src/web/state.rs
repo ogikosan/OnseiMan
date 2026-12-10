@@ -189,7 +189,6 @@ pub(super) async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params):
     obj.insert("notices".into(), json!(notices));
     obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     obj.insert("ui_theme".into(), json!(cfg.ui_theme));
-    obj.insert("server_outdated".into(), json!([]));
     if let Some(kc) = key_capture {
         obj.insert("key_capture".into(), kc);
     }
