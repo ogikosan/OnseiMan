@@ -1,6 +1,46 @@
+// ---- 判断だけの関数（画面に触らない。cargo test から node で確かめる）ここから ----
+const OnseiManLogic = (() => {
+  // 本体と話せなかったときの知らせ（英語のエラー文をそのまま出さない）
+  function apiFailureMessage({ offline = false, badReply = false, status = 0 } = {}) {
+    if (offline) return "OnseiMan 本体とつながりません。OnseiMan が動いているか確かめてください";
+    if (badReply) return `OnseiMan 本体からの返事を読めませんでした${status ? `（${status}）` : ""}。画面を開き直してください`;
+    return `うまくいきませんでした${status ? `（${status}）` : ""}`;
+  }
+  // 進み具合の確認は、続けてこの回数失敗したらあきらめる
+  const POLL_MAX_FAILS = 4;
+  function shouldRetryPoll(failCount) {
+    return failCount < POLL_MAX_FAILS;
+  }
+  // キーの読み取りの結果（本体の key_capture.result。来なければ "timeout"）→ [知らせ, 種類]
+  function keyCaptureMessage(result) {
+    switch (result) {
+      case "saved": return ["キーを変えました", "ok"];
+      case "same": return ["今と同じキーです", "ok"];
+      case "canceled": return ["キーの変更をやめました", "ok"];
+      case "invalid": return ["そのキーは使えません。別のキーで、もう一度押してください", "err"];
+      case "save_failed": return ["キーを保存できませんでした。もう一度押してください", "err"];
+      default: return ["時間切れです。もう一度押してください", "err"];
+    }
+  }
+  const UPDATE_FAILED_DEFAULT = "更新できませんでした。前の版のまま動いています。";
+  // 更新のあと本体とまたつながったとき、版を見て成否を決める（after が null ならつながっていない）
+  function judgeUpdateResult(beforeVersion, after) {
+    if (!after || !after.version) return { kind: "unknown", message: "" };
+    if (beforeVersion && after.version === beforeVersion) {
+      const notices = Array.isArray(after.notices) ? after.notices.map(String) : [];
+      const msg = notices.find((n) => n.includes("更新")) || notices[0] || UPDATE_FAILED_DEFAULT;
+      return { kind: "failed", message: msg };
+    }
+    return { kind: "done", message: "" };
+  }
+  return { apiFailureMessage, shouldRetryPoll, POLL_MAX_FAILS, keyCaptureMessage, judgeUpdateResult };
+})();
+// ---- 判断だけの関数 ここまで ----
+
 (() => {
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => Array.from(document.querySelectorAll(s));
+  const Logic = OnseiManLogic;
 
   let state = { history: [], candidates: [] };
   let selectedIdx = -1;
@@ -92,9 +132,21 @@
     const opt = body === null
       ? { method: "GET", credentials: "same-origin" }
       : { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-    const res = await fetch(path, opt);
-    const data = await res.json();
-    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+    let res;
+    try {
+      res = await fetch(path, opt);
+    } catch {
+      // 本体が止まっている・起動し直している（ブラウザの「Failed to fetch」を出さない）
+      const err = new Error(Logic.apiFailureMessage({ offline: true }));
+      err.offline = true;
+      throw err;
+    }
+    let data = null;
+    try { data = await res.json(); } catch { data = null; }
+    if (!data || typeof data !== "object") {
+      throw new Error(Logic.apiFailureMessage({ badReply: true, status: res.status }));
+    }
+    if (!res.ok || data.ok === false) throw new Error(data.error || Logic.apiFailureMessage({ status: res.status }));
     return data;
   }
 
@@ -224,10 +276,12 @@
       pollLocalSetup();
     } catch (e) { toast(e.message, "err"); }
   });
+  let localSetupFails = 0;
   async function pollLocalSetup() {
     clearTimeout(localSetupTimer);
     try {
       const r = await api("/api/local/setup");
+      localSetupFails = 0;
       const wasRunning = !!(lastLocalSetup && lastLocalSetup.running);
       renderLocalModels(r.local_models, r.setup);
       if (r.setup && r.setup.running) {
@@ -236,7 +290,21 @@
         toast(`${r.setup.label || "用意できました"}`);
         loadHeader();
       }
-    } catch {}
+    } catch (e) {
+      // 1 回の失敗で止めず、少し間をあけて確かめ直す
+      localSetupFails += 1;
+      if (Logic.shouldRetryPoll(localSetupFails)) {
+        localSetupTimer = setTimeout(pollLocalSetup, 800 * localSetupFails);
+        return;
+      }
+      localSetupFails = 0;
+      // あきらめるときは「用意しています…」のままにせず、ボタンを押せるように戻して理由を出す
+      if (lastLocalSetup && lastLocalSetup.running) {
+        lastLocalSetup = { ...lastLocalSetup, running: false, error: `進み具合を確かめられませんでした（${e.message}）` };
+        renderLocalModels(localModels, lastLocalSetup);
+        toast(`用意の進み具合を確かめられませんでした。${e.message}`, "err");
+      }
+    }
   }
   $$('input[name="local_model"]').forEach((r) => r.addEventListener("change", () => {
     renderLocalModels(localModels, lastLocalSetup);
@@ -786,23 +854,31 @@
       $("#upd-ov-sub").textContent = "OnseiMan を入れ替えて起動し直しています（数秒お待ちください）";
       $("#ver-status").textContent = "入れ替えて起動し直しています…";
 
-      let restarted = false;
-      for (let i = 0; i < 25; i++) {
-        await sleep(600);
+      // 本体の状態を 1 回取りに行く。{ ok, st }（つながらなければ ok=false）
+      async function probeState() {
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 1200);
         try {
           const r = await fetch("/api/state?header_only=1", { credentials: "same-origin", signal: ctrl.signal });
-          clearTimeout(tid);
-          if (!r.ok) { restarted = true; break; }
-          const st = await r.json().catch(() => null);
-          if (st && st.version && pageVersion && st.version !== pageVersion) {
-            restarted = true;
-            break;
-          }
+          const st = r.ok ? await r.json().catch(() => null) : null;
+          return { ok: r.ok, st };
         } catch {
+          return { ok: false, st: null };
+        } finally {
           clearTimeout(tid);
+        }
+      }
+
+      const beforeVersion = pageVersion;
+      let restarted = false;
+      let afterState = null;   // 起動し直した本体の状態（つながったときだけ）
+      for (let i = 0; i < 25; i++) {
+        await sleep(600);
+        const p = await probeState();
+        if (!p.ok) { restarted = true; break; }
+        if (p.st && p.st.version && beforeVersion && p.st.version !== beforeVersion) {
           restarted = true;
+          afterState = p.st;
           break;
         }
       }
@@ -824,7 +900,47 @@
       setUpdateStep(2, "done");
       setUpdateStep(3, "active");
       $("#upd-ov-sub").textContent = "新しい OnseiMan を起動しています。まもなく新しい画面が自動で開きます…";
-      await sleep(3500);
+      // 止まっただけでは成否が分からないので、またつながったら版を見て確かめる
+      // （更新できなかったときは前の版が起動し直し、お知らせに理由が入る）
+      for (let i = 0; i < 12 && !afterState; i++) {
+        await sleep(1000);
+        const p = await probeState();
+        if (p.ok && p.st) afterState = p.st;
+      }
+      const judged = Logic.judgeUpdateResult(beforeVersion, afterState);
+
+      if (judged.kind === "failed") {
+        setUpdateStep(3, "pending");
+        $("#upd-ov-title").textContent = "更新できませんでした";
+        $("#upd-ov-sub").textContent = "前の版のまま動いています。";
+        $("#upd-ov-err").textContent = judged.message;
+        $("#upd-ov-err").hidden = false;
+        $("#ver-status").textContent = judged.message;
+        $("#btn-upd-ov-close").textContent = "閉じる";
+        $("#upd-ov-actions").hidden = false;
+        $("#btn-upd-ov-close").onclick = () => {
+          setUpdateOverlayOpen(false);
+          updateInProgress = false;
+          resetUpdateButtons();
+          loadHeader();
+        };
+        return;
+      }
+      if (judged.kind === "unknown") {
+        // この画面からは新しい本体に届かない（起動し直すとつなぎ先が変わる）。完了とは言い切らない
+        setUpdateStep(3, "done");
+        $("#upd-ov-title").textContent = "OnseiMan を起動し直しました";
+        $("#upd-ov-sub").textContent = "新しく開いた OnseiMan の画面で、更新できたかを確かめてください。更新できなかったときは、その画面にお知らせが出ます。この古い画面は閉じて大丈夫です。";
+        $("#btn-upd-ov-close").textContent = "この画面を閉じる";
+        $("#upd-ov-actions").hidden = false;
+        $("#btn-upd-ov-close").onclick = () => {
+          try { window.close(); } catch {}
+          setUpdateOverlayOpen(false);
+          $("#disconnected-banner").hidden = false;
+          toast("ブラウザの制限で閉じない場合は、右上の × でこの画面を閉じてください");
+        };
+        return;
+      }
 
       setUpdateStep(3, "done");
       $("#upd-ov-title").textContent = `${verTag(doneVer)} への更新が完了しました`;
@@ -844,7 +960,7 @@
       const res = await api("/api/update/run", {});
       await waitForRestartAndFinish(res.version || targetVer);
     } catch (e) {
-      if (e instanceof TypeError) {
+      if ((e && e.offline) || e instanceof TypeError) {
         await waitForRestartAndFinish(targetVer);
         return;
       }
@@ -973,13 +1089,26 @@
       : "";
     $("#btn-mic-test").disabled = t.state === "recording" || t.state === "recognizing";
   }
+  let micTestFails = 0;
   async function pollMicTest() {
     clearTimeout(micTimer);
     try {
       const t = await api("/api/mic_test");
+      micTestFails = 0;
       renderMicTest(t);
       if (t.state === "recording" || t.state === "recognizing") micTimer = setTimeout(pollMicTest, 150);
-    } catch { /* 古い版 */ }
+    } catch (e) {
+      // 1 回の失敗で止めず、少し間をあけて確かめ直す
+      micTestFails += 1;
+      if (Logic.shouldRetryPoll(micTestFails)) {
+        micTimer = setTimeout(pollMicTest, 400 * micTestFails);
+        return;
+      }
+      micTestFails = 0;
+      // あきらめるときは「試す」を押せるように戻し、理由を出す
+      renderMicTest({ state: "error", verdict: `確かめられませんでした: ${e.message}`, verdict_kind: "ng" });
+      $("#btn-mic-test").disabled = false;
+    }
   }
   $("#btn-mic-test").addEventListener("click", async () => {
     try {
@@ -1186,12 +1315,20 @@
         candidatesDirty = false;
         renderCandidates();
       }
+      return null;
     } catch (e) {
       markPollFail();
       console.error(e);
+      return e;   // 読めなかった理由（「読み直す」で知らせる）
     } finally {
       pollInFlightCount = Math.max(0, pollInFlightCount - 1);
     }
+  }
+  // 「読み直す」: 読めたかどうかで知らせを出し分ける
+  async function reloadWithToast() {
+    const err = await loadState(true);
+    if (err) toast(`読み直せませんでした。${err.message || ""}`, "err");
+    else toast("読み直しました");
   }
 
   // 「LAN (cpu)」「LAN-cpu+AI」などを、使う人に分かる言葉に
@@ -1319,7 +1456,8 @@
         </div>
         ${h.failed
           ? `<div class="hist-failed"><span>${esc(h.failed)}</span>${h.has_audio ? '<button type="button" class="btn sm retry-btn">もう一度文字にする</button>' : ""}</div>`
-          : `<div class="hist-text">${esc(h.text)}</div>`}`;
+          : `<div class="hist-text">${esc(h.text)}</div>`}
+        ${!h.failed && h.ai_error ? `<div class="hist-ai-error">AI で整えられませんでした（${esc(h.ai_error)}）。整える前の文を入力しました</div>` : ""}`;
       frag.appendChild(div);
     }
     list.replaceChildren(frag);
@@ -1512,7 +1650,7 @@
   }
 
   bindDebouncedSearch($("#hist-search"), renderHistory, 120);
-  $("#btn-refresh").addEventListener("click", () => loadState(true).then(() => toast("読み直しました")));
+  $("#btn-refresh").addEventListener("click", reloadWithToast);
   $("#btn-revert-ai").addEventListener("click", async () => {
     try {
       await api("/api/revert_last_ai", {});
@@ -1520,7 +1658,7 @@
       loadState();
     } catch (e) { toast(e.message, "err"); }
   });
-  $("#btn-cand-refresh").addEventListener("click", () => loadState(true).then(() => toast("読み直しました")));
+  $("#btn-cand-refresh").addEventListener("click", reloadWithToast);
   $("#btn-copy").addEventListener("click", copyCurrent);
   $("#btn-play-sel").addEventListener("click", () => { const h = state.history[selectedIdx]; if (h) togglePlay(h.audio); });
   $("#btn-retry-sel").addEventListener("click", () => retryEntry(state.history[selectedIdx]));
@@ -2402,21 +2540,21 @@
     } finally { btn.disabled = false; }
   });
 
-  // 次に押したキーが設定されるまで待つ
-  async function waitForKeyChange(field, before) {
-    for (let i = 0; i < 20; i++) {
+  // 次に押したキーの結果を待つ（本体の読み取りは 10 秒で時間切れ）。結果は key_capture.result、来なければ "timeout"
+  async function waitForKeyCapture(field, before, startSeq) {
+    for (let i = 0; i < 22; i++) {
       await sleep(500);
       try {
         const s = await api("/api/state?header_only=1");
-        if ((s[field] || "") !== (before || "")) {
-          await loadSettings();
-          await loadHeader();
-          return true;
+        const kc = s.key_capture;
+        if (kc && typeof kc.seq === "number" && startSeq !== null) {
+          if (kc.seq !== startSeq) return kc.result || "timeout";
+        } else if ((s[field] || "") !== (before || "")) {
+          return "saved";   // 結果を返さない古い本体
         }
       } catch {}
     }
-    await loadSettings();
-    return false;
+    return "timeout";
   }
 
   async function captureKey(btn, apiPath, field, promptMsg, beforeOverride = null) {
@@ -2425,14 +2563,16 @@
     btn.classList.add("is-capturing");
     btn.textContent = "キーを押してください…";
     try {
-      let before = beforeOverride;
-      if (before === null) {
-        const s = await api("/api/state?header_only=1");
-        before = s[field] || "";
-      }
+      const s = await api("/api/state?header_only=1");
+      const before = beforeOverride === null ? (s[field] || "") : beforeOverride;
+      const startSeq = s.key_capture && typeof s.key_capture.seq === "number" ? s.key_capture.seq : null;
       await api(apiPath, {});
       toast(promptMsg);
-      await waitForKeyChange(field, before);
+      const result = await waitForKeyCapture(field, before, startSeq);
+      const [msg, kind] = Logic.keyCaptureMessage(result);
+      toast(msg, kind);
+      await loadSettings();
+      if (result === "saved") await loadHeader();
     } catch (e) {
       toast(e.message, "err");
     } finally {

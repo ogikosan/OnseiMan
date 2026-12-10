@@ -26,6 +26,9 @@ pub struct HistoryEntry {
     pub audio: String,
     #[serde(default)]
     pub failed: String,
+    /// AI で整えられなかったときの短い理由（整える前の文を貼った）。空なら問題なし
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -214,6 +217,31 @@ impl HistoryStore {
         audio: &str,
         failed: &str,
     ) -> HistoryEntry {
+        self.record_transcription_with_ai_error(
+            backend,
+            elapsed_ms,
+            duration_sec,
+            raw_text,
+            text,
+            audio,
+            failed,
+            "",
+        )
+    }
+
+    /// `record_transcription` に、AI で整えられなかった理由（空なら無し）を添えて残す。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_transcription_with_ai_error(
+        &mut self,
+        backend: &str,
+        elapsed_ms: f64,
+        duration_sec: f64,
+        raw_text: &str,
+        text: &str,
+        audio: &str,
+        failed: &str,
+        ai_error: &str,
+    ) -> HistoryEntry {
         let entry = HistoryEntry {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             backend: backend.to_string(),
@@ -223,6 +251,7 @@ impl HistoryStore {
             text: text.to_string(),
             audio: audio.to_string(),
             failed: failed.to_string(),
+            ai_error: ai_error.to_string(),
         };
         if self.max_memory_entries > 0 {
             if self.entries.len() >= self.max_memory_entries {
@@ -508,6 +537,26 @@ mod tests {
     }
 
     #[test]
+    fn ai_error_is_kept_and_reloaded_but_not_written_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = HistoryStore::open(tmp.path(), 50);
+        st.record_transcription_with_ai_error(
+            "LAN", 100.0, 1.0, "てすと", "てすと", "a.wav", "", "時間切れ",
+        );
+        st.record_transcription("LAN", 100.0, 1.0, "ふつう", "ふつう", "b.wav", "");
+        let raw = fs::read_to_string(&st.history_jsonl).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert!(lines[0].contains("\"ai_error\":\"時間切れ\""), "{raw}");
+        // 問題が無い行には書かない（古い版でも読める形のまま）
+        assert!(!lines[1].contains("ai_error"), "{raw}");
+
+        let st2 = HistoryStore::open(tmp.path(), 50);
+        let h = st2.get_history();
+        assert_eq!(h[1].ai_error, "時間切れ");
+        assert_eq!(h[0].ai_error, "");
+    }
+
+    #[test]
     fn prune_older_than_and_clear_all_work() {
         let tmp = tempfile::tempdir().unwrap();
         let audio = tmp.path().join("audio");
@@ -524,6 +573,7 @@ mod tests {
             text: "古い。".into(),
             audio: "old.wav".into(),
             failed: String::new(),
+            ai_error: String::new(),
         };
         let mut st = HistoryStore::open(tmp.path(), 50);
         fs::write(

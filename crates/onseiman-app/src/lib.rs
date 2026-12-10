@@ -6,6 +6,7 @@
 
 pub mod chatgpt_auth;
 pub mod discovery;
+pub mod failure_text;
 pub mod pipeline;
 pub mod transcriber;
 pub mod web_ui;

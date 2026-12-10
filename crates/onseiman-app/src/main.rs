@@ -98,6 +98,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
+use onseiman_app::failure_text;
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::web_ui::{
@@ -579,6 +580,36 @@ async fn main() {
         });
     }
 
+    // 止まっていると分かったサーバーを裏で見直し、戻ったらすぐ使う
+    // （避けている間の聞き取りは、予備があればこのパソコンで直接行う）
+    {
+        let ctx_re = ctx.clone();
+        let tray_re = Arc::clone(&tray);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(
+                onseiman_app::transcriber::DOWN_RECHECK_SEC,
+            ));
+            let Ok(cfg) = ctx_re.config.lock().map(|c| c.clone()) else {
+                continue;
+            };
+            if !HybridTranscriber::uses_servers(&cfg) || !ctx_re.transcriber.has_down_servers(&cfg)
+            {
+                continue;
+            }
+            let before = ctx_re.transcriber.last_backend_status();
+            let _ = ctx_re.transcriber.check_server_health(&cfg);
+            if !ctx_re.transcriber.has_down_servers(&cfg) {
+                append_log(&ctx_re.root_dir, "止まっていたサーバーが戻りました");
+            }
+            // 録音中・聞き取り中はトレイの色をそのままにする
+            if ctx_re.transcriber.last_backend_status() != before
+                && ctx_re.voice_busy_reason().is_none()
+            {
+                restore_idle_tray(&ctx_re, &tray_re);
+            }
+        });
+    }
+
     // 起動時と 24 時間ごとに新しい版の有無をバックグラウンドで確認する
     {
         let ctx_upd = ctx.clone();
@@ -649,6 +680,25 @@ struct ActiveSession {
     started_at: std::time::Instant,
     /// この録音が続いている間だけ「録音中」とする（更新を始めないため）
     _recording: RecordingFlag,
+}
+
+/// カプセルに `state` を出し、`ms` ミリ秒たっても次の表示に変わっていなければ隠す。
+fn show_overlay_briefly(
+    overlay: &Arc<RecordingOverlay>,
+    overlay_gen: &Arc<AtomicU64>,
+    state: OverlayState,
+    ms: u64,
+) {
+    let my_gen = overlay_gen.load(Ordering::SeqCst);
+    overlay.set_state(state);
+    let ov_hide = Arc::clone(overlay);
+    let gen_check = Arc::clone(overlay_gen);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(ms));
+        if gen_check.load(Ordering::SeqCst) == my_gen {
+            ov_hide.set_state(OverlayState::Hidden);
+        }
+    });
 }
 
 fn restore_idle_tray(ctx: &AppContext, tray: &TrayIcon) {
@@ -849,6 +899,17 @@ fn start_hotkey_loop(
                     play_beep(cfg.beep_enabled, 300, 150);
                     append_log(&ctx.root_dir, &format!("録音開始エラー: {e}"));
                     eprintln!("録音開始エラー: {e}");
+                    if show_ov {
+                        ov.position_for(&overlay_place);
+                        show_overlay_briefly(
+                            ov,
+                            &overlay_gen,
+                            OverlayState::Error {
+                                text: failure_text::MIC_FAILURE_TEXT.into(),
+                            },
+                            failure_text::ERROR_OVERLAY_MS,
+                        );
+                    }
                 }
             }
         };
@@ -1054,6 +1115,17 @@ fn start_hotkey_loop(
                                 left_context.as_deref(),
                                 Some(&on_llm_start),
                             );
+                            // AI で整えられなかったとき（整える前の文を貼る）の短い理由
+                            let ai_failure = formatted
+                                .llm_error
+                                .as_deref()
+                                .filter(|_| !formatted.text.is_empty());
+                            if let Some(err) = ai_failure {
+                                append_log(
+                                    &ctx_job.root_dir,
+                                    &format!("AI で整えられませんでした（整える前の文を貼ります）: {err}"),
+                                );
+                            }
                             if !formatted.text.is_empty() {
                                 let pr = paste_text(
                                     &formatted.text,
@@ -1086,7 +1158,7 @@ fn start_hotkey_loop(
                                 }
                                 if retain_history {
                                     if let Ok(mut h) = ctx_job.history.lock() {
-                                        h.record_transcription(
+                                        h.record_transcription_with_ai_error(
                                             &backend,
                                             elapsed_ms,
                                             duration_sec,
@@ -1094,6 +1166,9 @@ fn start_hotkey_loop(
                                             &formatted.text,
                                             &audio_name,
                                             "",
+                                            ai_failure
+                                                .map(failure_text::ai_failure_reason)
+                                                .unwrap_or(""),
                                         );
                                         if let Some(days) =
                                             HistoryStore::retention_days(&cfg.retention_policy)
@@ -1176,7 +1251,20 @@ fn start_hotkey_loop(
                                         },
                                     );
                                 }
-                                if show_ov {
+                                if show_ov && ai_failure.is_some() {
+                                    // 貼り付けはできたが AI で整えられなかったことを、理由つきで知らせる
+                                    show_overlay_briefly(
+                                        &ov_job,
+                                        &ov_gen_job,
+                                        OverlayState::DoneWarning {
+                                            text: failure_text::ai_failure_overlay_text(
+                                                ai_failure.unwrap_or(""),
+                                            ),
+                                        },
+                                        3800,
+                                    );
+                                    showed_done = true;
+                                } else if show_ov {
                                     let can_revert = !private_session
                                         && formatted.used_llm
                                         && !formatted.pre_llm_text.is_empty()
@@ -1203,16 +1291,43 @@ fn start_hotkey_loop(
                                     });
                                 }
                             } else {
+                                play_beep(cfg.beep_enabled, 300, 120);
                                 append_log(
                                     &ctx_job.root_dir,
                                     &format!("認識結果が空でした ({duration_sec:.2}s)"),
                                 );
+                                if show_ov {
+                                    show_overlay_briefly(
+                                        &ov_job,
+                                        &ov_gen_job,
+                                        OverlayState::Error {
+                                            text: failure_text::EMPTY_RESULT_TEXT.into(),
+                                        },
+                                        failure_text::ERROR_OVERLAY_MS,
+                                    );
+                                    showed_done = true;
+                                }
                             }
                         }
                     }
                     Err(e) => {
                         play_beep(cfg.beep_enabled, 260, 180);
                         append_log(&ctx_job.root_dir, &format!("認識エラー: {e}"));
+                        if show_ov {
+                            show_overlay_briefly(
+                                &ov_job,
+                                &ov_gen_job,
+                                OverlayState::Error {
+                                    text: failure_text::recognition_failure_text(
+                                        &e,
+                                        HybridTranscriber::uses_servers(&cfg),
+                                    )
+                                    .into(),
+                                },
+                                failure_text::ERROR_OVERLAY_MS,
+                            );
+                            showed_done = true;
+                        }
                         if retain_history {
                             if let Ok(mut h) = ctx_job.history.lock() {
                                 h.record_failure(&e, duration_sec, &audio_name, "");

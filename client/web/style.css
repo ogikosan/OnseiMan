@@ -506,6 +506,8 @@ dialog.modal::backdrop { background: rgba(15, 23, 42, .38); backdrop-filter: blu
 /* 失敗した録音（もう一度文字にできる） */
 .hist-failed { display: flex; align-items: center; gap: 10px; color: var(--danger-text); font-size: 13px; }
 .hist-failed span { flex: 1; }
+/* AI で整えられなかった（整える前の文を入力した） */
+.hist-ai-error { margin-top: 4px; color: var(--warn-text); font-size: 12px; }
 
 /* 使用量の集計（履歴の上） */
 .stats-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; flex: none; }

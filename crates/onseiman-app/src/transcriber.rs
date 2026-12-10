@@ -139,6 +139,32 @@ pub struct TranscriptionResult {
     pub elapsed_ms: f64,
 }
 
+/// 止まっているサーバーを裏で見直す間隔（秒）
+pub const DOWN_RECHECK_SEC: u64 = 15;
+
+/// サーバーを試す順番を決める。`alive` は避けていないサーバー、`first` は先に試したいもの（前の方ほど優先度が低い）。
+/// 生きているものが無いとき、`skip_all_down` なら空（試さない）、そうでなければ全サーバーを返す。
+fn order_servers(
+    all: Vec<String>,
+    mut alive: Vec<String>,
+    first: &[String],
+    skip_all_down: bool,
+) -> Vec<String> {
+    for f in first {
+        if !f.is_empty() {
+            if let Some(pos) = alive.iter().position(|u| u == f) {
+                let v = alive.remove(pos);
+                alive.insert(0, v);
+            }
+        }
+    }
+    if alive.is_empty() && !skip_all_down {
+        all
+    } else {
+        alive
+    }
+}
+
 #[derive(Default)]
 struct State {
     preferred: String,
@@ -303,9 +329,15 @@ impl HybridTranscriber {
     }
 
     pub fn ordered_servers(&self, cfg: &ClientConfig) -> Vec<String> {
+        self.ordered_servers_with(cfg, false)
+    }
+
+    /// 聞き取りで試すサーバーの順番。`skip_all_down` が真なら、全部が止まっているとき空を返す
+    /// （このパソコンの予備で直接聞き取り、接続待ちで待たせないため）。
+    fn ordered_servers_with(&self, cfg: &ClientConfig, skip_all_down: bool) -> Vec<String> {
         let servers = Self::server_list(cfg);
         let now = Instant::now();
-        let (mut alive, pref) = {
+        let (alive, pref) = {
             let st = self.state.lock().unwrap();
             let alive = servers
                 .iter()
@@ -319,19 +351,19 @@ impl HybridTranscriber {
             .trim()
             .trim_end_matches('/')
             .to_string();
-        for first in [pref, chosen] {
-            if !first.is_empty() {
-                if let Some(pos) = alive.iter().position(|u| u == &first) {
-                    let v = alive.remove(pos);
-                    alive.insert(0, v);
-                }
-            }
-        }
-        if alive.is_empty() {
-            servers
-        } else {
-            alive
-        }
+        order_servers(servers, alive, &[pref, chosen], skip_all_down)
+    }
+
+    /// 避けている（止まっていると分かった）サーバーがあるか。あれば裏で `/health` を見直す。
+    pub fn has_down_servers(&self, cfg: &ClientConfig) -> bool {
+        let servers = Self::server_list(cfg);
+        let now = Instant::now();
+        let Ok(st) = self.state.lock() else {
+            return false;
+        };
+        servers
+            .iter()
+            .any(|u| st.down_until.get(u).is_some_and(|&t| t > now))
     }
 
     fn probe_one(&self, base_url: &str, timeout_sec: f64) -> Option<ServerInfo> {
@@ -548,7 +580,12 @@ impl HybridTranscriber {
         readings: &HashMap<String, Vec<String>>,
     ) -> Result<TranscriptionResult, String> {
         let t0 = Instant::now();
-        let servers = self.ordered_servers(cfg);
+        // このパソコンの予備が使えるなら、止まっているサーバーにはつなぎに行かず（接続待ちで待たせず）
+        // 直接このパソコンで聞き取る。戻ったかどうかは裏の見直し（DOWN_RECHECK_SEC ごと）で分かる
+        let servers = self.ordered_servers_with(
+            cfg,
+            Self::uses_servers(cfg) && self.local_fallback_usable(cfg),
+        );
         let mut last_err = String::new();
         let transcript_mode = if cfg.remove_fillers {
             TranscriptMode::Clean
@@ -858,6 +895,50 @@ mod tests {
         // ユーザー設定名が空なら /health の名前にフォールバックすること
         cfg.server_names.clear();
         assert_eq!(trans.preferred_server_name(&cfg), "AutoMac");
+    }
+
+    #[test]
+    fn order_servers_skips_all_down_only_when_asked() {
+        let all = vec!["http://a".to_string(), "http://b".to_string()];
+        // 生きているものがあれば、優先するものを先頭へ
+        assert_eq!(
+            order_servers(all.clone(), all.clone(), &["".into(), "http://b".into()], true),
+            vec!["http://b".to_string(), "http://a".to_string()]
+        );
+        // 全部止まっていて予備が使えるなら、つなぎに行かない
+        assert!(order_servers(all.clone(), Vec::new(), &[], true).is_empty());
+        // 予備が使えないなら、今までどおり全部試す
+        assert_eq!(order_servers(all.clone(), Vec::new(), &[], false), all);
+    }
+
+    #[test]
+    fn down_server_is_skipped_and_reported_for_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let trans = HybridTranscriber::new(dir.path().to_path_buf());
+        let url = "http://127.0.0.1:1";
+        let cfg = ClientConfig {
+            recognition_place: "server".into(),
+            server_urls: vec![url.into()],
+            ..Default::default()
+        };
+        assert!(!trans.has_down_servers(&cfg));
+        assert_eq!(trans.ordered_servers_with(&cfg, true), vec![url.to_string()]);
+
+        // つながらないと分かったら避け、裏の見直しの対象にする
+        assert!(trans.check_server_health(&cfg).is_none());
+        assert!(trans.has_down_servers(&cfg));
+        assert!(trans.ordered_servers_with(&cfg, true).is_empty());
+        assert_eq!(trans.ordered_servers(&cfg), vec![url.to_string()]);
+
+        // 戻った（避ける期限が切れた）ら、すぐ試す
+        trans
+            .state
+            .lock()
+            .unwrap()
+            .down_until
+            .insert(url.into(), Instant::now() - Duration::from_secs(1));
+        assert!(!trans.has_down_servers(&cfg));
+        assert_eq!(trans.ordered_servers_with(&cfg, true), vec![url.to_string()]);
     }
 
     #[test]

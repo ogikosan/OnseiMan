@@ -289,6 +289,19 @@ pub struct AppContext {
     pub recognizing_jobs: AtomicUsize,
     /// 更新を実行中か（更新ボタンの二重実行を防ぐ）
     pub update_running: Arc<AtomicBool>,
+    /// 画面からのキーの読み取りが終わった回数と、最後の結果（`key_capture_result` の値）
+    pub key_capture: Mutex<(u64, &'static str)>,
+}
+
+/// 画面から頼まれたキーの読み取りの結果を決める。
+/// `"canceled"`（Esc で中止）／`"invalid"`（使えないキー）／`"same"`（今と同じ）／`"saved"`（変える）
+pub fn key_capture_result(before: &str, captured: Option<&str>) -> &'static str {
+    match captured {
+        None => "canceled",
+        Some(k) if parse_binding(k).is_err() => "invalid",
+        Some(k) if k.trim().eq_ignore_ascii_case(before.trim()) => "same",
+        Some(_) => "saved",
+    }
 }
 
 /// 録音している間だけ「録音中」の印を立てる（録音の終わり・取り消しで自動で下ろす）
@@ -382,6 +395,7 @@ impl AppContext {
             recording_active: AtomicBool::new(false),
             recognizing_jobs: AtomicUsize::new(0),
             update_running: Arc::new(AtomicBool::new(false)),
+            key_capture: Mutex::new((0, "")),
         }
     }
 
@@ -889,6 +903,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
 
     if params.header_only == Some(1) {
         let history_rev = ctx.history.lock().unwrap().revision();
+        let (capture_seq, capture_result) = ctx.key_capture.lock().map(|g| *g).unwrap_or((0, ""));
         let (candidates_count, candidates_rev) = {
             let cs = ctx.candidates.lock().unwrap();
             (cs.candidates().len(), cs.revision())
@@ -917,6 +932,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
                 "version": env!("CARGO_PKG_VERSION"),
                 "ui_theme": cfg.ui_theme,
                 "server_outdated": [],
+                "key_capture": { "seq": capture_seq, "result": capture_result },
             }),
         );
     }
@@ -978,6 +994,7 @@ async fn get_state(State(ctx): State<Arc<AppContext>>, Query(params): Query<Stat
                         "audio": e.audio,
                         "has_audio": has_audio,
                         "failed": e.failed,
+                        "ai_error": e.ai_error,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2603,7 +2620,7 @@ fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<St
         let _ = clipboard::set_text(&formatted.text);
         let dur_sec = (wav.len().saturating_sub(44) as f64) / (16_000.0 * 2.0);
         if let Ok(mut h) = ctx.history.lock() {
-            h.record_transcription(
+            h.record_transcription_with_ai_error(
                 &res.backend,
                 res.elapsed_ms,
                 dur_sec,
@@ -2611,6 +2628,11 @@ fn retranscribe_audio_file(ctx: &Arc<AppContext>, audio_name: &str) -> Result<St
                 &formatted.text,
                 audio_name,
                 "",
+                formatted
+                    .llm_error
+                    .as_deref()
+                    .map(crate::failure_text::ai_failure_reason)
+                    .unwrap_or(""),
             );
         }
     }
@@ -2879,24 +2901,39 @@ async fn post_candidates_restore(
 
 fn start_capture_for(ctx: Arc<AppContext>, field: &'static str) {
     GlobalHotkey::capture_next(move |captured| {
-        let Some(key) = captured else {
-            return;
-        };
-        if parse_binding(&key).is_err() {
-            return;
-        }
-        if !matches!(field, "hotkey" | "hotkey_extra" | "ai_hotkey") {
-            return;
-        }
+        finish_key_capture(&ctx, field, captured);
+    });
+}
+
+/// 読み取ったキーを保存し、結果を画面へ伝えるために残す（時間切れのときは呼ばれない）。
+fn finish_key_capture(ctx: &AppContext, field: &'static str, captured: Option<String>) {
+    if !matches!(field, "hotkey" | "hotkey_extra" | "ai_hotkey") {
+        return;
+    }
+    let before = ctx
+        .config
+        .lock()
+        .map(|c| match field {
+            "hotkey" => c.hotkey.clone(),
+            "hotkey_extra" => c.hotkey_extra.clone(),
+            _ => c.ai_hotkey.clone(),
+        })
+        .unwrap_or_default();
+    let mut result = key_capture_result(&before, captured.as_deref());
+    if let (Some(key), "saved") = (captured, result) {
         let saved = ctx.update_config(|cfg| match field {
             "hotkey" => cfg.hotkey = key,
             "hotkey_extra" => cfg.hotkey_extra = key,
             _ => cfg.ai_hotkey = key,
         });
-        if let Ok(cfg) = saved {
-            sync_hotkey_from_config(&cfg);
+        match saved {
+            Ok(cfg) => sync_hotkey_from_config(&cfg),
+            Err(_) => result = "save_failed",
         }
-    });
+    }
+    if let Ok(mut g) = ctx.key_capture.lock() {
+        *g = (g.0.wrapping_add(1), result);
+    }
 }
 
 async fn post_capture_hotkey(State(ctx): State<Arc<AppContext>>) -> Response {
@@ -4289,6 +4326,90 @@ mod tests {
             assert!(!s.contains(bad), "PowerShell 5.1 で使えない: {bad}");
         }
         assert_eq!(s.matches('{').count(), s.matches('}').count(), "かっこの数が合う");
+    }
+
+    /// 画面（app.js）の「判断だけの関数」を node で動かして確かめる（node が無い環境では中身の有無だけ見る）
+    #[test]
+    fn app_js_logic_helpers_behave() {
+        let src = include_str!("../../../client/web/app.js");
+        let start = src.find("// ---- 判断だけの関数（").expect("判断だけの関数の始まり");
+        let end = src.find("// ---- 判断だけの関数 ここまで ----").expect("判断だけの関数の終わり");
+        let logic = &src[start..end];
+        // 本体とつながらないときの言い換えを api() が使っている
+        assert!(src.contains("Logic.apiFailureMessage({ offline: true })"));
+        let notice = serde_json::to_string(UPDATE_FAILED_NOTICE).unwrap();
+        let checks = format!(
+            r#"
+const assert = require("assert");
+const L = OnseiManLogic;
+const off = L.apiFailureMessage({{ offline: true }});
+assert.ok(off.includes("OnseiMan 本体とつながりません"), off);
+assert.ok(!/fetch|Unexpected/i.test(off), off);
+assert.ok(L.apiFailureMessage({{ badReply: true, status: 502 }}).includes("（502）"));
+assert.strictEqual(L.shouldRetryPoll(1), true);
+assert.strictEqual(L.shouldRetryPoll(L.POLL_MAX_FAILS - 1), true);
+assert.strictEqual(L.shouldRetryPoll(L.POLL_MAX_FAILS), false);
+assert.deepStrictEqual(L.keyCaptureMessage("timeout"), ["時間切れです。もう一度押してください", "err"]);
+assert.deepStrictEqual(L.keyCaptureMessage(undefined), L.keyCaptureMessage("timeout"));
+assert.strictEqual(L.keyCaptureMessage("canceled")[0], "キーの変更をやめました");
+assert.strictEqual(L.keyCaptureMessage("saved")[1], "ok");
+assert.strictEqual(L.keyCaptureMessage("invalid")[1], "err");
+// 更新の前と同じ版がまた動いていたら失敗。お知らせの内容を出す
+const notice = {notice};
+assert.deepStrictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.16", notices: ["設定の知らせ", notice] }}), {{ kind: "failed", message: notice }});
+assert.strictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.16", notices: [] }}).kind, "failed");
+assert.strictEqual(L.judgeUpdateResult("2.3.16", {{ version: "2.3.17", notices: [] }}).kind, "done");
+assert.strictEqual(L.judgeUpdateResult("2.3.16", null).kind, "unknown");
+console.log("ok");
+"#
+        );
+        let has_node = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_node {
+            eprintln!("node が無いため app.js の動作確認を飛ばしました");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logic_test.js");
+        std::fs::write(&path, format!("{logic}\n{checks}")).unwrap();
+        let out = std::process::Command::new("node").arg(&path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn key_capture_result_is_reported_to_the_screen() {
+        assert_eq!(key_capture_result("ralt", None), "canceled");
+        assert_eq!(key_capture_result("ralt", Some("unknown_super_key")), "invalid");
+        assert_eq!(key_capture_result("ralt", Some("RAlt")), "same");
+        assert_eq!(key_capture_result("ralt", Some("f2")), "saved");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(dir.path().to_path_buf()));
+        ctx.set_port(18765);
+        let token = ctx.auth_token.clone();
+        let app = router(ctx.clone());
+        let (_, st) = call(&app, &token, Method::GET, "/api/state?header_only=1", Value::Null).await;
+        assert_eq!(st["key_capture"]["seq"], json!(0));
+
+        // Esc で中止したことが画面に伝わる（設定は変えない）
+        finish_key_capture(&ctx, "hotkey", None);
+        let (_, st) = call(&app, &token, Method::GET, "/api/state?header_only=1", Value::Null).await;
+        assert_eq!(st["key_capture"], json!({ "seq": 1, "result": "canceled" }));
+        let before = ctx.config.lock().unwrap().hotkey.clone();
+
+        // 変えたときは保存して「saved」
+        finish_key_capture(&ctx, "hotkey", Some("f2".into()));
+        assert_eq!(ctx.config.lock().unwrap().hotkey, "f2");
+        assert_ne!(before, "f2");
+        let (_, st) = call(&app, &token, Method::GET, "/api/state?header_only=1", Value::Null).await;
+        assert_eq!(st["key_capture"], json!({ "seq": 2, "result": "saved" }));
     }
 
     #[tokio::test]

@@ -23,6 +23,32 @@ pub enum OverlayState {
         text: String,
         can_revert_ai: bool,
     },
+    /// 貼り付けはできたが、注意がある（AI で整えられなかったなど）。右端に「取消」を出す。
+    /// `text` に改行があれば 2 行で出す。
+    DoneWarning {
+        text: String,
+    },
+    /// うまくいかなかった（聞き取れない・つながらない・マイクを使えない）。ボタンは出さない。
+    /// `text` に改行があれば 2 行で出す。
+    Error {
+        text: String,
+    },
+}
+
+impl OverlayState {
+    /// 右端の「原文へ」「取消」ボタンを出す状態か。
+    pub fn has_action_button(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::DoneWarning { .. })
+    }
+}
+
+/// カプセルの文を 1 行目と 2 行目（あれば）に分ける。2 行目が空なら 1 行で出す。
+pub fn split_overlay_label(label: &str) -> (&str, Option<&str>) {
+    match label.split_once('\n') {
+        Some((a, b)) if !b.trim().is_empty() => (a.trim(), Some(b.trim())),
+        Some((a, _)) => (a.trim(), None),
+        None => (label, None),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +258,8 @@ mod imp {
         h: i32,
         is_dark: bool,
         label: String,
+        /// 文の改行で 2 行に分けて出すか（注意・エラーのときだけ）
+        multiline: bool,
         action_btn: Option<String>,
     }
 
@@ -253,6 +281,8 @@ mod imp {
         main_font: *mut c_void,
         btn_font_px: i32,
         btn_font: *mut c_void,
+        small_font_px: i32,
+        small_font: *mut c_void,
         base_key: Option<BaseKey>,
         base_pixels: Vec<u8>,
         last_frame: Option<(BaseKey, [u8; 3], i32)>,
@@ -278,6 +308,8 @@ mod imp {
                 main_font: ptr::null_mut(),
                 btn_font_px: 0,
                 btn_font: ptr::null_mut(),
+                small_font_px: 0,
+                small_font: ptr::null_mut(),
                 base_key: None,
                 base_pixels: Vec::new(),
                 last_frame: None,
@@ -323,8 +355,13 @@ mod imp {
                 DeleteObject(self.btn_font);
                 self.btn_font = ptr::null_mut();
             }
+            if !self.small_font.is_null() {
+                DeleteObject(self.small_font);
+                self.small_font = ptr::null_mut();
+            }
             self.main_font_px = 0;
             self.btn_font_px = 0;
+            self.small_font_px = 0;
             self.w = 0;
             self.h = 0;
             self.base_key = None;
@@ -572,6 +609,18 @@ mod imp {
                         .to_string(),
                     ),
                 ),
+                OverlayState::DoneWarning { text } => (
+                    (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0), // 琥珀（注意つきで入力）
+                    text.clone(),
+                    0.0,
+                    Some("取消".to_string()),
+                ),
+                OverlayState::Error { text } => (
+                    (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0), // 琥珀（うまくいかなかった）
+                    text.clone(),
+                    0.0,
+                    None,
+                ),
                 OverlayState::Hidden => return,
             };
 
@@ -600,6 +649,10 @@ mod imp {
             h,
             is_dark,
             label,
+            multiline: matches!(
+                st,
+                OverlayState::DoneWarning { .. } | OverlayState::Error { .. }
+            ),
             action_btn,
         };
         if cache.visible
@@ -725,29 +778,71 @@ mod imp {
                 w - (16.0 * s).round() as i32
             };
             let tbuf = std::slice::from_raw_parts_mut(cache.tbits, byte_len);
-            let main_font = RenderCache::get_or_create_font(
-                &mut cache.main_font,
-                &mut cache.main_font_px,
-                (14.5 * s).round() as i32,
-                FW_MEDIUM as i32,
-            );
-            draw_text_onto_buf(
-                cache.text_dc,
-                tbuf,
-                main_font,
-                buf,
-                w,
-                h,
-                &base_key.label,
-                RECT {
-                    left: left_px,
-                    top: 0,
-                    right: right_limit,
-                    bottom: h,
-                },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                text_rgb,
-            );
+            let text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+            let lines = if base_key.multiline {
+                super::split_overlay_label(&base_key.label)
+            } else {
+                (base_key.label.as_str(), None)
+            };
+            match lines {
+                (line1, Some(line2)) => {
+                    // 2 行のときは少し小さい文字で上下に並べる
+                    let small_font = RenderCache::get_or_create_font(
+                        &mut cache.small_font,
+                        &mut cache.small_font_px,
+                        (12.5 * s).round() as i32,
+                        FW_MEDIUM as i32,
+                    );
+                    let mid = h / 2;
+                    let line_h = (17.0 * s).round() as i32;
+                    for (line, top, bottom) in
+                        [(line1, mid - line_h, mid), (line2, mid, mid + line_h)]
+                    {
+                        draw_text_onto_buf(
+                            cache.text_dc,
+                            tbuf,
+                            small_font,
+                            buf,
+                            w,
+                            h,
+                            line,
+                            RECT {
+                                left: left_px,
+                                top,
+                                right: right_limit,
+                                bottom,
+                            },
+                            text_flags,
+                            text_rgb,
+                        );
+                    }
+                }
+                (line1, None) => {
+                    let main_font = RenderCache::get_or_create_font(
+                        &mut cache.main_font,
+                        &mut cache.main_font_px,
+                        (14.5 * s).round() as i32,
+                        FW_MEDIUM as i32,
+                    );
+                    draw_text_onto_buf(
+                        cache.text_dc,
+                        tbuf,
+                        main_font,
+                        buf,
+                        w,
+                        h,
+                        line1,
+                        RECT {
+                            left: left_px,
+                            top: 0,
+                            right: right_limit,
+                            bottom: h,
+                        },
+                        text_flags,
+                        text_rgb,
+                    );
+                }
+            }
 
             if let (Some(btn_label), Some((bx0, by0, bx1, by1))) =
                 (base_key.action_btn.as_deref(), btn_rect)
@@ -866,7 +961,7 @@ mod imp {
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 let is_done = current_lock()
                     .lock()
-                    .map(|g| matches!(*g, OverlayState::Done { .. }))
+                    .map(|g| g.has_action_button())
                     .unwrap_or(false);
                 if is_done {
                     let (w, h, s) = pill_size();
@@ -1137,3 +1232,30 @@ mod imp {
 }
 
 pub use imp::{set_global_pinned_position, set_global_theme, RecordingOverlay};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_split_into_two_lines_only_when_second_line_has_text() {
+        assert_eq!(
+            split_overlay_label("AI で整えられませんでした\n時間切れ"),
+            ("AI で整えられませんでした", Some("時間切れ"))
+        );
+        assert_eq!(split_overlay_label("聞き取れませんでした"), ("聞き取れませんでした", None));
+        assert_eq!(split_overlay_label("聞き取れませんでした\n  "), ("聞き取れませんでした", None));
+    }
+
+    #[test]
+    fn only_finished_states_have_the_undo_button() {
+        assert!(OverlayState::DoneWarning { text: "x".into() }.has_action_button());
+        assert!(OverlayState::Done {
+            text: "x".into(),
+            can_revert_ai: false
+        }
+        .has_action_button());
+        assert!(!OverlayState::Error { text: "x".into() }.has_action_button());
+        assert!(!OverlayState::Transcribing.has_action_button());
+    }
+}
