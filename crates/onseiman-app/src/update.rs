@@ -205,8 +205,6 @@ mod tests {
         // 鍵が無いあいだは、署名が無くても・壊れていても、今までどおり進む
         assert_eq!(check_sums_signature(&[], sums, None), Ok(SignatureCheck::Skipped));
         assert_eq!(check_sums_signature(&[], sums, Some("???")), Ok(SignatureCheck::Skipped));
-        // 埋め込んだ鍵は、いまは空（本物の鍵を作ったら入れる）
-        assert!(crate::update_pubkey::UPDATE_PUBLIC_KEYS.is_empty());
     }
 
     #[test]

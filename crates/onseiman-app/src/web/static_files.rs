@@ -260,7 +260,9 @@ mod tests {
     /// 画面（app.js）の「判断だけの関数」を node で動かして確かめる（node が無い環境では中身の有無だけ見る）
     #[test]
     fn app_js_logic_helpers_behave() {
-        let src = include_str!("../../../../client/web/app.js");
+        // 取り出し方によって改行が CRLF になっていても同じように確かめられるよう、LF にそろえる
+        let src = include_str!("../../../../client/web/app.js").replace("\r\n", "\n");
+        let src = src.as_str();
         let start = src.find("// ---- 判断だけの関数（").expect("判断だけの関数の始まり");
         let end = src.find("// ---- 判断だけの関数 ここまで ----").expect("判断だけの関数の終わり");
         let logic = &src[start..end];
