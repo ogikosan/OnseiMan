@@ -208,6 +208,13 @@ fn main() {
     if args.setup {
         std::process::exit(run_setup(&args.root, args.model.as_deref()));
     }
+    // Mac の自動起動（launchd）が書き足すログが、際限なく大きくならないようにする
+    for name in ["server.log", "ollama.log"] {
+        let path = args.root.join("logs").join(name);
+        if let Ok(true) = onseiman_server::trim_log_file(&path, onseiman_server::SERVER_LOG_MAX_BYTES) {
+            log!("ログが大きくなったため {name}.1 へ写して空にしました");
+        }
+    }
     let data_dir = std::env::var_os("ONSEIMAN_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| args.root.join("server_data"));

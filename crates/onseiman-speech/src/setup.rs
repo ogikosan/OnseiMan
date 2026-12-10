@@ -439,6 +439,65 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// ダウンロードのほかに空けておく余裕（展開や一時ファイルのぶん）
+const FREE_SPACE_MARGIN: u64 = 200 * 1024 * 1024;
+
+/// `dir` があるドライブの空き容量（バイト）。調べられなければ None
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut avail: u64 = 0;
+        // SAFETY: 終わりに 0 を付けた UTF-16 のパスと、書き込める u64 を渡す
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: 終わりに 0 の付いたパスと、書き込める statvfs を渡す
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        // 型の幅は OS ごとに違うので u64 にそろえる
+        #[allow(clippy::unnecessary_cast)]
+        let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+        Some(avail)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// ダウンロードを始めてよいか。空きが分からないときは止めずに進む
+pub fn check_free_space(free: Option<u64>, remaining: u64, label: &str) -> Result<(), String> {
+    let Some(free) = free else {
+        return Ok(());
+    };
+    let need = remaining.saturating_add(FREE_SPACE_MARGIN);
+    if free >= need {
+        return Ok(());
+    }
+    let short_gb = (need - free) as f64 / 1_000_000_000.0;
+    Err(format!(
+        "{label}: 空きが足りません（あと {:.1}GB 必要です）",
+        (short_gb * 10.0).ceil() / 10.0
+    ))
+}
+
 /// 取ってきて、確認の値が合えば dest に置く。途中で止まったものは、次は続きから取る。
 ///
 /// `expected_len` は、取ってくるものの大きさが前もって分かるときに渡す。
@@ -489,11 +548,16 @@ fn download(
     if have > 0 && resp.status() != 206 {
         have = 0; // 続きから取れない場所だった。はじめから
     }
-    let total = have
-        + resp
-            .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+    let remaining = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| expected_len.map(|n| n.saturating_sub(have)))
+        .unwrap_or(0);
+    let total = have + remaining;
+    // 始める前に空きを調べる（途中で分かりにくい書き込みのエラーにしない）
+    if let Some(parent) = part.parent() {
+        check_free_space(free_space(parent), remaining, label)?;
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -883,6 +947,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![None, None]);
+    }
+
+    #[test]
+    fn download_is_refused_when_the_disk_is_too_full() {
+        let gb = 1_000_000_000u64;
+        // 2.29GB のモデルに 1GB しか空いていない
+        let err = check_free_space(Some(gb), 2_290_000_000, "モデル").unwrap_err();
+        assert!(err.contains("空きが足りません"), "{err}");
+        assert!(err.contains("あと 1.5GB 必要です"), "{err}");
+        // 十分に空いていれば進む
+        assert!(check_free_space(Some(10 * gb), 2_290_000_000, "モデル").is_ok());
+        // 空きを調べられない環境では止めない
+        assert!(check_free_space(None, u64::MAX, "モデル").is_ok());
+    }
+
+    #[test]
+    fn free_space_can_be_read_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(free_space(tmp.path()).is_some_and(|n| n > 0));
     }
 
     #[test]

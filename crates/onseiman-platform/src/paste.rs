@@ -173,6 +173,10 @@ fn emit_paste_log(msg: &str) {
     }
 }
 
+/// 元のクリップボードを全部は退避できない（大きすぎる・戻せない形式がある）ため、
+/// クリップボードに触らず貼り付けを見送ったときの `PasteResult::reason`
+pub const REASON_CLIPBOARD_NOT_SAVED: &str = "clipboard_not_saved";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteResult {
     pub ok: bool,
@@ -462,7 +466,8 @@ mod imp {
         )));
         let state_worker = Arc::clone(&state);
         let text_owned = text.to_string();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, ()>>();
+        // Err(true) は「元のクリップボードを守るため、触らずにやめた」
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, bool>>();
         // 受け取られたかを待つ呼び出しだけ、見張りの結果を受け取る口を作る
         let (outcome_tx, outcome_rx) = match wait_receipt {
             Some(_) => {
@@ -493,7 +498,7 @@ mod imp {
                     ptr::null(),
                 );
                 if hwnd.is_null() {
-                    let _ = ready_tx.send(Err(()));
+                    let _ = ready_tx.send(Err(false));
                     return;
                 }
 
@@ -510,14 +515,19 @@ mod imp {
                 // WM_RENDERFORMAT / WM_DESTROYCLIPBOARD を取りこぼさないよう、クリップボード登録前に設定する
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
 
-                let Some((snapshot, _)) =
-                    clipboard::capture_and_publish_delayed_for_paste(hwnd, restore_clipboard)
-                else {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(ctx_ptr));
-                    DestroyWindow(hwnd);
-                    let _ = ready_tx.send(Err(()));
-                    return;
+                let snapshot = match clipboard::capture_and_publish_delayed_for_paste(
+                    hwnd,
+                    restore_clipboard,
+                ) {
+                    Ok((snapshot, _)) => snapshot,
+                    Err(e) => {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        drop(Box::from_raw(ctx_ptr));
+                        DestroyWindow(hwnd);
+                        let _ = ready_tx
+                            .send(Err(e == clipboard::PublishError::CannotRestoreAll));
+                        return;
+                    }
                 };
                 *(*ctx_ptr).snapshot.borrow_mut() = snapshot;
 
@@ -548,6 +558,16 @@ mod imp {
 
         let hwnd_isize = match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(h)) => h,
+            Ok(Err(true)) => {
+                let _ = join.join();
+                emit_paste_log("clip_restore: skipped_paste_cannot_save_all_formats");
+                return Ok(PasteResult {
+                    ok: false,
+                    reason: REASON_CLIPBOARD_NOT_SAVED,
+                    clipboard_kept: false,
+                    hwnd: fg as isize,
+                });
+            }
             _ => {
                 let _ = join.join();
                 return Err(());
@@ -613,7 +633,8 @@ mod imp {
                     wScan: 0,
                     dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
-                    dwExtraInfo: 0,
+                    // キーの見張りが自分の入力と分かるように目印を付ける
+                    dwExtraInfo: crate::hotkey::SELF_INPUT_MARK,
                 },
             },
         }
@@ -814,6 +835,15 @@ mod imp {
         } else {
             None
         };
+        if snapshot.as_ref().is_some_and(|s| !s.is_complete()) {
+            // 元の内容を全部は戻せないので、クリップボードに触らずにやめる
+            return PasteResult {
+                ok: false,
+                reason: REASON_CLIPBOARD_NOT_SAVED,
+                clipboard_kept: false,
+                hwnd: fg as isize,
+            };
+        }
         let Some(paste_seq) = clipboard::set_text_for_paste(text) else {
             return PasteResult {
                 ok: false,

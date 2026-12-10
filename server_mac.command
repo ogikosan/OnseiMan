@@ -1,6 +1,6 @@
 #!/bin/bash
 # OnseiMan の認識サーバーを、この Mac に準備する（ダブルクリックで実行）。
-# 準備が済むと、Mac を起動するたびに自動で動きます。やめるときは server_mac_remove.command。
+# 準備が済むと、この Mac にログインすると自動で動きます（自動ログインにしておけば電源を入れるだけで動きます）。やめるときは server_mac_remove.command。
 cd "$(dirname "$0")" || exit 1
 echo "OnseiMan のサーバーを、この Mac に準備します（はじめては 10 分ほどかかります）"
 echo

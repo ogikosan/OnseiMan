@@ -403,7 +403,7 @@
                         <b>使うあいだは、出てきた黒い窓を閉じないでください。</b></li>
                       <li><b>Mac のとき</b>：<code>server_mac.command</code> をダブルクリック（Python は不要です）。
                         データのダウンロードを含め約 10分かかります。「開けません」と出たら右クリック→「開く」。
-                        一度済めば起動のたびに自動で動きます。やめるときは <code>server_mac_remove.command</code>。</li>
+                        一度済めば、その Mac にログインすると自動で動きます（自動ログインにしておくと電源を入れるだけで動きます）。やめるときは <code>server_mac_remove.command</code>。</li>
                       <li>こちらに戻って「パソコンをさがす」を押す</li>
                     </ol>
                     <p class="muted">見つからないとき：同じ Wi-Fi または Tailscale につながっているか、サーバーが起動しているかを確かめてください。
@@ -439,8 +439,8 @@
               </div>
               <div class="form-row">
                 <label class="lbl" for="set-max-sec">録音の上限</label>
-                <input type="number" min="10" max="600" id="set-max-sec" class="inp inp-num">
-                <span class="muted">秒</span>
+                <input type="number" min="10" max="300" id="set-max-sec" class="inp inp-num">
+                <span class="muted">秒（300 秒まで。1 回で文字にできる長さです）</span>
               </div>
               <label class="switch"><input type="checkbox" id="set-mute-other"><span class="track"></span><span>録音している間、動画や音楽の音を消す</span></label>
               <label class="switch"><input type="checkbox" id="set-beep"><span class="track"></span><span>録音の開始・終了で音を鳴らす</span></label>

@@ -267,7 +267,8 @@ pub struct AppContext {
     pub pending_tab: Mutex<String>,
     pub latest_update: Mutex<Option<Value>>,
     pub mic_test: Mutex<MicTestState>,
-    pub chatgpt_signing_in: Mutex<bool>,
+    /// ChatGPT のサインインの待ち受け（押し直すと前の待ち受けを打ち切る）
+    pub chatgpt_signing_in: Mutex<chatgpt_auth::SignInSlot>,
     pub chatgpt_error: Mutex<String>,
     pub dict_sync_status: Mutex<Value>,
     pub local_setup: Mutex<LocalSetupState>,
@@ -379,7 +380,7 @@ impl AppContext {
             pending_tab: Mutex::new(String::new()),
             latest_update: Mutex::new(None),
             mic_test: Mutex::new(MicTestState::default()),
-            chatgpt_signing_in: Mutex::new(false),
+            chatgpt_signing_in: Mutex::new(chatgpt_auth::SignInSlot::default()),
             chatgpt_error: Mutex::new(String::new()),
             dict_sync_status: Mutex::new(json!({})),
             local_setup: Mutex::new(LocalSetupState::default()),
@@ -608,6 +609,13 @@ pub fn revert_last_ai_paste_checked(
         cfg.clipboard_restore_delay_ms,
         rec.target_hwnd,
     );
+    if crate::failure_text::paste_skipped_to_keep_clipboard(pr.reason) {
+        // コピー中の大きな内容を守るため、クリップボードには触らない
+        return Err(
+            "コピー中の大きな内容を守るため、AI 整形前の文を入力しませんでした（履歴から使えます）"
+                .into(),
+        );
+    }
     if !pr.ok {
         let _ = clipboard::set_text(&rec.pre_llm_text);
         return Err(
@@ -1819,10 +1827,14 @@ async fn post_settings(State(ctx): State<Arc<AppContext>>, Json(body): Json<Valu
         .get("max_duration_sec")
         .and_then(|v| v.as_f64())
         .unwrap_or(120.0);
-    if !(5.0..=3600.0).contains(&max_sec) {
+    // 1 回で文字にできるのは 300 秒まで（このパソコンでもサーバーでも）
+    if !(onseiman_core::config::MIN_MAX_RECORDING_SEC
+        ..=onseiman_core::config::MAX_RECORDING_SEC)
+        .contains(&max_sec)
+    {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "最長の録音は 5〜3600 秒にしてください" }),
+            json!({ "ok": false, "error": max_recording_error_text() }),
         );
     }
     let silence_sec = body
@@ -2266,7 +2278,11 @@ async fn get_chatgpt_status(State(ctx): State<Arc<AppContext>>) -> Response {
             json!({ "ok": false, "error": "状態の取得に失敗しました" }),
         );
     };
-    let signing_in = *ctx.chatgpt_signing_in.lock().unwrap();
+    let signing_in = ctx
+        .chatgpt_signing_in
+        .lock()
+        .map(|s| s.is_active())
+        .unwrap_or(false);
     let error = ctx.chatgpt_error.lock().unwrap().clone();
     json_no_store(
         StatusCode::OK,
@@ -2281,26 +2297,34 @@ async fn get_chatgpt_status(State(ctx): State<Arc<AppContext>>) -> Response {
 }
 
 async fn post_chatgpt_signin(State(ctx): State<Arc<AppContext>>) -> Response {
-    {
-        let mut flag = ctx.chatgpt_signing_in.lock().unwrap();
-        if *flag {
-            return json_no_store(StatusCode::OK, json!({ "ok": true }));
-        }
-        *flag = true;
-    }
+    // 待ち受け中にもう一度押されたら（タブを閉じてやり直したいとき）、前の待ち受けを打ち切って作り直す
+    let (id, cancel, replaced) = {
+        let mut slot = ctx
+            .chatgpt_signing_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.start()
+    };
     if let Ok(mut err) = ctx.chatgpt_error.lock() {
         err.clear();
     }
     let ctx_bg = Arc::clone(&ctx);
     std::thread::spawn(move || {
-        let res = chatgpt_auth::sign_in(&ctx_bg.root_dir);
-        if let Err(e) = res {
+        if replaced {
+            // 前の待ち受けが受け口を閉じるのを少し待つ（同じ受け口を使えるように）
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let res = chatgpt_auth::sign_in(&ctx_bg.root_dir, &cancel);
+        let current = ctx_bg
+            .chatgpt_signing_in
+            .lock()
+            .map(|mut s| s.finish(id))
+            .unwrap_or(false);
+        // 打ち切った古い待ち受けの結果は、新しい待ち受けの表示に混ぜない
+        if let (true, Err(e)) = (current, res) {
             if let Ok(mut err) = ctx_bg.chatgpt_error.lock() {
                 *err = e;
             }
-        }
-        if let Ok(mut flag) = ctx_bg.chatgpt_signing_in.lock() {
-            *flag = false;
         }
     });
     json_no_store(StatusCode::OK, json!({ "ok": true }))
@@ -3275,6 +3299,15 @@ async fn post_notices_ack(State(ctx): State<Arc<AppContext>>) -> Response {
         g.clear();
     }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// 最長の録音が範囲外のときの文
+fn max_recording_error_text() -> String {
+    format!(
+        "最長の録音は {}〜{} 秒にしてください",
+        onseiman_core::config::MIN_MAX_RECORDING_SEC,
+        onseiman_core::config::MAX_RECORDING_SEC
+    )
 }
 
 /// 更新用の PowerShell スクリプト（Windows PowerShell 5.1 で動く書き方にする）。
@@ -4618,6 +4651,9 @@ mod tests {
         assert!(!preview.contains(".split("), "{preview}");
         // やめるキーは手で打つ欄ではなく、押して選ぶ
         let html = include_str!("../../../client/web/index.html");
+        // 録音の上限の入力欄は、1 回で文字にできる長さ（300 秒）までにする
+        assert!(html.contains(r#"max="300" id="set-max-sec""#));
+        assert_eq!(max_recording_error_text(), "最長の録音は 5〜300 秒にしてください");
         assert!(!html.contains(r#"<input type="text" id="set-cancel-key""#));
         assert!(html.contains(r#"id="btn-cap-cancel""#));
         assert!(src.contains("\"/api/capture_cancel_key\""));

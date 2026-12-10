@@ -4,8 +4,22 @@ rem Keep this file ASCII-only.
 cd /d "%~dp0"
 if exist "onseiman-server.exe" (
     "onseiman-server.exe" setup --root "%~dp0"
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Could not prepare the speech parts. See the messages above.
+        echo Check your internet connection and free disk space, then run this file again.
+        pause
+        exit /b 1
+    )
     "onseiman-server.exe" --host 0.0.0.0 --port 8765 --root "%~dp0"
-    exit /b %errorlevel%
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] The server stopped because of an error. See the messages above.
+        echo If another OnseiMan server is already running, close it first.
+        pause
+        exit /b 1
+    )
+    exit /b 0
 )
 echo [ERROR] onseiman-server.exe not found.
 echo.

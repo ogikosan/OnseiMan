@@ -38,13 +38,15 @@ fn play_beep(enabled: bool, freq: u32, duration_ms: u32) {
 }
 
 fn append_log(root: &Path, msg: &str) {
+    // 回すのと書き足すのが、複数の係で重ならないようにする
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = root.join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("onseiman.log"))
-    {
+    let path = dir.join("onseiman.log");
+    // 上限を超えたら onseiman.log.1 に回して新しく始める（1 世代だけ）
+    let _ = housekeeping::rotate_log_if_large(&path, housekeeping::LOG_MAX_BYTES);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(f, "{ts} {msg}");
     }
@@ -117,6 +119,7 @@ use tokio::sync::Notify;
 
 use onseiman_app::chatgpt_auth;
 use onseiman_app::failure_text;
+use onseiman_app::housekeeping;
 use onseiman_app::pipeline::format_utterance_with_hooks;
 use onseiman_app::transcriber::HybridTranscriber;
 use onseiman_app::voice_queue::{audio_file_name, VoiceActivity, VoiceQueue};
@@ -291,6 +294,22 @@ async fn main() {
             }
         };
 
+    // 昔の版が残したファイル・古い控え・設定画面用ブラウザーの一時データを裏で片付ける。
+    // ブラウザーの一時データは、ブラウザーを開いていないときだけ消す（設定画面はこれが終わってから開く）
+    let (cleanup_done_tx, cleanup_done_rx) = mpsc::channel::<()>();
+    {
+        let root = ctx.root_dir.clone();
+        thread::spawn(move || {
+            let profile = root.join("logs").join("browser_profile");
+            let browser_open = housekeeping::browser_profile_in_use(&profile);
+            let report = housekeeping::run_startup_cleanup(&root, &profile, browser_open);
+            let _ = cleanup_done_tx.send(());
+            if let Some(line) = report.log_line(&root) {
+                append_log(&root, &line);
+            }
+        });
+    }
+
     // 前回の更新が途中で失敗していたら、理由を記録して画面で知らせる（読んだら消す）
     if let Some(reason) = ctx.take_update_failure() {
         append_log(
@@ -360,7 +379,11 @@ async fn main() {
         tray_tx,
     ));
     append_log(&ctx.root_dir, &format!("tray_add={}", tray.is_added()));
+    // トレイの「コピー」「再認識」の結果をカプセルで知らせる（カプセルは後で作るので、できたら入れる）
+    let tray_overlay: Arc<std::sync::OnceLock<(Arc<RecordingOverlay>, Arc<AtomicU64>)>> =
+        Arc::new(std::sync::OnceLock::new());
     {
+        let tray_overlay = Arc::clone(&tray_overlay);
         let url_tray = url.clone();
         let profile = ctx.root_dir.join("logs").join("browser_profile");
         let shutdown_tray = Arc::clone(&shutdown);
@@ -402,18 +425,28 @@ async fn main() {
                         open_or_focus_browser(&ctx_tray, &url_tray, "help", Some(&profile))
                     }
                     TrayEvent::CopyLast => {
-                        if let Ok(h) = ctx_tray.history.lock() {
-                            if let Some(first) = h.get_history().into_iter().next() {
-                                if !first.text.is_empty() {
-                                    let _ = onseiman_platform::clipboard::set_text(&first.text);
-                                }
-                            }
-                        }
+                        let latest = ctx_tray.history.lock().ok().and_then(|h| {
+                            h.get_history()
+                                .into_iter()
+                                .next()
+                                .map(|e| e.text)
+                                .filter(|t| !t.is_empty())
+                        });
+                        let copied =
+                            latest.map(|t| onseiman_platform::clipboard::set_text(&t));
+                        let (ok, text) = failure_text::tray_copy_text(copied);
+                        notify_tray_result(&ctx_tray, &tray_overlay, ok, text.into());
                     }
                     TrayEvent::RetranscribeLast => {
                         let c = ctx_tray.clone();
+                        let ov = Arc::clone(&tray_overlay);
                         thread::spawn(move || {
-                            let _ = retranscribe_latest(&c);
+                            let res = retranscribe_latest(&c);
+                            if let Err(ref e) = res {
+                                append_log(&c.root_dir, &format!("トレイの再認識に失敗: {e}"));
+                            }
+                            let (ok, text) = failure_text::tray_retranscribe_text(&res);
+                            notify_tray_result(&c, &ov, ok, text);
                         });
                     }
                     TrayEvent::CaptureHotkey => {
@@ -464,6 +497,7 @@ async fn main() {
     // 非アクティブ・最前面カプセルオーバーレイ
     let overlay = Arc::new(RecordingOverlay::start());
     let overlay_gen = Arc::new(AtomicU64::new(0));
+    let _ = tray_overlay.set((Arc::clone(&overlay), Arc::clone(&overlay_gen)));
     {
         let init_cfg = ctx.config.lock().unwrap().clone();
         overlay.set_theme(&init_cfg.ui_theme);
@@ -674,12 +708,16 @@ async fn main() {
         let ctx_open = ctx.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(150));
+            // ブラウザーの一時データの片付けが終わってから開く（長くは待たない）
+            let _ = cleanup_done_rx.recv_timeout(Duration::from_secs(10));
             open_or_focus_browser(&ctx_open, &url_open, "history", Some(&profile));
         });
     }
 
+    let root_serve = ctx.root_dir.clone();
+    let shutdown_after_error = Arc::clone(&shutdown);
     let app = router(ctx);
-    axum::serve(
+    let served = axum::serve(
         listener.tap_io(|s| {
             let _ = s.set_nodelay(true);
         }),
@@ -691,8 +729,16 @@ async fn main() {
                 _ = shutdown.notified() => {}
             }
         })
-        .await
-        .expect("Web UI サーバーでエラーが起きました");
+        .await;
+    // 管理画面のサーバーが止まっても、音声入力（キーの見張り・録音・貼り付け）は動かし続ける。
+    // トレイの「終了」か Ctrl+C まで待つ
+    if let Some(line) = failure_text::web_server_stopped_log(&served) {
+        append_log(&root_serve, &line);
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_after_error.notified() => {}
+        }
+    }
     let _ = std::fs::remove_file(&runtime_path);
 }
 
@@ -728,6 +774,39 @@ fn show_overlay_briefly(
             ov_hide.set_state(OverlayState::Hidden);
         }
     });
+}
+
+/// トレイの操作の結果をカプセルで短く知らせる（録音中・処理中はその表示を優先して出さない）
+fn notify_tray_result(
+    ctx: &AppContext,
+    slot: &std::sync::OnceLock<(Arc<RecordingOverlay>, Arc<AtomicU64>)>,
+    ok: bool,
+    text: String,
+) {
+    let (beep_enabled, show_ov) = ctx
+        .config
+        .lock()
+        .map(|c| (c.beep_enabled, c.show_overlay))
+        .unwrap_or((true, true));
+    if !ok {
+        play_beep(beep_enabled, 300, 100);
+    }
+    if !show_ov || ctx.voice_busy_reason().is_some() {
+        return;
+    }
+    let Some((ov, gen)) = slot.get() else {
+        return;
+    };
+    gen.fetch_add(1, Ordering::SeqCst);
+    let state = if ok {
+        OverlayState::Done {
+            text,
+            can_revert_ai: false,
+        }
+    } else {
+        OverlayState::Error { text }
+    };
+    show_overlay_briefly(ov, gen, state, if ok { 1800 } else { failure_text::ERROR_OVERLAY_MS });
 }
 
 /// 作業の係へ渡す、1 つの発話の「聞き取り→整形→貼り付け」
@@ -1289,11 +1368,16 @@ fn start_hotkey_loop(
                                     !private_session,
                                 );
                                 let mut text_on_clipboard = pr.clipboard_kept;
-                                if failure_text::should_copy_after_paste_failure(
-                                    pr.ok,
-                                    pr.clipboard_kept,
-                                    private_session,
-                                ) {
+                                // コピー中の内容を守るために見送ったときは、クリップボードに触らない
+                                let kept_users_clipboard =
+                                    failure_text::paste_skipped_to_keep_clipboard(pr.reason);
+                                if !kept_users_clipboard
+                                    && failure_text::should_copy_after_paste_failure(
+                                        pr.ok,
+                                        pr.clipboard_kept,
+                                        private_session,
+                                    )
+                                {
                                     text_on_clipboard =
                                         onseiman_platform::clipboard::set_text(&formatted.text);
                                 }
@@ -1414,7 +1498,16 @@ fn start_hotkey_loop(
                                         },
                                     );
                                 }
-                                if !pr.ok {
+                                if kept_users_clipboard {
+                                    // 元のクリップボードを戻しきれないので、貼り付けを見送った（文は履歴に残る）
+                                    play_beep(cfg.beep_enabled, 300, 120);
+                                    showed_done = notify(
+                                        OverlayState::Error {
+                                            text: failure_text::CLIPBOARD_KEPT_TEXT.into(),
+                                        },
+                                        4000,
+                                    );
+                                } else if !pr.ok {
                                     // 貼り付け先が受け取らなかった。文はクリップボードに残し、貼り方を知らせる
                                     play_beep(cfg.beep_enabled, 300, 120);
                                     showed_done = notify(

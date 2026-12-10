@@ -1,11 +1,22 @@
 //! グローバルホットキー監視のイベント型とプラットフォーム起動口。
 //!
 //! Windows では `WH_KEYBOARD_LL` と `WH_MOUSE_LL` を専用のメッセージループスレッドで回す。
-//! 自前の `SendInput`（`LLKHF_INJECTED` / `LLMHF_INJECTED`）は無視する。
+//! 自前の `SendInput`（`dwExtraInfo` に [`SELF_INPUT_MARK`] を付けたもの）だけを無視し、
+//! AutoHotkey・PowerToys などほかの道具が作ったキー入力は録音キーとして受け付ける。
 
 use std::time::{Duration, Instant};
 
 use crate::binding::Binding;
+
+/// OnseiMan が `SendInput` で送るキー入力に付ける目印（`dwExtraInfo`）。
+/// キーの見張りは、この目印の付いた入力だけを自分のものとして無視する
+pub const SELF_INPUT_MARK: usize = 0x4F4E_534D; // "ONSM"
+
+/// キーの見張りで無視する入力か（OnseiMan 自身が送ったもの）。
+/// `injected` は、ソフトが作った入力の印（`LLKHF_INJECTED` / `LLMHF_INJECTED`）
+pub fn is_own_input(injected: bool, extra_info: usize) -> bool {
+    injected && extra_info == SELF_INPUT_MARK
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -308,8 +319,8 @@ mod imp {
     unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
-            // 自前の SendInput（LLKHF_INJECTED = 0x10）は無視する
-            if (info.flags & 0x10) == 0 {
+            // 自前の SendInput（LLKHF_INJECTED = 0x10 かつ目印付き）だけを無視する
+            if !super::is_own_input((info.flags & 0x10) != 0, info.dwExtraInfo) {
                 let is_down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
                 let is_up = wparam == WM_KEYUP as WPARAM || wparam == WM_SYSKEYUP as WPARAM;
                 if (is_down || is_up)
@@ -339,8 +350,8 @@ mod imp {
             )
         {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
-            // LLMHF_INJECTED = 0x01
-            if (info.flags & 0x01) == 0 {
+            // 自前の入力（LLMHF_INJECTED = 0x01 かつ目印付き）だけを無視する
+            if !super::is_own_input((info.flags & 0x01) != 0, info.dwExtraInfo) {
                 let (btn, is_down, is_up) = match wp {
                     WM_MBUTTONDOWN => (Some(MouseButton::Middle), true, false),
                     WM_MBUTTONUP => (Some(MouseButton::Middle), false, true),
@@ -836,6 +847,36 @@ mod tests {
             cancel: Some(Binding::Key(0x1B)),
             suppress: true,
         }
+    }
+
+    #[test]
+    fn only_our_own_marked_input_is_ignored() {
+        // 手で押したキー
+        assert!(!is_own_input(false, 0));
+        // AutoHotkey・PowerToys などが作ったキー（目印なし・別の目印）は受け付ける
+        assert!(!is_own_input(true, 0));
+        assert!(!is_own_input(true, 0x1234));
+        // OnseiMan 自身が送ったキーだけ無視する
+        assert!(is_own_input(true, SELF_INPUT_MARK));
+        // 目印の値だけ同じでも、ソフトが作った入力でなければ無視しない
+        assert!(!is_own_input(false, SELF_INPUT_MARK));
+    }
+
+    /// 目印を付け忘れた SendInput が残らないこと（dwExtraInfo: 0 で送っていない）
+    #[test]
+    fn every_send_input_in_this_crate_carries_the_mark() {
+        for (name, src) in [
+            ("paste.rs", include_str!("paste.rs")),
+            ("watchdog.rs", include_str!("watchdog.rs")),
+            ("hotkey.rs", include_str!("hotkey.rs")),
+        ] {
+            assert!(
+                !src.contains(&["dwExtraInfo", ": 0,"].concat()),
+                "{name} に目印の無いキー入力がある"
+            );
+        }
+        assert!(include_str!("paste.rs").contains("dwExtraInfo: crate::hotkey::SELF_INPUT_MARK"));
+        assert!(include_str!("watchdog.rs").contains("dwExtraInfo: crate::hotkey::SELF_INPUT_MARK"));
     }
 
     #[test]

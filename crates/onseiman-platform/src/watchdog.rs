@@ -40,7 +40,8 @@ pub fn release_stuck_modifiers() {
                         wScan: 0,
                         dwFlags: KEYEVENTF_KEYUP,
                         time: 0,
-                        dwExtraInfo: 0,
+                        // キーの見張りが自分の入力と分かるように目印を付ける
+                        dwExtraInfo: crate::hotkey::SELF_INPUT_MARK,
                     },
                 },
             });

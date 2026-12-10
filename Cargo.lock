@@ -1116,11 +1116,13 @@ name = "onseiman-speech"
 version = "2.3.16"
 dependencies = [
  "base64",
+ "libc",
  "onseiman-core",
  "serde_json",
  "sha2",
  "tempfile",
  "ureq",
+ "windows-sys 0.59.0",
  "zip",
 ]
 

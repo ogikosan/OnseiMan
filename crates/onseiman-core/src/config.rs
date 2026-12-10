@@ -135,6 +135,7 @@ pub struct ClientConfig {
     pub suppress_hotkey: bool,
     #[serde(default = "d_min_dur")]
     pub min_duration_sec: f64,
+    /// 最長の録音（秒）。[`MAX_RECORDING_SEC`] を超える値は読み込み時に丸める
     #[serde(default = "d_max_dur")]
     pub max_duration_sec: f64,
     #[serde(default = "d_sample_rate")]
@@ -322,7 +323,14 @@ impl ClientConfig {
     /// 設定を読み、問題があればその中身も返す。
     /// - 一部の項目だけ型が違う: その項目だけ初期値にして、残りは生かす
     /// - JSON として読めない: 元のファイルを `config.json.broken-<日時>` へ退避して初期値で始める
+    /// - 最長の録音が、実際に文字にできる長さを超えていたら丸める
     pub fn load_with_report(path: &Path) -> (Self, Option<ConfigLoadIssue>) {
+        let (mut cfg, issue) = Self::load_with_report_unclamped(path);
+        cfg.max_duration_sec = clamp_max_recording_sec(cfg.max_duration_sec);
+        (cfg, issue)
+    }
+
+    fn load_with_report_unclamped(path: &Path) -> (Self, Option<ConfigLoadIssue>) {
         if !path.exists() {
             let cfg = Self::default();
             let _ = cfg.save(path);
@@ -442,8 +450,37 @@ impl ClientConfig {
     }
 }
 
+/// 1 回の録音で文字にできる長さの上限（秒）。
+/// このパソコンでの聞き取りも、サーバー（onseiman-server の Limits）も、これより長い音声は受け付けない
+pub const MAX_RECORDING_SEC: f64 = 300.0;
+/// 最長の録音に設定できる下限（秒）
+pub const MIN_MAX_RECORDING_SEC: f64 = 5.0;
+
+/// 最長の録音（秒）を、設定できる範囲に収める（読めない値は上限にする）
+pub fn clamp_max_recording_sec(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(MIN_MAX_RECORDING_SEC, MAX_RECORDING_SEC)
+    } else {
+        MAX_RECORDING_SEC
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_long_max_recording_is_rounded_to_what_can_be_transcribed() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(&path, r#"{"max_duration_sec": 3600}"#).unwrap();
+        assert_eq!(ClientConfig::load(&path).max_duration_sec, MAX_RECORDING_SEC);
+        std::fs::write(&path, r#"{"max_duration_sec": 120}"#).unwrap();
+        assert_eq!(ClientConfig::load(&path).max_duration_sec, 120.0);
+        assert_eq!(clamp_max_recording_sec(1.0), MIN_MAX_RECORDING_SEC);
+        assert_eq!(clamp_max_recording_sec(f64::NAN), MAX_RECORDING_SEC);
+        assert!(ClientConfig::default().max_duration_sec <= MAX_RECORDING_SEC);
+    }
+
     use super::*;
     use std::sync::Arc;
 

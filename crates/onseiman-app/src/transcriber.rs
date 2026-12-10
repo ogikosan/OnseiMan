@@ -630,7 +630,10 @@ impl HybridTranscriber {
         }
 
         if !Self::uses_servers(cfg) || self.local_fallback_usable(cfg) {
-            let text = self.transcribe_local(cfg, wav_bytes, hotwords, readings, transcript_mode)?;
+            // 予備でも失敗したら、先に起きたサーバーのエラーも捨てずに伝える（ログに両方残る）
+            let text = self
+                .transcribe_local(cfg, wav_bytes, hotwords, readings, transcript_mode)
+                .map_err(|local_err| combine_fallback_error(&last_err, &local_err))?;
             if let Ok(mut st) = self.state.lock() {
                 st.last_backend_status = "Local".into();
             }
@@ -801,7 +804,7 @@ impl HybridTranscriber {
     ) -> Result<String, String> {
         let eng = self.ensure_local_engine(cfg)?;
         let (samples, sr) =
-            decode_wav(wav_bytes, Some(300.0)).map_err(|e| format!("WAV エラー: {e:?}"))?;
+            decode_wav(wav_bytes, Some(onseiman_core::config::MAX_RECORDING_SEC)).map_err(|e| format!("WAV エラー: {e:?}"))?;
         let max_seg = eng.max_segment_sec();
         let pieces = split_on_pauses_tagged(
             &samples,
@@ -831,9 +834,34 @@ impl HybridTranscriber {
     }
 }
 
+/// サーバーで失敗したあと、このパソコンの予備でも失敗したときのエラー。
+/// 最後に失敗した予備のエラーを先に置き、サーバーのエラーも後ろに残す
+fn combine_fallback_error(server_err: &str, local_err: &str) -> String {
+    if server_err.trim().is_empty() {
+        local_err.to_string()
+    } else {
+        format!("{local_err}（その前にサーバーでも失敗: {server_err}）")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_failure_keeps_both_errors() {
+        let e = combine_fallback_error("LAN サーバー http://a:8765 が 500 を返しました", "WAV エラー: Invalid");
+        assert!(e.starts_with("WAV エラー: Invalid"), "{e}");
+        assert!(e.contains("500 を返しました"), "{e}");
+        // サーバーを使っていない（予備だけ）のときは、そのまま
+        assert_eq!(combine_fallback_error("", "WAV エラー"), "WAV エラー");
+        // 部品が無いときの案内は、つないだ言い方でも同じ文になる
+        let e = combine_fallback_error("LAN サーバー x", "モデルファイルが見つかりません");
+        assert_eq!(
+            crate::failure_text::recognition_failure_text(&e, true),
+            "聞き取りのデータがありません"
+        );
+    }
 
     #[test]
     fn clean_asr_strips_controls_and_special_tokens() {

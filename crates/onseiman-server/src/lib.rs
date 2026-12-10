@@ -171,6 +171,31 @@ macro_rules! log {
     };
 }
 
+/// Mac で launchd が書き足すログ（`logs/server.log`・`logs/ollama.log`）の大きさの上限
+pub const SERVER_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 動いているプロセスが書き足しているログを、上限を超えていたら `<名前>.1` に写してから空にする（1 世代だけ）。
+/// 名前を変えると、launchd が開いたままのログはそのまま古い方へ書かれ続けるので、写して空にする。
+/// 空にしたら true
+pub fn trim_log_file(path: &FsPath, max_bytes: u64) -> std::io::Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if len <= max_bytes {
+        return Ok(false);
+    }
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    std::fs::copy(path, PathBuf::from(old))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(0)?;
+    Ok(true)
+}
+
 /// 受け付ける量の上限
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -408,6 +433,15 @@ async fn health(State(st): State<Shared>) -> Json<Value> {
     }))
 }
 
+/// 実行枠をすべて取る（進行中の聞き取りが全部終わるまで待つ）
+async fn acquire_all_slots(
+    slots: &Arc<Semaphore>,
+    total: usize,
+) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    let n = u32::try_from(total.max(1)).unwrap_or(u32::MAX);
+    slots.clone().acquire_many_owned(n).await
+}
+
 async fn switch_model_handler(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
     let Some(raw) = body.get("model").and_then(Value::as_str) else {
         return fail(StatusCode::BAD_REQUEST, "Missing model field");
@@ -428,13 +462,19 @@ async fn switch_model_handler(State(st): State<Shared>, Json(body): Json<Value>)
     let Ok(queue_permit) = st.transcribe_queue.clone().try_acquire_owned() else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is busy");
     };
-    let Ok(slot) = st.transcribe_slots.clone().acquire_owned().await else {
+    // 実行枠を全部取る: 進行中の聞き取りが終わるのを待ち、切り替えの間は新しい聞き取りを始めさせない
+    let Ok(slots) = acquire_all_slots(
+        &st.transcribe_slots,
+        st.cfg.limits.max_concurrent_transcribe,
+    )
+    .await
+    else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down");
     };
     let state = st.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _queue = queue_permit;
-        let _slot = slot;
+        let _slots = slots;
         let _switch_guard = state
             .model_switch_lock
             .lock()
@@ -863,37 +903,131 @@ struct Stored {
     data: Value,
 }
 
-fn read_dict(path: &FsPath) -> Result<Stored, Failure> {
-    if !path.exists() {
-        return Ok(Stored {
+impl Stored {
+    fn empty() -> Self {
+        Stored {
             store: String::new(),
             version: 0,
             data: json!({}),
-        });
+        }
     }
-    let broken = (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Stored dictionary is broken",
-    );
-    let text = std::fs::read_to_string(path).map_err(|_| broken)?;
-    let j: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| broken)?;
-    let obj = j.as_object().ok_or(broken)?;
-    Ok(Stored {
+}
+
+/// 預かった辞書のファイルの中身を読む。欠けている・形が違うなら None
+fn parse_stored(text: &str) -> Option<Stored> {
+    let j: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let obj = j.as_object()?;
+    let version = match obj.get("version") {
+        Some(v) => v.as_i64()?,
+        None => 0,
+    };
+    Some(Stored {
         store: obj
             .get("store")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        version: obj
-            .get("version")
-            .map(|v| v.as_i64().ok_or(broken))
-            .transpose()?
-            .unwrap_or(0),
+        version,
         data: match obj.get("data") {
             Some(Value::Object(m)) if !m.is_empty() => Value::Object(m.clone()),
             _ => json!({}),
         },
     })
+}
+
+/// `<名前>.json` に付けて置く、1 世代前の控え（`<名前>.json.bak`）
+fn dict_backup_path(path: &FsPath) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".bak");
+    PathBuf::from(p)
+}
+
+/// 壊れていたファイルの退避先（`<名前>.json.broken`。前の退避は上書きする）
+fn dict_broken_path(path: &FsPath) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".broken");
+    PathBuf::from(p)
+}
+
+/// 預かった辞書を、どこから読めたか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictSource {
+    /// `<名前>.json` が読めた
+    Main,
+    /// 本体が無い・壊れていたので、1 世代前の控えを使った
+    Backup,
+    /// 何も無い（はじめて）か、本体も控えも読めなかった（壊れた本体は退避した）
+    Empty,
+}
+
+/// 預かった辞書を読む。本体が壊れていたら 1 世代前の控えを使い、それも駄目なら
+/// 壊れた本体を `.broken` へ退避して空として扱う（上書きで直せるようにする）
+fn read_dict(path: &FsPath) -> Result<Stored, Failure> {
+    Ok(load_dict(path).0)
+}
+
+fn load_dict(path: &FsPath) -> (Stored, DictSource) {
+    let main_exists = path.exists();
+    if main_exists {
+        if let Some(s) = std::fs::read_to_string(path)
+            .ok()
+            .as_deref()
+            .and_then(parse_stored)
+        {
+            return (s, DictSource::Main);
+        }
+    }
+    let bak = dict_backup_path(path);
+    if let Some(s) = std::fs::read_to_string(&bak)
+        .ok()
+        .as_deref()
+        .and_then(parse_stored)
+    {
+        if main_exists {
+            log!(
+                "預かった辞書が壊れていたため、1 つ前の控えを使います: {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        return (s, DictSource::Backup);
+    }
+    if main_exists {
+        let moved = std::fs::rename(path, dict_broken_path(path)).is_ok();
+        log!(
+            "預かった辞書が壊れていて控えも無いため、空として扱います（退避={moved}）: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    (Stored::empty(), DictSource::Empty)
+}
+
+/// 新しい中身を一時ファイルに書いて確実に保存し（sync_all）、入れ替える。
+/// 本体が読める状態だったときは、それを 1 世代前の控え（`.bak`）として残す
+fn write_dict_file(path: &FsPath, text: &str, keep_backup: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dict.json".into());
+    let tmp = path.with_file_name(format!("{fname}.tmp"));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if keep_backup && path.exists() {
+        // 入れ替えの途中で止まっても、読む側は控えを使える
+        std::fs::rename(path, dict_backup_path(path))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn dict_path(st: &AppState, name: &str) -> Result<PathBuf, Failure> {
@@ -968,7 +1102,7 @@ fn store_dict(
             return Err((StatusCode::TOO_MANY_REQUESTS, "Too many dictionaries"));
         }
     }
-    let cur = read_dict(path)?;
+    let (cur, source) = load_dict(path);
     if cur.version != version {
         // 読んだあとに、ほかのパソコンが書き換えた。読み直して合わせ直してもらう
         return Err((
@@ -983,13 +1117,12 @@ fn store_dict(
     };
     let new = json!({"store": store, "version": version + 1, "data": data});
     std::fs::create_dir_all(dir).map_err(|_| broken)?;
-    let tmp = dir.join(format!("{name}.json.tmp"));
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&new).map_err(|_| broken)?,
-    )
-    .map_err(|_| broken)?;
-    std::fs::rename(&tmp, path).map_err(|_| broken)?;
+    let text = serde_json::to_string_pretty(&new).map_err(|_| broken)?;
+    // 読めた本体だけを控えにする（壊れた本体や控えから読んだときは、今の控えを残す）
+    write_dict_file(path, &text, source == DictSource::Main).map_err(|e| {
+        log!("辞書を保存できませんでした: {name}: {e}");
+        broken
+    })?;
     // 中身はログに残さない（件数だけ）
     let items: usize = data
         .values()
@@ -1240,6 +1373,135 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dict_text(version: i64, word: &str) -> String {
+        serde_json::to_string(
+            &json!({"store": "s1", "version": version, "data": {"words": [word]}}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stored_dict_keeps_one_backup_and_survives_a_broken_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("main.json");
+        // はじめては空
+        assert_eq!(load_dict(&path).1, DictSource::Empty);
+
+        write_dict_file(&path, &dict_text(1, "a"), true).unwrap();
+        write_dict_file(&path, &dict_text(2, "b"), true).unwrap();
+        let (cur, src) = load_dict(&path);
+        assert_eq!((cur.version, src), (2, DictSource::Main));
+        assert_eq!(
+            parse_stored(&std::fs::read_to_string(dict_backup_path(&path)).unwrap())
+                .unwrap()
+                .version,
+            1
+        );
+        assert!(!tmp.path().join("main.json.tmp").exists());
+
+        // 本体が途中で欠けたら、1 つ前の控えを使う
+        std::fs::write(&path, &dict_text(3, "c")[..10]).unwrap();
+        let (cur, src) = load_dict(&path);
+        assert_eq!((cur.version, src), (1, DictSource::Backup));
+        // 控えの版に合わせれば上書きでき、壊れた本体は控えにしない
+        write_dict_file(&path, &dict_text(2, "d"), src == DictSource::Main).unwrap();
+        assert_eq!(load_dict(&path).0.version, 2);
+        assert_eq!(
+            parse_stored(&std::fs::read_to_string(dict_backup_path(&path)).unwrap())
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    #[test]
+    fn broken_dict_without_backup_is_moved_aside_and_treated_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("main.json");
+        std::fs::write(&path, b"{\"store\":\"s1\",\"vers").unwrap();
+        let (cur, src) = load_dict(&path);
+        assert_eq!((cur.version, src), (0, DictSource::Empty));
+        assert!(!path.exists());
+        assert!(dict_broken_path(&path).exists());
+        // 空として扱うので、版 0 から上書きできる
+        write_dict_file(&path, &dict_text(1, "a"), false).unwrap();
+        assert_eq!(load_dict(&path).1, DictSource::Main);
+        assert_eq!(load_dict(&path).0.version, 1);
+    }
+
+    /// Windows の起動用 bat: 準備の失敗・異常終了で、理由が読めるよう窓を止める
+    #[test]
+    fn windows_bat_stops_to_show_why_it_failed() {
+        let bat = include_str!("../../../server_windows.bat");
+        assert!(bat.is_ascii(), "bat は ASCII だけで書く（文字化けを防ぐ）");
+        let setup = bat.find("\" setup --root").unwrap();
+        let serve = bat.find("\" --host 0.0.0.0").unwrap();
+        // 準備のすぐ後で失敗を確かめ、失敗したらサーバーを起動せずに止まる
+        let after_setup = &bat[setup..serve];
+        assert!(after_setup.contains("if errorlevel 1 ("), "{after_setup}");
+        assert!(after_setup.contains("pause"), "{after_setup}");
+        // サーバーが異常終了したときも止まる
+        let after_serve = &bat[serve..];
+        let check = after_serve.find("if errorlevel 1 (").unwrap();
+        assert!(after_serve[check..].contains("pause"));
+        // かっこの中の echo に閉じかっこを書くと、ブロックが途中で閉じてしまう
+        for line in bat.lines().filter(|l| l.trim_start().starts_with("echo ")) {
+            if line.starts_with("    ") {
+                assert!(!line.contains(')'), "{line}");
+            }
+        }
+    }
+
+    /// Mac の自動起動: 異常終了したときだけ、間をあけて起動し直す。案内は「ログインすると動く」
+    #[test]
+    fn mac_launch_agent_restarts_only_after_a_failure() {
+        let sh = include_str!("../../../server/setup_macos.sh");
+        let asr = &sh[sh.find("com.onseiman.asr.plist\" <<EOF").unwrap()..];
+        let asr = &asr[..asr.find("\nEOF").unwrap()];
+        assert!(asr.contains("<key>SuccessfulExit</key><false/>"), "{asr}");
+        assert!(asr.contains("<key>ThrottleInterval</key>"), "{asr}");
+        assert!(!asr.contains("<key>KeepAlive</key><true/>"), "{asr}");
+        assert!(!sh.contains("Mac を起動するたびに"));
+        assert!(sh.contains("ログインすると"));
+    }
+
+    #[test]
+    fn launchd_logs_are_trimmed_once_they_grow_past_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("server.log");
+        assert!(!trim_log_file(&log, 10).unwrap());
+        std::fs::write(&log, b"0123456789").unwrap();
+        assert!(!trim_log_file(&log, 10).unwrap());
+        std::fs::write(&log, b"0123456789AB").unwrap();
+        assert!(trim_log_file(&log, 10).unwrap());
+        // 名前は変えずに空にする（launchd が開いたままでも新しい分はここへ書かれる）
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read(tmp.path().join("server.log.1")).unwrap(),
+            b"0123456789AB"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_switch_waits_for_running_recognitions() {
+        let slots = Arc::new(Semaphore::new(4));
+        let running = slots.clone().acquire_owned().await.unwrap();
+        let waiting = acquire_all_slots(&slots, 4);
+        tokio::pin!(waiting);
+        // 聞き取りが 1 つでも進行中なら、切り替えは始まらない
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(running);
+        let all = waiting.await.unwrap();
+        // 切り替えの間は、新しい聞き取りが枠を取れない
+        assert!(slots.clone().try_acquire_owned().is_err());
+        drop(all);
+        assert!(slots.clone().try_acquire_owned().is_ok());
+    }
 
     #[test]
     fn hosts() {

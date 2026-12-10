@@ -107,9 +107,90 @@ pub fn should_copy_after_paste_failure(
     !paste_ok && !clipboard_kept && !private_session
 }
 
+/// 元のクリップボードを全部は退避できない（大きすぎる・戻せない形式がある）ため、貼り付けを見送ったときの理由。
+/// クリップボードには触っていないので、アプリ側で文をコピーし直してはいけない
+pub const PASTE_SKIPPED_TO_KEEP_CLIPBOARD: &str =
+    onseiman_platform::paste::REASON_CLIPBOARD_NOT_SAVED;
+
+/// 貼り付けを見送ってコピー中の内容を守ったときのカプセルの文（文は履歴に残る）
+pub const CLIPBOARD_KEPT_TEXT: &str = "入力しませんでした\nコピー中の大きな内容を守るため";
+
+/// 貼り付けの理由が「コピー中の内容を守るために見送った」か
+pub fn paste_skipped_to_keep_clipboard(reason: &str) -> bool {
+    reason == PASTE_SKIPPED_TO_KEEP_CLIPBOARD
+}
+
+/// トレイの「コピー」の結果のカプセルの文。`copied` は、None なら履歴に文が無かった。(成功か, 文)
+pub fn tray_copy_text(copied: Option<bool>) -> (bool, &'static str) {
+    match copied {
+        Some(true) => (true, "コピーしました"),
+        Some(false) => (false, "コピーできませんでした"),
+        None => (false, "コピーする文がありません"),
+    }
+}
+
+/// トレイの「再認識」の結果のカプセルの文。(成功か, 文)
+pub fn tray_retranscribe_text(result: &Result<String, String>) -> (bool, String) {
+    match result {
+        Ok(t) if t.trim().is_empty() => (false, EMPTY_RESULT_TEXT.into()),
+        Ok(_) => (true, "聞き直してコピーしました".into()),
+        Err(e) if e.contains("録音がありません") => {
+            (false, "聞き直せる録音がありません".into())
+        }
+        Err(_) => (false, "聞き直せませんでした".into()),
+    }
+}
+
+/// 管理画面のサーバーが終わったときにログへ残す文。正常に終わった（終了の操作）なら None
+pub fn web_server_stopped_log(result: &std::io::Result<()>) -> Option<String> {
+    match result {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "管理画面のサーバーが止まりました（音声入力は続けます。管理画面を使うには OnseiMan を起動し直してください）: {e}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_results_are_told_in_short_words() {
+        assert_eq!(tray_copy_text(Some(true)), (true, "コピーしました"));
+        assert!(!tray_copy_text(Some(false)).0);
+        assert!(!tray_copy_text(None).0);
+        assert_eq!(
+            tray_retranscribe_text(&Ok("こんにちは".into())),
+            (true, "聞き直してコピーしました".to_string())
+        );
+        assert!(!tray_retranscribe_text(&Ok(" ".into())).0);
+        assert_eq!(
+            tray_retranscribe_text(&Err("再認識できる録音がありません".into())).1,
+            "聞き直せる録音がありません"
+        );
+        assert_eq!(
+            tray_retranscribe_text(&Err("WAV エラー: Invalid".into())).1,
+            "聞き直せませんでした"
+        );
+    }
+
+    #[test]
+    fn web_server_error_is_logged_and_normal_end_is_not() {
+        assert!(web_server_stopped_log(&Ok(())).is_none());
+        let line = web_server_stopped_log(&Err(std::io::Error::other("boom"))).unwrap();
+        assert!(line.contains("音声入力は続けます") && line.contains("boom"));
+    }
+
+    #[test]
+    fn skipped_paste_keeps_the_clipboard_untouched() {
+        assert!(paste_skipped_to_keep_clipboard(PASTE_SKIPPED_TO_KEEP_CLIPBOARD));
+        assert!(!paste_skipped_to_keep_clipboard("not_received"));
+        // 2 行目はカプセルの幅に収まる長さにする
+        for line in CLIPBOARD_KEPT_TEXT.lines() {
+            assert!(line.chars().count() <= 16, "{line}");
+        }
+    }
 
     #[test]
     fn ai_failure_reasons_are_short_and_plain() {

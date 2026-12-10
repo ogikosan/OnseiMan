@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -141,8 +142,51 @@ pub fn status(root: &Path) -> ChatGptStatus {
     }
 }
 
+/// サインインの待ち受けを途中でやめたときの理由（画面には出さない）
+pub const SIGN_IN_CANCELED: &str = "サインインの待ち受けをやめました";
+
+/// ChatGPT のサインインの待ち受け（同時に 1 つだけ）。
+/// 待ち受け中にもう一度押されたら、前の待ち受けを打ち切って作り直す（タブを閉じても 5 分待たせない）
+#[derive(Default)]
+pub struct SignInSlot {
+    current: Option<(u64, Arc<AtomicBool>)>,
+    next_id: u64,
+}
+
+impl SignInSlot {
+    /// 新しい待ち受けを始める。前の待ち受けがあれば打ち切る。(番号, やめる合図, 前を打ち切ったか)
+    pub fn start(&mut self) -> (u64, Arc<AtomicBool>, bool) {
+        let replaced = match self.current.take() {
+            Some((_, cancel)) => {
+                cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        };
+        self.next_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.current = Some((self.next_id, Arc::clone(&cancel)));
+        (self.next_id, cancel, replaced)
+    }
+
+    /// 待ち受けが終わった。いまの待ち受けだったら true（打ち切られた古いものなら false）
+    pub fn finish(&mut self, id: u64) -> bool {
+        if self.current.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
 /// ブラウザで ChatGPT にサインインし、トークンを暗号化保存する（最長 5 分待機）。
-pub fn sign_in(root: &Path) -> Result<ChatGptStatus, String> {
+/// `cancel` が立ったら待ち受けをやめて `SIGN_IN_CANCELED` を返す。
+pub fn sign_in(root: &Path, cancel: &AtomicBool) -> Result<ChatGptStatus, String> {
     let mut reg = load_registration(root);
     if reg.host_id.is_empty() {
         reg.host_id = format!("urn:uuid:{}", uuid_v4());
@@ -184,7 +228,7 @@ pub fn sign_in(root: &Path) -> Result<ChatGptStatus, String> {
     let url = format!("{AUTHORIZE_URL}?{}", encode_query(&params));
     open_auth_url(&url);
 
-    let query = wait_for_callback(&listener, &state, port, Duration::from_secs(300))?;
+    let query = wait_for_callback(&listener, &state, port, Duration::from_secs(300), cancel)?;
     if query.get("state").map(String::as_str) != Some(state.as_str()) {
         return Err("サインインの応答が一致しません。もう一度お試しください".into());
     }
@@ -566,6 +610,7 @@ fn wait_for_callback(
     expected_state: &str,
     port: u16,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<HashMap<String, String>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
@@ -631,6 +676,9 @@ fn wait_for_callback(
                 return Ok(parsed);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(SIGN_IN_CANCELED.into());
+                }
                 if Instant::now() > deadline {
                     return Err("サインインが 5 分以内に終わりませんでした".into());
                 }
@@ -971,6 +1019,36 @@ mod tests {
     }
 
     #[test]
+    fn pressing_sign_in_again_cancels_the_previous_wait() {
+        let mut slot = SignInSlot::default();
+        assert!(!slot.is_active());
+        let (first, first_cancel, replaced) = slot.start();
+        assert!(!replaced && slot.is_active());
+        // 2 回目の押下で前の待ち受けを打ち切る
+        let (second, second_cancel, replaced) = slot.start();
+        assert!(replaced);
+        assert!(first_cancel.load(Ordering::SeqCst));
+        assert!(!second_cancel.load(Ordering::SeqCst));
+        // 打ち切られた古い待ち受けが終わっても、新しい待ち受けは続いている
+        assert!(!slot.finish(first));
+        assert!(slot.is_active());
+        assert!(slot.finish(second));
+        assert!(!slot.is_active());
+    }
+
+    #[test]
+    fn canceled_wait_returns_soon_instead_of_waiting_five_minutes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = AtomicBool::new(true);
+        let t0 = Instant::now();
+        let err =
+            wait_for_callback(&listener, "s", port, Duration::from_secs(300), &cancel).unwrap_err();
+        assert_eq!(err, SIGN_IN_CANCELED);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn wait_for_callback_ignores_invalid_state_and_accepts_valid_hit() {
         use std::net::TcpStream;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -996,7 +1074,10 @@ mod tests {
             s2.read_to_string(&mut resp2).unwrap();
             assert!(resp2.starts_with("HTTP/1.1 200"), "resp2={resp2}");
         });
-        let query = wait_for_callback(&listener, "goodstate", port, Duration::from_secs(5)).unwrap();
+        let never = AtomicBool::new(false);
+        let query =
+            wait_for_callback(&listener, "goodstate", port, Duration::from_secs(5), &never)
+                .unwrap();
         handle.join().unwrap();
         assert_eq!(query.get("code").map(String::as_str), Some("okcode"));
     }

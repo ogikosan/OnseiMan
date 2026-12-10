@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # OnseiMan の認識サーバー（Rust 版 onseiman-server）を Mac に準備する（server_mac.command から呼ばれる）。
-# - 聞き取りの部品（speech.cpp の Metal 版と音声認識モデル）を用意し、Mac を起動するたびに自動で動くよう登録する（launchd）。
+# - 聞き取りの部品（speech.cpp の Metal 版と音声認識モデル）を用意し、ログインすると自動で動くよう登録する（launchd の LaunchAgent）。
+#   LaunchAgent はログインして初めて動く。Mac を自動ログインにしておくと、電源を入れるだけで動く。
 # - --with-ai を付けると、文章を整える AI（Ollama + qwen2.5:7b、約4.7GB）も入れる。
 set -euo pipefail
 
@@ -95,7 +96,7 @@ AIEOF
   fi
 fi
 
-echo "=== [3/3] Mac を起動するたびに自動で動くよう登録します ==="
+echo "=== [3/3] ログインすると自動で動くよう登録します ==="
 THREADS="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.ncpu)"
 if [ "$THREADS" -gt 8 ]; then THREADS=8; fi
 mkdir -p "$HOME/Library/LaunchAgents" "$BASE_DIR/logs"
@@ -116,7 +117,13 @@ cat > "$HOME/Library/LaunchAgents/com.onseiman.asr.plist" <<EOF
 ${PROGRAM_ARGS}
   </array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <!-- 異常終了したときだけ起動し直す（止める操作で正常に終わったときは起動し直さない）。
+       部品が無いなどですぐ終わる状態でも、起動し直しは 60 秒に 1 回までにする -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key><false/>
+  </dict>
+  <key>ThrottleInterval</key><integer>60</integer>
   <key>StandardOutPath</key><string>${BASE_DIR_XML}/logs/server.log</string>
   <key>StandardErrorPath</key><string>${BASE_DIR_XML}/logs/server.log</string>
 </dict>
@@ -136,7 +143,8 @@ if [ -z "$ok" ]; then
   echo "サーバーが起動しませんでした。logs/server.log の内容を、作った人に見せてください。"
   exit 1
 fi
-echo "準備できました。この Mac で OnseiMan のサーバーが動いています（Mac を起動するたびに自動で動きます）。"
+echo "準備できました。この Mac で OnseiMan のサーバーが動いています（次からは、この Mac にログインすると自動で動きます）。"
+echo "Mac を入れ直したあとログインせずに使いたいときは、システム設定の「ユーザとグループ」で自動ログインをオンにしてください。"
 echo "Windows の OnseiMan で、設定の「声を文字にする場所」→「別のパソコン」を選ぶと、自動で見つかります。"
 echo "見つからないときに手で書くアドレス:"
 for ifc in en0 en1; do

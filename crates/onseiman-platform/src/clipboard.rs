@@ -26,7 +26,7 @@ mod imp {
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIBV5: u32 = 17;
-    const SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
+    pub(super) const SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
     const SNAPSHOT_MAX_FORMATS: usize = 256;
 
     #[link(name = "ole32")]
@@ -281,27 +281,43 @@ mod imp {
         }
     }
 
+    /// 貼り付けのためにクリップボードを書き換えられなかった理由
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PublishError {
+        /// 開けない・書けない
+        Failed,
+        /// 元の内容を全部は退避できなかった（大きすぎる・戻せない形式がある）ので、触らずにやめた
+        CannotRestoreAll,
+    }
+
     /// スナップショット取得と遅延 `CF_UNICODETEXT` 登録を 1 回の `OpenClipboard` で実行する。
+    /// 元に戻すつもりで退避したのに全部は退避できなかったときは、クリップボードに触らずにやめる。
     pub(crate) fn capture_and_publish_delayed_for_paste(
         hwnd: HWND,
         restore_clipboard: bool,
-    ) -> Option<(Option<ClipboardSnapshot>, u32)> {
+    ) -> Result<(Option<ClipboardSnapshot>, u32), PublishError> {
         if !open_retry_hwnd(hwnd) {
-            return None;
+            return Err(PublishError::Failed);
         }
         let snapshot = if restore_clipboard {
             ClipboardSnapshot::capture_locked()
         } else {
             None
         };
+        if snapshot.as_ref().is_some_and(|s| !s.is_complete()) {
+            unsafe {
+                CloseClipboard();
+            }
+            return Err(PublishError::CannotRestoreAll);
+        }
         let ok = unsafe { publish_delayed_locked() };
         unsafe {
             CloseClipboard();
         }
         if ok {
-            Some((snapshot, unsafe { GetClipboardSequenceNumber() }))
+            Ok((snapshot, unsafe { GetClipboardSequenceNumber() }))
         } else {
-            None
+            Err(PublishError::Failed)
         }
     }
 
@@ -322,8 +338,8 @@ mod imp {
         ok
     }
 
-    #[derive(Clone, Copy)]
-    enum FormatKind {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum FormatKind {
         Global,
         Bitmap,
         Palette,
@@ -332,7 +348,7 @@ mod imp {
     }
 
     impl FormatKind {
-        fn from_format(format: u32) -> Option<Self> {
+        pub(super) fn from_format(format: u32) -> Option<Self> {
             match format {
                 2 | 0x82 => Some(Self::Bitmap),
                 9 => Some(Self::Palette),
@@ -381,6 +397,11 @@ mod imp {
         }
     }
 
+    /// 退避の合計の上限に収まるか
+    pub(super) fn fits_snapshot_budget(used_bytes: usize, size: usize) -> bool {
+        used_bytes.saturating_add(size) <= SNAPSHOT_MAX_BYTES
+    }
+
     fn is_transient_format(format: u32) -> bool {
         if format < 0xc000 {
             return false;
@@ -411,6 +432,8 @@ mod imp {
         fallback_text: Option<String>,
         /// パスワードマネージャ等の秘匿マーカーが付いていた場合は復元対象を持たず空へ戻す。
         concealed_secret: bool,
+        /// 大きすぎる・戻せない形式があり、元の内容を全部は退避できなかった
+        incomplete: bool,
     }
 
     impl ClipboardSnapshot {
@@ -424,6 +447,7 @@ mod imp {
                     formats: Vec::new(),
                     fallback_text: None,
                     concealed_secret: true,
+                    incomplete: false,
                 });
             }
             let fallback_text = read_unicode_locked();
@@ -432,6 +456,7 @@ mod imp {
             let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) } != 0;
             let mut formats = Vec::new();
             let mut used_bytes = 0usize;
+            let mut incomplete = false;
             let mut fmt = 0u32;
             let ok = unsafe {
                 loop {
@@ -450,9 +475,12 @@ mod imp {
                         continue;
                     }
                     if formats.len() >= SNAPSHOT_MAX_FORMATS {
+                        incomplete = true;
                         break true;
                     }
                     let Some(kind) = FormatKind::from_format(fmt) else {
+                        // 複製のしかたが分からない形式（コピー元のアプリの中だけで使うもの）は飛ばす。
+                        // これだけで貼り付けを見送ると、普段の入力まで止まってしまう
                         continue;
                     };
                     let src = GetClipboardData(fmt);
@@ -466,7 +494,12 @@ mod imp {
                         FormatKind::MetafilePict => OleDuplicateData(src, 3, GMEM_MOVEABLE),
                         FormatKind::Global => {
                             let sz = GlobalSize(src);
-                            if sz == 0 || used_bytes.saturating_add(sz) > SNAPSHOT_MAX_BYTES {
+                            if sz == 0 {
+                                continue;
+                            }
+                            if !fits_snapshot_budget(used_bytes, sz) {
+                                // 大きすぎて退避しきれない（戻すと一部が消える）
+                                incomplete = true;
                                 continue;
                             }
                             used_bytes += sz;
@@ -504,10 +537,16 @@ mod imp {
                     formats,
                     fallback_text,
                     concealed_secret: false,
+                    incomplete,
                 })
             } else {
                 None
             }
+        }
+
+        /// 元の内容を全部退避できたか（false なら、戻しても一部が消える）
+        pub fn is_complete(&self) -> bool {
+            !self.incomplete
         }
 
         pub(crate) fn capture_with_hwnd(hwnd: HWND) -> Option<Self> {
@@ -656,6 +695,11 @@ mod imp {
             Some(Self { prev: get_text() })
         }
 
+        /// 文字だけを退避・復元する（全部退避できたかは分からないので true）
+        pub fn is_complete(&self) -> bool {
+            true
+        }
+
         pub fn restore(self, _expected_seq: Option<u32>, _expected_text: Option<&str>) -> bool {
             set_text(self.prev.as_deref().unwrap_or(""))
         }
@@ -678,6 +722,9 @@ mod imp {
         pub fn capture() -> Option<Self> {
             None
         }
+        pub fn is_complete(&self) -> bool {
+            true
+        }
         pub fn restore(self, _expected_seq: Option<u32>, _expected_text: Option<&str>) -> bool {
             false
         }
@@ -689,7 +736,7 @@ pub use imp::{get_text, set_text, set_text_for_paste, ClipboardSnapshot};
 #[cfg(windows)]
 pub(crate) use imp::{
     capture_and_publish_delayed_for_paste, clear_with_hwnd, render_all_formats_for,
-    render_unicode_in_callback,
+    render_unicode_in_callback, PublishError,
 };
 
 #[cfg(all(test, windows))]
@@ -703,6 +750,22 @@ mod tests {
             if let Some(snap) = self.0.take() {
                 let _ = snap.restore(None, None);
             }
+        }
+    }
+
+    #[test]
+    fn formats_that_cannot_be_kept_are_noticed() {
+        use imp::{fits_snapshot_budget, FormatKind, SNAPSHOT_MAX_BYTES};
+        // 合計の上限を超える分は退避できない
+        assert!(fits_snapshot_budget(0, SNAPSHOT_MAX_BYTES));
+        assert!(!fits_snapshot_budget(SNAPSHOT_MAX_BYTES - 10, 11));
+        assert!(!fits_snapshot_budget(usize::MAX, 1));
+        // 複製のしかたが分からない形式（アプリ独自の 0x200 台・GDI 0x300 台・0x80）は戻せない
+        for fmt in [0x80u32, 0x200, 0x2ff, 0x300] {
+            assert!(FormatKind::from_format(fmt).is_none(), "{fmt:#x}");
+        }
+        for fmt in [1u32, 2, 13, 14, 0xc123] {
+            assert!(FormatKind::from_format(fmt).is_some(), "{fmt:#x}");
         }
     }
 
