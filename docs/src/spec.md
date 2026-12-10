@@ -18,7 +18,7 @@
 - `recognition_place`: `"local"`（このパソコン）/ `"server"`（別のパソコン）。空なら `server_urls` があれば server。
 - サーバー：`server/app.py`（`GET /health`, `POST /transcribe`、既定ポート 8765）。
 - クライアントは最後に成功したサーバーを先に使い、失敗したものは 60 秒後回し（`client/transcriber.py`）。
-- 「サーバーをさがす」：Tailscale の相手と同じ /24 のホストの `:8765/health` を調べる（`client/discovery.py`）。
+- 「パソコンをさがす」：Tailscale の相手と同じ /24 のホストの `:8765/health` を調べる（`client/discovery.py`）。
   同じパソコンが Tailscale と家のネットワークの両方で見つかったら 1 つにまとめ、Tailscale のアドレスを残す
   （判定: サーバーが返す `id`、または Tailscale の `CurAddr`/`Addrs` にある相手の家のアドレス）。
   両方を登録すると、外出先で家のアドレスの待ちが毎回かかるなど不安定になる。

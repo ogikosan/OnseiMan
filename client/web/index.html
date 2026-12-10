@@ -337,7 +337,7 @@
                 </label>
                 <label class="place-opt">
                   <input type="radio" name="rec_place" value="server">
-                  <span><b>別のパソコン（サーバー）</b><small>詳しい人向け。速いパソコンにサーバーを立てている場合</small></span>
+                  <span><b>別のパソコン</b><small>速いパソコンが家にあるとき。そちらで先に準備が必要です</small></span>
                 </label>
               </div>
               <div id="local-model-fields" class="sub-fields">
@@ -359,17 +359,20 @@
               </div>
               <div id="server-fields" class="sub-fields" hidden>
                 <div class="find-row">
-                  <button type="button" class="btn primary" id="btn-find-servers">サーバーをさがす</button>
-                  <span class="muted" id="find-status">Tailscale と同じネットワークからサーバーを探して使います。名前はクリックで変えられます</span>
+                  <button type="button" class="btn primary" id="btn-find-servers">パソコンをさがす</button>
+                  <span class="muted" id="find-status">同じ Wi-Fi（または Tailscale）にある、OnseiMan のサーバーをさがします</span>
                 </div>
-                <div id="found-servers" class="found-list"></div>
+                <div id="found-servers" class="found-list" aria-live="polite"></div>
+                <label class="switch"><input type="checkbox" id="set-local-fb"><span class="track"></span><span>つながらないときは、このパソコンで文字にする</span></label>
+                <p class="muted field-note" id="local-fb-note" hidden>このパソコンには、まだ聞き取りのデータが入っていません。このままでは予備として使えません。
+                  <button type="button" class="btn sm" id="btn-local-fb-setup">このパソコンにも用意する</button></p>
                 <div id="server-model-box" class="sub-fields" hidden>
-                  <label class="field-label" id="server-model-label">サーバーの音声認識モデル</label>
+                  <label class="field-label" id="server-model-label">サーバーで使う聞き取りの種類</label>
                   <div id="server-model-choices" class="place-choice"></div>
                   <span class="muted" id="server-model-status"></span>
                 </div>
                 <details class="adv server-guide" id="server-guide">
-                  <summary>サーバーの準備のしかた（はじめて使うとき）</summary>
+                  <summary>任せる側のパソコンの準備（はじめてのとき）</summary>
                   <div class="guide-body">
                     <p>サーバー役のパソコンには、OnseiMan のサーバーと音声認識のデータ（約 0.7GB）が要ります。</p>
                     <p class="guide-warn"><b>このパソコンから自動で入れることはしません。</b>
@@ -383,20 +386,19 @@
                       <li><b>Mac のとき</b>：<code>server_mac.command</code> をダブルクリック（Python は不要です）。
                         データのダウンロードを含め約 10分かかります。「開けません」と出たら右クリック→「開く」。
                         一度済めば起動のたびに自動で動きます。やめるときは <code>server_mac_remove.command</code>。</li>
-                      <li>こちらに戻って「サーバーをさがす」を押す</li>
+                      <li>こちらに戻って「パソコンをさがす」を押す</li>
                     </ol>
                     <p class="muted">見つからないとき：同じ Wi-Fi または Tailscale につながっているか、サーバーが起動しているかを確かめてください。
                     「準備中」と出るときはデータを読み込んでいる途中です。少し待ってからもう一度さがしてください。</p>
                   </div>
                 </details>
                 <details class="adv">
-                  <summary>アドレスを自分で書く</summary>
+                  <summary>見つからないとき：アドレスを自分で書く（くわしい人向け）</summary>
                   <div class="sub-fields">
                     <label class="field-label" for="set-servers">サーバーのアドレス（1行に1つ。上から順に使います）</label>
                     <textarea id="set-servers" class="inp" rows="3" placeholder="http://192.168.1.50:8765"></textarea>
                   </div>
                 </details>
-                <label class="switch"><input type="checkbox" id="set-local-fb"><span class="track"></span><span>つながらないときは、このパソコンで認識する</span></label>
               </div>
             </div>
 

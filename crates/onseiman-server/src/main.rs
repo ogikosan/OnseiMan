@@ -339,7 +339,7 @@ fn main() {
         );
         println!();
         println!("OnseiMan のサーバーが動いています。この窓は開いたままにしてください。");
-        println!("つなぐ側は、設定の「別のパソコン」→「サーバーをさがす」で自動で見つかります。");
+        println!("つなぐ側は、設定の「別のパソコン」→「パソコンをさがす」で自動で見つかります。");
         for (kind, ip) in local_addresses(&server_name) {
             println!(
                 "  見つからないときに手で書くアドレス（{kind}）: http://{ip}:{}",

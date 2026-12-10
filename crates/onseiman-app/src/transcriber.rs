@@ -270,6 +270,15 @@ impl HybridTranscriber {
         })
     }
 
+    /// 「つながらないときは、このパソコンで」を使えるか（予備の聞き取りデータが入っているか）。
+    fn local_fallback_usable(&self, cfg: &ClientConfig) -> bool {
+        cfg.local_fallback
+            && onseiman_speech::setup::ready_for(
+                &self.root_dir,
+                AsrModel::from_config(&cfg.local_model),
+            )
+    }
+
     pub fn uses_servers(cfg: &ClientConfig) -> bool {
         let p = cfg.recognition_place.trim();
         if p.is_empty() {
@@ -523,7 +532,7 @@ impl HybridTranscriber {
             return chosen;
         }
         st.preferred.clear();
-        if cfg.local_fallback || !Self::uses_servers(cfg) {
+        if !Self::uses_servers(cfg) || self.local_fallback_usable(cfg) {
             st.last_backend_status = "Local".into();
         } else {
             st.last_backend_status = "未接続".into();
@@ -583,7 +592,7 @@ impl HybridTranscriber {
             }
         }
 
-        if cfg.local_fallback || !Self::uses_servers(cfg) {
+        if !Self::uses_servers(cfg) || self.local_fallback_usable(cfg) {
             let text = self.transcribe_local(cfg, wav_bytes, hotwords, readings, transcript_mode)?;
             if let Ok(mut st) = self.state.lock() {
                 st.last_backend_status = "Local".into();
@@ -595,10 +604,16 @@ impl HybridTranscriber {
             });
         }
 
-        Err(if last_err.is_empty() {
-            "認識サーバーに接続できませんでした".into()
+        let base = if last_err.is_empty() {
+            "認識サーバーに接続できませんでした".to_string()
         } else {
             last_err
+        };
+        Err(if cfg.local_fallback {
+            // 予備にしたくても、このパソコンに聞き取りのデータが無い
+            format!("{base}（このパソコンには予備の聞き取りデータが入っていないため、代わりに文字にできませんでした）")
+        } else {
+            base
         })
     }
 
@@ -843,5 +858,27 @@ mod tests {
         // ユーザー設定名が空なら /health の名前にフォールバックすること
         cfg.server_names.clear();
         assert_eq!(trans.preferred_server_name(&cfg), "AutoMac");
+    }
+
+    #[test]
+    fn local_fallback_without_local_data_reports_clear_error() {
+        // 予備（このパソコン）がオンでも、聞き取りデータが無ければローカルへ切り替えない
+        let dir = tempfile::tempdir().unwrap();
+        let trans = HybridTranscriber::new(dir.path().to_path_buf());
+        let cfg = ClientConfig {
+            recognition_place: "server".into(),
+            server_urls: vec!["http://127.0.0.1:1".into()],
+            local_fallback: true,
+            server_read_timeout_sec: 2.0,
+            ..Default::default()
+        };
+        assert!(trans.check_server_health(&cfg).is_none());
+        assert_eq!(trans.state.lock().unwrap().last_backend_status, "未接続");
+
+        let err = trans
+            .transcribe_wav(&cfg, b"RIFF", &[], &HashMap::new())
+            .unwrap_err();
+        assert!(err.contains("予備の聞き取りデータが入っていない"), "{err}");
+        assert!(!err.contains("モデルファイルが見つかりません"), "{err}");
     }
 }

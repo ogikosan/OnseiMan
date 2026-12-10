@@ -114,7 +114,9 @@
     $("#local-model-fields").hidden = isServer;
     syncLlmServerUi();
     renderServerModelBox();
+    updateLocalFbNote();
     if (isServer && !foundServers.length) renderFound(savedAsFound());
+    if (isServer && !searchedOnce) findServers();
   }));
 
   function shortModelLabel(label) {
@@ -156,6 +158,7 @@
     if (!row || !btn || !stEl) return;
     stEl.classList.remove("err-text", "ok-text");
 
+    updateLocalFbNote();
     if (lastLocalSetup && lastLocalSetup.running) {
       row.hidden = false;
       btn.disabled = true;
@@ -185,6 +188,29 @@
       row.hidden = true;
     }
   }
+  // 予備（このパソコン）に切り替えたくても、データが無いときに知らせる
+  function updateLocalFbNote() {
+    const note = $("#local-fb-note");
+    if (!note) return;
+    const isServer = (($('input[name="rec_place"]:checked') || {}).value || "local") === "server";
+    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    const m = localModels.find((x) => x.id === sel);
+    const running = !!(lastLocalSetup && lastLocalSetup.running);
+    note.hidden = !(isServer && $("#set-local-fb").checked && m && !m.ready);
+    const btn = $("#btn-local-fb-setup");
+    btn.disabled = running;
+    btn.textContent = running
+      ? `用意しています…${lastLocalSetup.total ? ` (${Math.min(100, Math.round((lastLocalSetup.done * 100) / lastLocalSetup.total))}%)` : ""}`
+      : `このパソコンにも用意する（${(m && m.size_label) || "約 0.66 GB"}）`;
+  }
+  $("#set-local-fb").addEventListener("change", updateLocalFbNote);
+  $("#btn-local-fb-setup").addEventListener("click", async () => {
+    const sel = ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    try {
+      await api("/api/local/setup", { model: sel });
+      pollLocalSetup();
+    } catch (e) { toast(e.message, "err"); }
+  });
   async function pollLocalSetup() {
     clearTimeout(localSetupTimer);
     try {
@@ -263,42 +289,130 @@
       url: u, name: serverNames[u] || (serverInfo[u] && serverInfo[u].name) || ipOf(u), via: "", ready: true, saved: true,
     }));
   }
+  let searchedOnce = false;          // この画面で一度でもさがしたか
+  let lastFoundUrls = new Set();     // 最後にさがしたとき見つかった URL
+  function speedWord(ms) {
+    const n = Number(ms) || 0;
+    if (!n) return "";
+    return n < 150 ? "速い" : n < 500 ? "ふつう" : "おそい";
+  }
+  // 使う / やめる / いつも使う の切り替え（保存は #set-servers と preferredServer のまま）
+  function setServerUsed(s, use) {
+    let lines = serverLines().filter((u) => u !== s.url);
+    if (use) {
+      lines = [...lines, s.url];
+      if (!serverNames[s.url] && s.name) serverNames[s.url] = s.name;
+      if (!preferredServer) preferredServer = s.url;
+    } else if (preferredServer === s.url) {
+      preferredServer = "";
+    }
+    $("#set-servers").value = lines.join("\n");
+    renderFound(foundServers);
+    syncLlmServerUi();
+    renderServerModelBox();
+    const nm = serverNames[s.url] || s.name;
+    const msg = use ? `✓「${nm}」を使います。このまま話せば文字になります` : `「${nm}」を使うのをやめました`;
+    $("#find-status").textContent = msg;
+    autoSaveServers(use ? `✓「${nm}」を使います` : "✓ 使うパソコンを変えました");
+  }
   function renderFound(list) {
     foundServers = list;
     const box = $("#found-servers");
     box.innerHTML = "";
-    const using = new Set(serverLines());
+    const lines = serverLines();
+    const using = new Set(lines);
+    const usingCount = list.filter((s) => using.has(s.url)).length;
+    const prefUrl = preferredServer && using.has(preferredServer) ? preferredServer : lines[0];
+
+    if (!list.length) {
+      if (searchedOnce) {
+        const empty = document.createElement("div");
+        empty.className = "found-empty";
+        empty.innerHTML = `<b>まだ見つかっていません</b>
+          <ul>
+            <li>任せたいパソコンで、OnseiMan のサーバーは動いていますか</li>
+            <li>このパソコンと同じ Wi-Fi（または Tailscale）につながっていますか</li>
+          </ul>
+          <button type="button" class="btn sm" data-act="guide">準備のしかたを見る</button>`;
+        empty.querySelector('[data-act="guide"]').addEventListener("click", () => {
+          const g = $("#server-guide");
+          g.open = true;
+          g.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        });
+        box.appendChild(empty);
+      }
+      $("#btn-find-servers").textContent = searchedOnce ? "もう一度さがす" : "パソコンをさがす";
+      return;
+    }
+    $("#btn-find-servers").textContent = "もう一度さがす";
+
+    if (usingCount >= 2) {
+      const note = document.createElement("p");
+      note.className = "muted found-note";
+      note.textContent = "2 台以上使うときは、ふだん「いつも使う」パソコンで文字にします。止まっているときだけ「予備」に切り替わります。";
+      box.appendChild(note);
+    }
+
     for (const s of list) {
-      const row = document.createElement("label");
-      row.className = "found-item";
+      const row = document.createElement("div");
+      const isUsing = using.has(s.url);
+      row.className = "found-item" + (isUsing ? " is-using" : "");
       const sInfo = findServerInfoByUrl(s.url);
-      const kind = s.saved ? "" : s.ready ? (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? " ・ GPU" : " ・ CPU") : " ・ 準備中（データを読み込み中）";
       const rawModel = s.model || (sInfo && sInfo.model) || "";
-      const modelTag = s.ready && rawModel ? shortModelLabel(rawModel) : "";
-      const aiTag = !s.saved && s.ready && s.ai_available ? " ・ AI 整形あり" : "";
-      const speed = s.saved ? "" : ` ・ 返事 ${Number(s.ms) || 0}ms`;
-      const shown = serverNames[s.url] || s.name;
-      const checked = using.has(s.url);
-      // 「いつも使う」を選んでいなければ、一覧のいちばん上を使う
-      const firstUsed = serverLines()[0];
-      const isPref = checked && (preferredServer ? preferredServer === s.url : firstUsed === s.url);
-      const role = !checked ? "" : isPref ? '<span class="srv-role main">いつも使う</span>'
-        : `<button type="button" class="srv-role sub" title="ふだんはこのパソコンを使います（予備は、いつも使うパソコンが止まっているときに使います）">いつもこれにする</button>`;
-      const roleNote = !checked ? "" : isPref ? "" : "予備 ・ ";
-      row.innerHTML = `<input type="checkbox" ${using.has(s.url) ? "checked" : ""}>
-        <span class="srv-info"><input class="srv-name" maxlength="40" title="クリックで名前を変えられます">
-        <small>${esc([roleNote.replace(/ ・ $/, ""), s.via, modelTag, kind.replace(/^ ・ /, ""), aiTag.replace(/^ ・ /, ""), speed.replace(/^ ・ /, ""), `${/^100\./.test(ipOf(s.url)) ? "Tailscale" : "家のネットワーク"} ${ipOf(s.url)}`].filter(Boolean).join(" ・ "))}</small></span>
-        ${role}<span class="srv-edit" aria-hidden="true">✎</span>`;
-      const roleBtn = row.querySelector("button.srv-role");
-      if (roleBtn) roleBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        preferredServer = s.url;
-        renderFound(foundServers);
-        syncLlmServerUi();
-        renderServerModelBox();
-        autoSaveServers(`✓ いつも「${serverNames[s.url] || s.name}」を使います`);
-      });
+
+      // いまの状態（言葉で示す）
+      let stateText = "";
+      let stateCls = "";
+      if (s.saved) {
+        if (searchedOnce && !lastFoundUrls.has(s.url)) {
+          stateText = "見つかりません（電源が入っているか、サーバーが動いているか確かめてください）";
+          stateCls = "bad";
+        }
+      } else if (s.ready) {
+        const sp = speedWord(s.ms);
+        stateText = "使えます" + (sp ? ` ・ ${sp}` : "");
+        stateCls = "ok";
+      } else {
+        stateText = "準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
+        stateCls = "wait";
+      }
+
+      // くわしく（専門的な情報はここへ）
+      const ip = ipOf(s.url);
+      const viaWord = s.via === "別経路" ? "別の道すじ（家の中と外など）" : s.via;
+      const details = [
+        `${/^100\./.test(ip) ? "Tailscale" : "家のネットワーク"} ${ip}`,
+        viaWord,
+        rawModel ? shortModelLabel(rawModel) : "",
+        s.saved ? "" : (/(cuda|coreml|metal|gpu)/i.test(s.provider || "") ? "GPU" : "CPU"),
+        !s.saved && s.ai_available ? "AI 整形あり" : "",
+        !s.saved && s.ms ? `返事 ${Number(s.ms) || 0}ms` : "",
+      ].filter(Boolean).join(" ・ ");
+
+      // 右側: 使う / 使っています / いつも使う / 予備
+      let actions = "";
+      if (!isUsing) {
+        actions = `<button type="button" class="btn sm primary" data-act="use"${!s.saved && !s.ready ? " disabled" : ""}>使う</button>`;
+      } else if (usingCount < 2) {
+        actions = `<span class="srv-badge">✓ 使っています</span><button type="button" class="btn sm" data-act="stop">やめる</button>`;
+      } else if (s.url === prefUrl) {
+        actions = `<span class="srv-badge">✓ いつも使う</span><button type="button" class="btn sm" data-act="stop">やめる</button>`;
+      } else {
+        actions = `<span class="srv-badge sub">予備</span><button type="button" class="btn sm" data-act="pref">いつも使うにする</button><button type="button" class="btn sm" data-act="stop">やめる</button>`;
+      }
+
+      row.innerHTML = `<div class="srv-info">
+          <div class="srv-name-row">
+            <input class="srv-name" maxlength="40" aria-label="このパソコンの名前">
+            <button type="button" class="srv-edit" data-act="rename">名前を変える</button>
+          </div>
+          ${stateText ? `<small class="srv-state ${stateCls}">${esc(stateText)}</small>` : ""}
+          <details class="srv-more"><summary>くわしく</summary><small>${esc(details)}</small></details>
+        </div>
+        <div class="srv-actions">${actions}</div>`;
+
       const nameIn = row.querySelector(".srv-name");
+      const shown = serverNames[s.url] || s.name;
       nameIn.value = shown;
       const commitName = () => {
         const v = nameIn.value.trim();
@@ -309,25 +423,23 @@
         syncLlmServerUi();
         autoSaveServers(`✓ 名前を「${v}」にしました`);
       };
-      nameIn.addEventListener("click", (e) => e.preventDefault());   // 名前の欄を押してもチェックは変えない
       nameIn.addEventListener("blur", commitName);
       nameIn.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); nameIn.blur(); }
         if (e.key === "Escape") { nameIn.value = shown; nameIn.blur(); }
       });
-      row.querySelector("input").addEventListener("change", (e) => {
-        let lines = serverLines().filter((u) => u !== s.url);
-        if (e.target.checked) {
-          lines = [...lines, s.url];
-          if (!serverNames[s.url] && s.name) serverNames[s.url] = s.name;
-          if (!preferredServer) preferredServer = s.url;
-        }
-        $("#set-servers").value = lines.join("\n");
-        if (!e.target.checked && preferredServer === s.url) preferredServer = "";
+      row.querySelector('[data-act="rename"]').addEventListener("click", () => { nameIn.focus(); nameIn.select(); });
+      const useBtn = row.querySelector('[data-act="use"]');
+      if (useBtn) useBtn.addEventListener("click", () => setServerUsed(s, true));
+      const stopBtn = row.querySelector('[data-act="stop"]');
+      if (stopBtn) stopBtn.addEventListener("click", () => setServerUsed(s, false));
+      const prefBtn = row.querySelector('[data-act="pref"]');
+      if (prefBtn) prefBtn.addEventListener("click", () => {
+        preferredServer = s.url;
         renderFound(foundServers);
         syncLlmServerUi();
         renderServerModelBox();
-        autoSaveServers("✓ 使うサーバーを変えました");
+        autoSaveServers(`✓ いつも「${serverNames[s.url] || s.name}」を使います`);
       });
       box.appendChild(row);
     }
@@ -391,20 +503,21 @@
           ai_model: s.ai_model || "",
         };
       }
+      searchedOnce = true;
+      lastFoundUrls = new Set(expanded.map((s) => s.url));
       renderFound(displayList);
       syncLlmServerUi();
       renderServerModelBox();
       const readyList = expanded.filter((s) => s.ready);
       const newReady = readyList.filter((s) => !using.has(s.url));
       if (!list.length) {
-        st.textContent = "見つかりませんでした。サーバーの準備がまだなら、下の「準備のしかた」を見てください";
-        $("#server-guide").open = true;
+        st.textContent = existing.length ? "新しいパソコンは見つかりませんでした" : "見つかりませんでした";
       } else if (!readyList.length) {
         st.textContent = "見つかりましたが、まだ準備中です（データを読み込み中）。少し待ってから、もう一度さがしてください";
       } else if (newReady.length) {
-        st.textContent = `${readyList.length} 台見つかりました。使うサーバーにチェックを入れてください（確認なしで自動追加はしません）`;
+        st.textContent = `${readyList.length} 台見つかりました。使いたいパソコンの「使う」を押してください`;
       } else {
-        st.textContent = "登録済みのサーバーが見つかりました";
+        st.textContent = "使っているパソコンが見つかりました";
       }
     } catch (e) {
       st.textContent = "さがせませんでした: " + e.message;
@@ -1938,6 +2051,7 @@
     $("#local-model-fields").hidden = placeVal === "server";
     $("#server-fields").hidden = placeVal !== "server";
     $("#set-local-fb").checked = !!s.local_fallback;
+    if (placeVal === "server" && !searchedOnce) findServers();
     renderLocalModels(s.local_models || [], s.local_setup || null);
     if (s.local_setup && s.local_setup.running) pollLocalSetup();
     renderServerModelBox();
