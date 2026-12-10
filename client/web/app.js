@@ -9,12 +9,20 @@
   let lastDetailSel = "";
   let dictData = { replacements: {}, snippets: {}, hotwords: [], fillers: [], default_fillers: [] };
 
+  // 知らせは最大 3 つまで（続けて操作しても画面を覆わない）
+  const MAX_TOASTS = 3;
+  function pushToast(el) {
+    const box = $("#toasts");
+    box.appendChild(el);
+    const all = box.querySelectorAll(".toast");
+    for (let i = 0; i < all.length - MAX_TOASTS; i++) all[i].remove();
+  }
   function toast(msg, kind = "ok", ms = null) {
     const duration = ms ?? (kind === "err" ? 6000 : 2800);
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
-    $("#toasts").appendChild(el);
+    pushToast(el);
     setTimeout(() => el.classList.add("is-leaving"), Math.max(0, duration - 220));
     setTimeout(() => el.remove(), duration);
   }
@@ -70,7 +78,9 @@
       await onClick();
     });
     el.append(span, btn);
-    $("#toasts").appendChild(el);
+    // 「元に戻す」は直前の 1 件だけ出す（前の分は「消した候補」などから戻せる）
+    $$("#toasts .toast-action").forEach((old) => old.remove());
+    pushToast(el);
     setTimeout(() => el.classList.add("is-leaving"), Math.max(0, ms - 220));
     setTimeout(() => el.remove(), ms);
   }

@@ -53,11 +53,20 @@ impl CandidateStore {
                 serde_json::from_str::<StoreData>(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok()
             })
             .unwrap_or_default();
-        Self {
+        let mut data = data;
+        // 以前の版で入った「見えない文字だけ」に直す候補は役に立たないので読み込み時に除く
+        let before = data.candidates.len();
+        data.candidates
+            .retain(|c| !strip_invisible(&c.src).is_empty() && !strip_invisible(&c.dst).is_empty());
+        let store = Self {
             path,
             data,
             revision: 1,
+        };
+        if store.data.candidates.len() != before {
+            store.save();
         }
+        store
     }
 
     pub fn revision(&self) -> u64 {
@@ -216,9 +225,30 @@ impl CandidateStore {
 }
 
 /// 共通の前後を除いた差分チャンクから `(src, dst)` を抽出する。
+/// 画面には見えない文字（制御文字・ゼロ幅文字・埋め込み物の印 U+FFFC など）を取り除く。
+/// チャット欄は送信後に空になっても、これらの文字だけが残ることがある。
+pub fn strip_invisible(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !(c.is_control()
+                || matches!(c,
+                    '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFC}'))
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn extract_corrections(before: &str, after: &str) -> Vec<(String, String)> {
-    let b: Vec<char> = before.trim().chars().collect();
-    let a: Vec<char> = after.trim().chars().collect();
+    let before = strip_invisible(before);
+    let after = strip_invisible(after);
+    let b: Vec<char> = before.chars().collect();
+    let a: Vec<char> = after.chars().collect();
     if b.is_empty() || a.is_empty() || b == a {
         return Vec::new();
     }
@@ -276,5 +306,41 @@ mod tests {
         assert!(store.candidates().iter().any(|c| c.src == "もずきー"));
         assert_eq!(store.rollback_edit(&pairs), 1);
         assert!(!store.candidates().iter().any(|c| c.src == "もずきー"));
+    }
+
+    #[test]
+    fn ignores_field_cleared_to_invisible_chars() {
+        // チャット欄を送信して空になり、埋め込み物の印やゼロ幅文字だけが残ったとき
+        for after in ["\u{FFFC}", "\u{200B}", " \u{FEFF}\n", ""] {
+            assert!(
+                extract_corrections("朝さんのおかず探しの幅は広いからね。", after).is_empty(),
+                "{after:?}"
+            );
+        }
+        // 見えない文字が混ざっていても、本当の直しは拾う
+        assert_eq!(
+            extract_corrections("みおと作る\u{200B}", "澪と作る"),
+            vec![("みお".to_string(), "澪".to_string())]
+        );
+    }
+
+    #[test]
+    fn open_drops_saved_candidates_with_invisible_dst() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = serde_json::json!({
+            "candidates": [
+                { "src": "朝さんのおかず", "dst": "\u{FFFC}", "count": 1 },
+                { "src": "みお", "dst": "澪", "count": 1 }
+            ],
+            "dismissed": []
+        });
+        std::fs::write(
+            dir.path().join("learning_candidates.json"),
+            json.to_string(),
+        )
+        .unwrap();
+        let store = CandidateStore::open(dir.path());
+        assert_eq!(store.candidates().len(), 1);
+        assert_eq!(store.candidates()[0].dst, "澪");
     }
 }
