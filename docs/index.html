@@ -14,7 +14,7 @@
     <p class="lead">話した言葉を、カーソルのある場所に文字で入れる Windows 用の音声入力アプリ。声を文字にするのは、このパソコンか、別のパソコン（Mac / Windows）。Rust で書いた単体の exe で動く。</p>
     <dl class="status">
       <div><dt>状態</dt><dd>毎日使える状態・GitHub の Releases で配布中</dd></div>
-      <div><dt>更新</dt><dd>2026-12-10</dd></div>
+      <div><dt>更新</dt><dd>2026-12-20</dd></div>
       <div><dt>確信度</dt><dd>高</dd></div>
     </dl>
   </header>
@@ -31,20 +31,20 @@
     <section id="current">
       <h2>現状</h2>
       <ul>
-        <li>右Alt を押して話し、もう一度押すと入力。1 回は既定 120 秒、設定で 300 秒まで。続けて話しても、話した順に 1 つずつ処理する。</li>
-        <li>録音中・聞き取り中はカプセル型の表示（ドラッグで場所を固定）。やめるキー（既定 Esc）でどこでも止められる。録音中はほかのアプリの音を消す。</li>
-        <li>聞き取りは Haas-ja（speech.cpp）。このパソコンの CPU か、別のパソコン（Mac は Apple の GPU）で動かす。別のパソコンがだめなときは、このパソコンで聞き取る。</li>
-        <li>辞書は「正しい言葉」を登録するだけ。合言葉で決まった文を入れる「定型文」。履歴では録音を聞き直せて、「もう一度文字にする」もできる。</li>
-        <li>AI で整えるときは、別のパソコンの AI（Ollama）・ChatGPT・GPT・Claude・Gemini から選べる。AI の返事が元の文とかけ離れたら捨てて、整える前の文を入れる。</li>
-        <li>別のパソコンには合言葉を付けられる（任意）。新しい版は画面に知らせが出て、「今すぐ更新」で入れ替わる（Windows のみ。設定・辞書・履歴は残る）。</li>
+        <li>右Alt を押して話し、もう一度押すと入力（長押しやハンズフリー、マウスボタンの割り当てにも対応）。1 回は既定 120 秒、設定で 300 秒まで。続けて話しても、話した順に 1 つずつ処理する。</li>
+        <li>録音中・声を文字にしている間・AI で整えている間は、カプセル（画面に浮かぶ小さな表示）で状態を知らせる。ドラッグで場所を決められ、入力のあとは右端の「原文へ」「取消」で戻せる。やめるキー（既定 Esc）でどこでも止められる。録音中はほかのアプリの音を消す。</li>
+        <li>聞き取りは <code>speech.cpp v0.20.0</code> で 2 種類から選べる。標準・おすすめの <code>Haas-ja-v1.5</code>（日本語向け・約 0.68 GB・辞書の言葉を聞き取りやすくでき、言いよどみを聞き取りの段階で消せる）と、多言語対応の <code>Cohere Transcribe 2.0</code>（14 言語・約 2.29 GB・言いよどみ除去内蔵、辞書は置き換えのみ）。前の版の <code>Haas-ja-v1.0</code> が残っている環境では、裏で <code>v1.5</code> を自動取得して切り替え、旧データ（約 0.66 GB）を自動で削除する。このパソコンの CPU か、別のパソコン（Mac は Metal GPU / Windows）で動かし、画面から切り替えられる。別のパソコンにつながらないときは、このパソコンで聞き取る。</li>
+        <li>辞書は「正しい言葉」を登録するだけ（別のパソコンに預けて 10 分ごとに合わせる「辞書の共有」にも対応）。定型文は、決めた合言葉だけを言うと決まった文が入る。入力後の手直しから拾う「学習候補」と、パスワード欄・シークレット画面で履歴・録音ファイルの保存・AI 送信を止める保護機能（Windows のみ）を備える。認識履歴では録音を聞き直せて、「もう一度文字にする」もできる。</li>
+        <li>AI で整えるときは、別のパソコンの AI（Ollama）・ChatGPT・GPT・Claude・Gemini から選べる。AI の返事が元の文とかけ離れたり辞書の言葉を壊したりしたら捨てて、整える前の文を入れる。</li>
+        <li>別のパソコンには合言葉を付けられる（なくても大丈夫）。新しい版は画面に知らせが出て、「今すぐ更新」で入れ替わる（Windows のみ。設定・辞書・履歴は残る）。</li>
       </ul>
-      <p>まだ: 更新の署名を確かめる仕組みは入っているが、公開鍵がまだ空なので、いまは SHA-256 の一致だけを確かめている。</p>
+      <p>更新の署名について: いまの版は、ダウンロードした exe が一覧（<code>SHA256SUMS-windows-x64.txt</code>）の SHA-256 と合うかだけを確かめている。署名（Ed25519、<code>.sig</code>）を確かめる仕組みも入っているが、アプリに公開鍵をまだ入れていないため働いていない。</p>
     </section>
 
     <section id="usage">
       <h2>使い方</h2>
       <h3>入れる</h3>
-      <p>GitHub の Releases の最新版から <code>onseiman-windows-x64.exe</code> を取り、好きなフォルダに置いて起動する。初回に聞き取りのデータ（約 0.7GB）を取ってくる。</p>
+      <p>GitHub の Releases の最新版から <code>onseiman-windows-x64.exe</code> を取り、好きなフォルダに置いて起動する。起動したら「設定」→「声を文字にする場所」で「Haas-ja-v1.5 を用意する（約 0.68 GB）」を押すと、聞き取りの道具（<code>speech.cpp v0.20.0</code>）とデータを取ってくる（前の版の <code>Haas-ja-v1.0</code> がある場合は裏で自動移行し、完了後に旧データを削除する）。</p>
       <h3>開発の検査</h3>
       <pre><code>node --check client/web/app.js
 cargo clippy --workspace --all-targets -- -D warnings
@@ -57,30 +57,35 @@ cargo test --workspace</code><button class="copy" type="button">コピー</butto
 
     <section id="verification">
       <h2>検証結果</h2>
-      <p class="result ok">PASS — 2026-12-10</p>
-      <pre><code>cargo test --workspace
-223 件 OK、3 件は実機を使うため #[ignore]（Windows で実行）
-cargo clippy --workspace --all-targets -- -D warnings  警告なし</code><button class="copy" type="button">コピー</button></pre>
+      <p class="result ok">PASS — 2026-12-20</p>
+      <pre><code>node --check client/web/app.js  構文エラーなし
+cargo clippy --workspace --all-targets -- -D warnings  警告なし
+cargo test --workspace
+225 件成功、3 件は実機を使うため #[ignore]（Windows で実行）</code><button class="copy" type="button">コピー</button></pre>
     </section>
 
     <section id="decisions">
       <h2>主要な判断</h2>
       <ul>
-        <li>Rust の単体 exe にした — Python などは要らず、更新は exe の入れ替えだけ。</li>
-        <li>長い録音は話の切れ目で区切って聞き取る — 区切りの長さはモデルごとの上限（Haas は 9 秒）に合わせる。</li>
+        <li>Rust の単体 exe にした — Python などは要らず、画面も exe に埋め込むため、更新は exe の入れ替えだけで済む。</li>
+        <li>聞き取りは Haas-ja-v1.5 と Cohere Transcribe 2.0 の 2 種類に整理した — ふだんの日本語入力は辞書の言葉を聞き取りやすくでき言いよどみも消せる Haas-ja-v1.5 に一本化し、日本語以外も話すときは Cohere Transcribe 2.0 を使える。旧 Haas-ja-v1.0 は移行中だけ裏で使い続け、v1.5 導入後に自動で消す。</li>
+        <li>長い録音は話の切れ目で区切って聞き取る — 区切りの長さはモデルごとの上限（Haas-ja-v1.5 は 9 秒、Cohere Transcribe 2.0 は 25 秒）に合わせる。</li>
         <li>録音キーは右Alt のまま、Alt の押下・離しを丸ごとアプリに見せない — メニューが開いてカーソルが外れるのを防ぐ。</li>
-        <li>別のパソコンとのやりとりは HTTP のまま — 家のネットワークと Tailscale の中だけで使う前提。合言葉は任意で付けられる。</li>
+        <li>別のパソコンとのやりとりは HTTP のまま、合言葉を付けられるようにした（なくても大丈夫） — 家のネットワークと Tailscale の中だけで使う前提にし、合言葉を続けてまちがえた相手はしばらく断る。</li>
       </ul>
     </section>
 
     <section id="details">
       <h2>詳細へ進む</h2>
       <div class="links">
-        <a href="src/spec.md">詳細仕様</a>
+        <a href="src/spec.md">詳細仕様（spec.md）</a>
+        <a href="src/knowhow.md">設計ノウハウ（knowhow.md）</a>
+        <a href="../AGENTS.md">作業規則（AGENTS.md）</a>
+        <a href="../SECURITY.md">守り方（SECURITY.md）</a>
         <a href="../crates/">コード（crates）</a>
         <a href="../client/web/">画面（client/web）</a>
       </div>
-      <p class="note">概要HTMLより、詳細仕様、コードの順に実装事実へ近づく。</p>
+      <p class="note">概要HTMLより、詳細仕様・設計ノウハウ・作業規則、コードの順に実装事実へ近づく。</p>
     </section>
   </main>
 </body>

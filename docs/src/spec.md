@@ -1,6 +1,6 @@
 # OnseiMan 詳細仕様（開発者向け）
 
-人間向けの概要は `docs/index.html`、利用者向けは `README.md`。ここは Rust 版の全体像と、変えるときに守る決まり。
+人間向けの概要は `docs/index.html`、利用者向けは `README.md`、設計ノウハウと既知の落とし穴は `docs/src/knowhow.md`。ここは Rust 版の全体像と、変えるときに守る決まり。
 細かい値はコードの定数が正（ここに書いた値と違ったらコードに合わせて直す）。
 
 ## 全体の構成
@@ -9,7 +9,7 @@ Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] versi
 
 | クレート | 役割 |
 |---|---|
-| `onseiman-core` | OS に依らない処理。設定（`config`）、辞書（`dictionary`・`dict_format`・`dict_sync`）、言いよどみ（`fillers`）、略語の大文字化（`acronyms`）、音声コマンド（`voice_commands`）、区切り（`segmenter`）、履歴（`history`）、学習候補（`learner`）、AI で整える（`llm_refine`）、WAV（`audio`）、上限付きの読み込み（`http_util`） |
+| `onseiman-core` | OS に依らない処理。設定（`config`）、辞書（`dictionary`・`dict_format`・`dict_sync`）、かな変換（`kana`）、言いよどみ（`fillers`）、略語の大文字化（`acronyms`）、音声コマンド（`voice_commands`）、区切り（`segmenter`）、履歴（`history`）、学習候補（`learner`）、AI で整える（`llm_refine`）、WAV（`audio`）、上限付きの読み込み（`http_util`） |
 | `onseiman-speech` | 聞き取り。speech.cpp の worker を動かす（`engine`）、道具とモデルを取ってきて確かめる（`setup`） |
 | `onseiman-platform` | OS ごとの土台。キーとマウスの見張り（`hotkey`・`watchdog`・`binding`）、録音（`recorder`）、ほかのアプリの音を消す（`audio_mute`）、貼り付け（`paste`・`clipboard`・`caret`）、カプセル（`overlay`）、トレイ（`tray`）、効果音（`beep`）、手直しの見張り（`uia_watcher`）、秘密の保存（`secret_store`）、自動起動（`startup`）、画面の窓（`window`）。Windows が本命で、Mac は一部だけ |
 | `onseiman-server` | 別のパソコンで動かす認識役（`onseiman-server`）。axum の HTTP サーバー（`lib.rs`）、起動と引数（`main.rs`）、合言葉（`passphrase`） |
@@ -34,7 +34,7 @@ Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] versi
 | `chatgpt_auth` | ChatGPT でのサインイン（PKCE、`127.0.0.1` で受け取る） |
 | `update`・`update_pubkey` | 新しい版の確認、入れ替えのスクリプト、署名の公開鍵 |
 | `housekeeping` | 起動時の片付けとログの大きさの上限 |
-| `failure_text`・`app_log`・`secure` | 失敗の文、`logs/onseiman.log`、合言葉の生成と比較 |
+| `failure_text`・`app_log`・`secure` | 失敗の文、`logs/onseiman.log`、画面用トークンや合言葉の生成・定数時間比較 |
 | `web/` | 設定画面の HTTP サーバー（`mod.rs` が経路、`security.rs` が守り、ほかは画面ごとの受け口） |
 
 画面は `client/web/`（`index.html`・`app.js`・`style.css`・`theme.js`・画像）。配布の exe には埋め込み、開発フォルダ（`.git` がある）ではファイルから読む。
@@ -46,12 +46,12 @@ Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] versi
 2. 録音: もう一度押すと `finish_recording`。短すぎる・無音のものは捨てる。最長は `max_duration_sec`（既定 120 秒、`MAX_RECORDING_SEC` = 300 秒まで）。
    黙ったら止める設定（`auto_stop_on_silence`）は、はじめはオフ。
 3. 順番: 録音に番号を振って `voice_queue` に渡し、話した順に 1 つずつ処理する（続けて話しても前後が入れ替わらない）。
-4. 聞き取り: `Utterance::run` → `HybridTranscriber::transcribe_wav`（下の「聞き取り」）。結果は `clean_asr_text` で制御文字を空白にし、5000 文字までにする。
+4. 聞き取り: `Utterance::run` で小さい声や語尾の音量差をならしてから（`normalize_voice_dynamics`）WAV 化し、`HybridTranscriber::transcribe_wav` へ渡す（下の「聞き取り」）。結果は `clean_asr_text` で制御文字を空白にし、特殊トークン（`<|...|>`・`/sil`）を取り除いて 5000 文字（`MAX_ASR_CHARS`）までにする。
 5. 音声コマンド: 「今のなし」（`undo_voice_command`、はじめはオフ）は Ctrl+Z を送る。「そのままに戻して」は直前の AI で整えた文を元に戻す。
 6. 整形: `pipeline::format_utterance`（下の「整形の段」）。
 7. 貼り付け: クリップボードを退避して Ctrl+V（`paste_text_confirmed`）。貼り付け先が受け取らなかったら、文をクリップボードに残して知らせる。
-8. 記録: 履歴（`logs/history.jsonl`）と録音（`logs/audio/`）。`retention_policy` が `never` のときや、パスワード欄などへの入力では残さない。
-9. 学習: `learn_from_edits` がオンなら、貼り付けたあとの手直しを UI Automation で見る（パスワード欄は読まない）。
+8. 記録: 履歴（`logs/history.jsonl`）と録音（`logs/audio/`）。`retention_policy` が `never` のときや、パスワード欄などへの入力では残さない（判定は Windows の UI Automation のみ。判定失敗・時間切れのときは保護側に倒す）。
+9. 学習: `learn_from_edits` がオンなら、貼り付けたあとの手直しを UI Automation で見る（Windows のみ。パスワード欄は読まない）。
    手直しは候補（`logs/learning_candidates.json`）になり、同じ手直しが `auto_learn_after_count` 回（既定 2）続き、4 文字以上なら辞書に入る。
 
 やめるキー（既定 Esc）は、録音中・聞き取り中・AI で整えている間のどこでも効く。やめた発話も履歴には残す。
@@ -70,19 +70,24 @@ Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] versi
 
 **道具とモデル**（`onseiman-speech`。値は `setup.rs` の定数）
 
-- 道具: speech.cpp `0.14.0`（`VERSION`）。Windows は `speech-0.14.0-windows-x64-vulkan.zip`、Mac は `speech-0.14.0-macos-arm64-metal.zip`。
+- 道具: speech.cpp `0.20.0`（`VERSION`）。Windows は `speech-0.20.0-windows-x64-vulkan.zip`、Mac は `speech-0.20.0-macos-arm64-metal.zip`。
   どちらも SHA-256 を固定して確かめ、`tools/speech/` に置く（版は `.speech-version`）。Windows x64 と Apple のチップの Mac 以外では動かない。
 - モデル（Hugging Face のリビジョン固定、SHA-256 を確かめる。途中で止まったら `.part` から続きを取る。確かめ済みの印 `.verified`）:
 
-| モデル | ファイル | 大きさ | 置き場所 | 区切りの上限 | 優先語 |
-|---|---|---|---|---|---|
-| Haas-ja（既定） | `Haas-616M-ja-v1.0-Q8_0.gguf` | 656,381,472 バイト | `models/haas-ja/` | 9 秒 | 使う |
-| Cohere Transcribe 2 | `cohere-transcribe-2.1B-v2.0-Q8_0.gguf` | 2,294,619,296 バイト | `models/cohere-transcribe-2/` | 25 秒 | 使わない |
+| モデル | ファイル | 大きさ | 置き場所 | 区切りの上限 | 優先語 | `transcript_mode` | 最小 speech.cpp |
+|---|---|---|---|---|---|---|---|
+| Haas-ja-v1.5（既定・おすすめ） | `Haas-629M-ja-v1.5-Q8_0.gguf` | 683,840,800 バイト | `models/haas-ja-v1.5/` | 9 秒 | 使う | `intended` / `verbatim` | 0.20.0 |
+| Cohere Transcribe 2.0 | `cohere-transcribe-2.1B-v2.0-Q8_0.gguf` | 2,294,619,296 バイト | `models/cohere-transcribe-2/` | 25 秒 | 使わない | `clean` / `verbatim`（+ `language: "ja"`） | 0.14.0 |
 
-- 動かし方（`engine.rs`）: `speech worker <モデル> --device cpu|gpu` を 1 つ起動し、標準入出力の JSON Lines（protocol 4）でやりとりする。
-  音声は 16bit PCM を base64 にして 4 秒ずつ `chunk` で送り、`transcribe` で文を受け取る。worker が落ちたら 1 回だけ起動し直す。
+（※ 旧 `Haas-ja-v1.0` の `Haas-616M-ja-v1.0-Q8_0.gguf`（656,381,472 バイト、`models/haas-ja/`）は、移行完了までのフォールバック専用。選択肢 `AsrModel::all()` からは外し、旧環境で `v1.5` 未取得の間だけ裏で使い続けてから、`v1.5` 取得・切替後に自動で削除する）
+
+- 動かし方（`engine.rs`）: `speech worker <モデル> --device cpu|gpu`（`SPEECH_NO_UPDATE_CHECK=1`）を 1 つ起動し、標準入出力の JSON Lines（protocol 4）でやりとりする。
+  起動待ちは 180 秒（`START_TIMEOUT`）、1 回の聞き取りは 60 秒（`REQUEST_TIMEOUT`）。1 秒未満の短い発話は語尾欠落を防ぐため末尾に無音を足して 1.25 秒にする（`pad_short_audio`）。
+  音声は 16bit PCM を base64 にして 4 秒ずつ（`CHUNK_BYTES` = 128,000 バイト）`chunk` で送り、`transcribe` で文を受け取る。worker が落ちたら 1 回だけ起動し直す。
   既定の device は Mac が `gpu`（Metal）、それ以外は `cpu`。
-- 優先語（Haas だけ）: 辞書の言葉を 1 行 1 語の `keywords`（`書き方=読み,読み`）で渡す。断られたら優先語なしでやり直す。
+- 既定モデルと移行: クライアント・認識役とも既定は `Haas-ja-v1.5`（旧設定値 `haas-ja-v1.0` も `AsrModel::parse` で `HaasJaV15` に正規化）。新規導入時は設定画面からの `POST /api/local/setup` で取得する。旧 `models/haas-ja/` が残っていて `v1.5` 未取得の環境では、起動後に裏で `v1.5` と `speech.cpp v0.20.0` を取得し（ツール差し替え直前まで旧 `v1.0` をそのまま使用）、切替完了後に旧 `models/haas-ja/` を削除する（`housekeeping` でも新モデル導入済みの旧データを片付ける）。
+- 優先語（Haas-ja-v1.5 / v1.0、画面の説明では「辞書ブースト」）: 辞書の言葉を 1 行 1 語の `keywords`（`書き方=読み,読み`）と `keywords_guard: true`（任意で `keywords_alpha`: 0.05〜5.0）で渡す。`keywords_alpha` が断られたら外して再試行し、`keywords` が断られたら優先語なしでやり直す。
+- 言いよどみの除去（`transcript_mode`）: `remove_fillers` がオンなら `Clean`、オフなら `Verbatim` として扱い、Haas-ja-v1.5 には `intended` / `verbatim` を、Cohere Transcribe 2.0 には `clean` / `verbatim` を渡す（Haas-ja-v1.0 には送らない）。
 - 長い録音は話の切れ目で区切って（`segmenter`）、区切りごとに聞き取ってつなぐ。区切りの長さはモデルの上限に合わせる。
 - 英字はすべて小文字で出るので、よく使う略語を大文字にする（`acronyms`）。
 
@@ -99,14 +104,14 @@ Rust のワークスペース（`Cargo.toml`。版は `[workspace.package] versi
 
 AI の頼み先（`llm_provider`）: `server`（別のパソコンの `/refine`）・`chatgpt`・`openai`・`anthropic`・`gemini`。空なら使わない。
 API キーは頼み先ごとに `llm_api_keys` へ、`secret_store`（Windows は DPAPI の `dpapi:`、Mac はキーチェーンの `keychain:`）で鍵をかけて保存し、画面には返さない。
-パスワード欄などへの入力と、やめるキーを押した後は AI に送らない。
+パスワード欄などへの入力（Windows のみ。判定失敗・時間切れも保護扱い）と、やめるキーを押した後は AI に送らない。
 
 AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当たったら返事を捨てて整える前の文を入れ、理由を履歴とカプセルに出す:
 
-- 形: 制御文字・見えない文字・タグを除き、空・長すぎる（5000 文字、または元の 3 倍 + 200 文字を超える）ものは捨てる
-- 短すぎる: 元が 12 文字以上で、返事が元の 45%（整え方が `correct` 以外のときは 25%）未満
-- 答えてしまった: 元より 1.2 倍以上長く、元に無い文字が 4 文字以上あり、返事の文字のうち元にあるものが半分未満
-- 辞書の言葉が消えた（辞書の言葉を守る設定のとき）: 元の文にあった辞書の言葉が返事に無い
+- 形: `<think>...</think>`・外側の `<transcript>` タグ・ANSI エスケープ・制御文字・見えない文字・先頭の左文脈オウム返しを除き、未終端 ANSI・空・長すぎる（5000 文字、または元の 3 倍 + 200 文字を超える）ものは捨てる
+- 短すぎる: 元が空白を除いて 12 文字以上で、返事が元の 45%（整え方が `correct` 以外のときは 25%）未満
+- 答えてしまった: 元より 1.2 倍以上長く、元に無い文字（半角英数字は除く）が 4 文字以上あり、返事の文字のうち元にあるものが 50% 未満
+- 辞書の言葉が消えた（辞書の言葉を守る設定のとき）: 原文に無い絵文字や余剰な文末記号（`！`/`？`/`…` 等）を削ったうえで、元の文にあった辞書の言葉（2 文字以上）が返事に無ければ捨てる
 
 ## データの置き場所
 
@@ -124,6 +129,7 @@ AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当た�
 | `logs/dict_sync_base.json` | 前回合わせたときの辞書（三方向の合わせ込みの元） |
 | `logs/update_failed.txt` | 更新に失敗した理由（次の起動で読んで消す） |
 | `logs/browser_profile/` | 設定画面を開くブラウザーの置き場 |
+| `logs/runtime.json`（Windows は `%LOCALAPPDATA%/OnseiMan/runtime-<ハッシュ>.json`） | 稼働中のポート・トークン・PID（二重起動時に既存画面を開く用） |
 | `models/` | 聞き取りのモデル |
 | `tools/speech/` | speech.cpp |
 | `backup/` | 更新前の exe（`onseiman-v<版>.exe`） |
@@ -132,7 +138,7 @@ AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当た�
 保存の決まり:
 
 - 書き換えは、同じフォルダの一時ファイルに書いてから rename で置き換える（`config.json`・`dict.json`・候補・履歴の書き直し・合言葉・預かった辞書）。
-- `config.json` の「読む → 変える → 保存」は、プロセス内のロックで 1 つずつ行う。`dict.json` の書き込みは `AppContext::dict_io` で順番待ちする。
+- `config.json` の「読む → 変える → 保存」は、`AppContext::try_update_config`（メモリ上の `config` ロック → プロセス内の `CONFIG_UPDATE_LOCK`）で 1 つずつ行う。`dict.json` の書き込みは `AppContext::dict_io` で順番待ちし、メモリ上の `dict` は `dict_io` → `dict` の順で差し替える。
 - 壊れた `config.json`: JSON として読めなければ `config.json.broken-<日時>` に移して初期値で始める。一部の項目だけおかしければ、その項目だけ初期値にする。
   開けないときは初期値で動き、上書きはしない。どの場合も画面のお知らせに出す。
 - 預かった辞書（認識役）は 1 つ前を `.bak` に残し、壊れていたら `.broken` に移す。版の番号を持ち、読んだ後に書き換えられていたら 409 で断る。
@@ -141,7 +147,7 @@ AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当た�
 ## 設定画面と API
 
 - `127.0.0.1` で待ち受ける。ポートは既定で OS に選ばせる（`--port` で指定できる）。
-- 合言葉: 起動のたびに作り、`/api/*` には `x-onseiman-token` ヘッダーか、HttpOnly の Cookie `onseiman_session_<ポート>` が要る。
+- 画面を開く鍵（起動トークン）: 起動のたびに作り、`/api/*` には `x-onseiman-token` ヘッダーか、HttpOnly の Cookie `onseiman_session_<ポート>` が要る。
   Cookie は `/auth?code=`（30 秒だけ、1 回だけ使えるコード）で渡す。2 つ目に起動したアプリは `/api/auth/bootstrap_code` でコードをもらって画面を開く。
 - 検査（`web/security.rs`）: Host は `127.0.0.1` か `localhost`（ポートも一致）、Sec-Fetch-Site は same-origin か none、
   POST は Origin が自分で Content-Type が `application/json` のものだけ。本文は 2,000,000 バイトまで。
@@ -171,9 +177,9 @@ AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当た�
 
 ## 認識役のサーバー（onseiman-server）
 
-- 起動: `onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas|cohere] [--root <フォルダ>]`。
-  `setup` で道具とモデルを取ってくる（既定は Haas だけ）。`set-passphrase` で合言葉を付ける・外す（標準入力から 1 行。空なら外す）。
-  同じ値は環境変数 `ONSEIMAN_HOST`・`ONSEIMAN_PORT` などでも渡せる（コマンドラインが優先）。
+- 起動: `onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.5|cohere-transcribe-2.0] [--root <フォルダ>] [--ai-model <名前>] [--ai-url http://127.0.0.1:11434] [--ai-keep-alive 30m] [--no-ai]`。
+  `setup [--model haas-ja-v1.5|cohere-transcribe-2.0|all]` で道具とモデルを取ってくる（既定は Haas-ja-v1.5）。`set-passphrase` で合言葉を付ける・外す（標準入力から 1 行。空なら外す）。
+  同じ値は環境変数 `ONSEIMAN_HOST`・`ONSEIMAN_PORT`・`ONSEIMAN_DATA_DIR`・`ONSEIMAN_AI_*` などでも渡せる（コマンドラインが優先）。
 - Mac は `server_mac.command` → `server/setup_macos.sh` が準備し、LaunchAgent でログインしたときに動かす（異常終了したときだけ起動し直す）。
   `--with-ai` で Ollama も入れる（待ち受けは既定で `127.0.0.1:11434`）。Windows は `server_windows.bat` が `setup` してから起動する（自動起動はしない）。
 
@@ -181,18 +187,18 @@ AI の返事の守り（`llm_refine::check_llm_output`）。どれかに当た�
 |---|---|
 | `GET /health` | 状態（`status`・`model`・`engine`・`max_segment_sec`・`supports_keywords`・`available_models`・`id`・`name`・`version`・`ai_available`・`auth` など）。合言葉は要らない |
 | `GET /auth/check` | 合言葉が合っているかだけを確かめる |
-| `POST /transcribe` | 音声（multipart の `audio`）を文字にする。`hotwords`・`keywords` も受け取る |
+| `POST /transcribe` | 音声（multipart の `audio`）を文字にする。`hotwords`・`keywords`・`keywords_alpha`・`transcript_mode` も受け取る |
 | `POST /model` | 使うモデルを変える |
 | `POST /refine` | Ollama で文を整える |
 | `GET`・`PUT /dict/{name}` | 辞書を預かる |
 
-- 上限（`Limits` の既定）: 音声 30MB・300 秒、WAV（8〜48kHz）と M4A だけ（M4A は afconvert、無ければ ffmpeg で WAV にする。どちらも無ければ 415）。
-  受け取りは 30 秒まで（超えたら 408）、同時の聞き取り 4 件（待ちはその 2 倍。超えたら 503）、辞書は 50 個・1 つ 2MB、refine は 5000 文字・同時 2 件。
-  長さを言わない送り方でも、上限を超えたところで受け取りをやめる。エラーの本文は `{"detail": ...}`。
+- 上限（`Limits` の既定）: 音声 30MB・300 秒、優先語 4000 文字、WAV（8〜48kHz）と M4A だけ（M4A は afconvert、無ければ ffmpeg で WAV に変換し、15 秒または変換後 30MB を超えたら 413。どちらも無ければ 415）。
+  受け取りは 30 秒まで（超えたら 408）、同時の聞き取り 4 件（待ちはその 2 倍の 8 件。超えたら 503）、辞書は 50 個・1 つ 2MB（同時 4 件）、refine は 5000 文字・同時 2 件（本文上限 64KB）。
+  長さを言わない送り方でも、上限を超えたところで受け取りをやめる（`/transcribe` は `max_audio_bytes + 64KB`、`/model` は 4KB）。エラーの本文は `{"detail": ...}`。
 - Host は IP・`localhost`・自分の名前（`.local`・Tailscale の名前を含む）だけ。Origin が Host と違う、Sec-Fetch-Site がよそのサイトなら 403。
-- 合言葉（任意、`server_data/passphrase.txt`）: あれば `/health` 以外のすべてで `X-OnseiMan-Key` か `Authorization: Bearer` を確かめる（無い・違うなら 401）。
+- 合言葉（任意、`server_data/passphrase.txt`、半角英数字・記号 8〜128 文字）: あれば `/health` 以外のすべてで `X-OnseiMan-Key` か `Authorization: Bearer` を確かめる（無い・違うなら 401）。
   比べ方は違う位置で時間が変わらないようにする。同じ相手が 60 秒に 10 回まちがえたら、その 60 秒が終わるまで 429。書き方の正しくないファイルがあれば起動しない。
-- 話した内容はログに書かない。`logs/server.log` は 5MB を超えたら `.1` に回す。
+- 話した内容はログに書かない。起動時に `logs/server.log` と `logs/ollama.log` が 5MB を超えていたら `.1` にコピーしてから本体を長さ 0 へ切り詰める（launchd がファイルを開いたままでも新しいログが書かれる）。
 
 ## 自動更新（Windows だけ）
 
