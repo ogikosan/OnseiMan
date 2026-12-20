@@ -51,27 +51,13 @@ pub(super) async fn get_local_setup(State(ctx): State<Arc<AppContext>>) -> Respo
     )
 }
 
-pub(super) async fn post_local_setup(
-    State(ctx): State<Arc<AppContext>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let Some(model) = body
-        .get("model")
-        .and_then(Value::as_str)
-        .and_then(AsrModel::parse)
-    else {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": "知らない聞き取りの種類です" }),
-        );
-    };
+/// ローカルモデルと `speech.cpp` を裏スレッドで準備する（すでに実行中なら `false`）。
+/// モデル取得を先に済ませ、ツール差し替え直前だけ `stop_local_engine()` を呼んで移行中のダウンタイムを最小化する。
+pub fn start_local_model_setup(ctx: &Arc<AppContext>, model: AsrModel) -> bool {
     {
         let mut st = ctx.local_setup.lock().unwrap();
         if st.running {
-            return json_no_store(
-                StatusCode::CONFLICT,
-                json!({ "ok": false, "error": "別のモデルを準備中です。完了までお待ちください" }),
-            );
+            return false;
         }
         *st = LocalSetupState {
             running: true,
@@ -82,9 +68,7 @@ pub(super) async fn post_local_setup(
             error: String::new(),
         };
     }
-    // Windows で speech.exe が実行中だと tools/speech を入れ替えられないため先に閉じる
-    ctx.transcriber.stop_local_engine();
-    let ctx_bg = Arc::clone(&ctx);
+    let ctx_bg = Arc::clone(ctx);
     let _ = std::thread::Builder::new()
         .name("local-model-setup".into())
         .spawn(move || {
@@ -95,7 +79,33 @@ pub(super) async fn post_local_setup(
                     st.total = total;
                 }
             };
-            let res = speech_setup::ensure_for(&ctx_bg.root_dir, model, &mut progress);
+            // Windows で speech.exe が実行中だと tools/speech を入れ替えられないため、
+            // モデルのダウンロード完了後・ツール差し替え直前だけ閉じる
+            let mut before_swap = || {
+                ctx_bg.transcriber.stop_local_engine();
+            };
+            let res = speech_setup::ensure_for_with_before_swap(
+                &ctx_bg.root_dir,
+                model,
+                &mut progress,
+                &mut before_swap,
+            );
+            if matches!(res, Ok(true))
+                && (speech_setup::ready_for(&ctx_bg.root_dir, AsrModel::HaasJaV15)
+                    || speech_setup::ready_for(&ctx_bg.root_dir, AsrModel::CohereTranscribe2))
+            {
+                ctx_bg.transcriber.stop_local_engine();
+                let freed = speech_setup::remove_legacy_haas_v10(&ctx_bg.root_dir);
+                if freed > 0 {
+                    crate::app_log::append_log(
+                        &ctx_bg.root_dir,
+                        &format!(
+                            "旧モデル Haas-ja-v1.0 を削除しました（約 {:.1}MB 空きました）",
+                            freed as f64 / (1024.0 * 1024.0)
+                        ),
+                    );
+                }
+            }
             if let Ok(mut st) = ctx_bg.local_setup.lock() {
                 st.running = false;
                 match res {
@@ -113,5 +123,28 @@ pub(super) async fn post_local_setup(
                 }
             }
         });
+    true
+}
+
+pub(super) async fn post_local_setup(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(model) = body
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(AsrModel::parse)
+    else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "知らない聞き取りの種類です" }),
+        );
+    };
+    if !start_local_model_setup(&ctx, model) {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "error": "別のモデルを準備中です。完了までお待ちください" }),
+        );
+    }
     json_no_store(StatusCode::OK, json!({ "ok": true }))
 }

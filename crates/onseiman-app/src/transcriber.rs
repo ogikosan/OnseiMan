@@ -276,7 +276,9 @@ impl HybridTranscriber {
                 }
             }
         }
-        AsrModel::from_config(&cfg.local_model)
+        let want = AsrModel::from_config(&cfg.local_model);
+        onseiman_speech::setup::effective_model_for(&self.root_dir, want)
+            .unwrap_or(want)
             .ui_label()
             .to_string()
     }
@@ -313,10 +315,11 @@ impl HybridTranscriber {
     /// 「つながらないときは、このパソコンで」を使えるか（予備の聞き取りデータが入っているか）。
     fn local_fallback_usable(&self, cfg: &ClientConfig) -> bool {
         cfg.local_fallback
-            && onseiman_speech::setup::ready_for(
+            && onseiman_speech::setup::effective_model_for(
                 &self.root_dir,
                 AsrModel::from_config(&cfg.local_model),
             )
+            .is_some()
     }
 
     pub fn uses_servers(cfg: &ClientConfig) -> bool {
@@ -796,17 +799,19 @@ impl HybridTranscriber {
 
     fn ensure_local_engine(&self, cfg: &ClientConfig) -> Result<Arc<SpeechEngine>, String> {
         let want = AsrModel::from_config(&cfg.local_model);
+        let effective =
+            onseiman_speech::setup::effective_model_for(&self.root_dir, want).unwrap_or(want);
         let mut guard = self.local_engine.lock().map_err(|_| "lock poisoned")?;
         if let Some(ref eng) = *guard {
-            if eng.model() != want {
-                eng.switch_model(want)
+            if eng.model() != effective {
+                eng.switch_model(effective)
                     .map_err(|e| format!("ローカルモデルの切替エラー: {e}"))?;
             }
             return Ok(Arc::clone(eng));
         }
         let eng = Arc::new(SpeechEngine::new_with_model(
             &self.root_dir,
-            want,
+            effective,
             &cfg.local_device,
             cfg.local_num_threads,
         ));
@@ -816,7 +821,7 @@ impl HybridTranscriber {
 
     pub fn preload_local_engine(&self, cfg: &ClientConfig) -> Result<(), String> {
         let want = AsrModel::from_config(&cfg.local_model);
-        if !onseiman_speech::setup::ready_for(&self.root_dir, want) {
+        if onseiman_speech::setup::effective_model_for(&self.root_dir, want).is_none() {
             return Ok(());
         }
         self.ensure_local_engine(cfg)?

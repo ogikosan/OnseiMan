@@ -209,6 +209,8 @@ const OnseiManLogic = (() => {
     const s = String(label || "").trim();
     if (!s) return "";
     if (/cohere/i.test(s)) return "Cohere 2.0";
+    if (/haas.*1\.5/i.test(s)) return "Haas 1.5";
+    if (/haas.*1\.0/i.test(s)) return "Haas 1.0";
     if (/haas/i.test(s)) return "Haas";
     return s;
   }
@@ -218,7 +220,7 @@ const OnseiManLogic = (() => {
   let localSetupTimer = null;
   // 「このパソコン」で選んでいる聞き取りの種類
   function selectedLocalModel() {
-    return ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.0";
+    return ($('input[name="local_model"]:checked') || {}).value || "haas-ja-v1.5";
   }
   // 選んでいる聞き取りのデータを、このパソコンに用意する
   async function startLocalSetup() {
@@ -244,7 +246,7 @@ const OnseiManLogic = (() => {
         el.textContent = "まだ入っていません（下のボタンから用意できます）";
       }
     };
-    applyBadge("#local-model-st-haas", "haas-ja-v1.0");
+    applyBadge("#local-model-st-haas", "haas-ja-v1.5");
     applyBadge("#local-model-st-cohere", "cohere-transcribe-2.0");
 
     const sel = selectedLocalModel();
@@ -298,7 +300,7 @@ const OnseiManLogic = (() => {
     btn.disabled = running;
     btn.textContent = running
       ? `用意しています…${lastLocalSetup.total ? ` (${Math.min(100, Math.round((lastLocalSetup.done * 100) / lastLocalSetup.total))}%)` : ""}`
-      : `このパソコンにも用意する（${(m && m.size_label) || "約 0.66 GB"}）`;
+      : `このパソコンにも用意する（${(m && m.size_label) || "約 0.68 GB"}）`;
   }
   $("#set-local-fb").addEventListener("change", updateLocalFbNote);
   $("#btn-local-fb-setup").addEventListener("click", startLocalSetup);
@@ -710,7 +712,10 @@ const OnseiManLogic = (() => {
     if (id === "cohere-transcribe-2.0") {
       return "高精度・14言語・フィラー除去内蔵（辞書は置き換えだけ）";
     }
-    return "日本語特化・超高速・辞書の言葉を聞き取りやすくできる";
+    if (id === "haas-ja-v1.0") {
+      return "日本語特化・超高速・辞書の言葉を聞き取りやすくできる（旧版サーバー）";
+    }
+    return "おすすめ・日本語特化・高精度＆超高速・辞書ブーストとフィラー除去に対応";
   }
   function renderServerModelBox() {
     const box = $("#server-model-box");
@@ -727,7 +732,7 @@ const OnseiManLogic = (() => {
     box.hidden = false;
     labelEl.textContent = `${meta.name} で使う聞き取りの種類`;
     choices.innerHTML = "";
-    const curId = meta.info.model_id || (meta.info.engine === "cohere" ? "cohere-transcribe-2.0" : "haas-ja-v1.0");
+    const curId = meta.info.model_id || (meta.info.engine === "cohere" ? "cohere-transcribe-2.0" : "haas-ja-v1.5");
     for (const m of models) {
       const opt = document.createElement("label");
       opt.className = "place-opt" + (m.ready ? "" : " disabled");
@@ -2356,7 +2361,8 @@ const OnseiManLogic = (() => {
     renderFound(savedAsFound());
     const placeVal = s.recognition_place || "local";
     $$('input[name="rec_place"]').forEach((r) => { r.checked = r.value === placeVal; });
-    $$('input[name="local_model"]').forEach((r) => { r.checked = r.value === (s.local_model || "haas-ja-v1.0"); });
+    const localModelVal = s.local_model === "cohere-transcribe-2.0" ? "cohere-transcribe-2.0" : "haas-ja-v1.5";
+    $$('input[name="local_model"]').forEach((r) => { r.checked = r.value === localModelVal; });
     $("#local-model-fields").hidden = placeVal === "server";
     $("#server-fields").hidden = placeVal !== "server";
     $("#set-local-fb").checked = !!s.local_fallback;

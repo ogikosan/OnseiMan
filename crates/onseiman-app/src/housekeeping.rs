@@ -229,6 +229,20 @@ pub fn run_startup_cleanup(root: &Path, profile: &Path, browser_open: bool) -> C
         }
     }
     if !root.join(".git").exists() {
+        let new_ready = onseiman_speech::setup::ready_for(
+            root,
+            onseiman_speech::AsrModel::HaasJaV15,
+        ) || onseiman_speech::setup::ready_for(
+            root,
+            onseiman_speech::AsrModel::CohereTranscribe2,
+        );
+        if new_ready {
+            let freed = onseiman_speech::setup::remove_legacy_haas_v10(root);
+            if freed > 0 {
+                report.freed_bytes += freed;
+                report.removed_dirs.push(root.join("models/haas-ja"));
+            }
+        }
         for rel in EMPTY_DIRS_TO_REMOVE {
             let dir = root.join(rel);
             let empty = fs::read_dir(&dir)
@@ -340,6 +354,40 @@ mod tests {
         touch(&root.join("tools/update.ps1"), 1);
         run_startup_cleanup(root, &root.join("logs/browser_profile"), false);
         assert!(!root.join("tools").exists());
+    }
+
+    #[test]
+    fn legacy_model_is_removed_only_after_new_model_is_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old_m = onseiman_speech::setup::model_path_for(root, onseiman_speech::AsrModel::HaasJa);
+        touch(&old_m, 32);
+        // 新モデル未導入の間は残す
+        let r1 = run_startup_cleanup(root, &root.join("logs/browser_profile"), false);
+        assert!(old_m.is_file());
+        assert_eq!(r1.freed_bytes, 0);
+
+        // speech.cpp v0.20.0 と Haas-ja-v1.5 が揃っていれば旧モデルを消す
+        let td = onseiman_speech::setup::tool_dir(root);
+        let exe = if cfg!(windows) {
+            td.join("speech.exe")
+        } else {
+            td.join("speech")
+        };
+        touch(&exe, 4);
+        fs::write(td.join(".speech-version"), onseiman_speech::setup::VERSION).unwrap();
+        let new_m =
+            onseiman_speech::setup::model_path_for(root, onseiman_speech::AsrModel::HaasJaV15);
+        fs::create_dir_all(new_m.parent().unwrap()).unwrap();
+        fs::File::create(&new_m)
+            .unwrap()
+            .set_len(onseiman_speech::AsrModel::HaasJaV15.bytes())
+            .unwrap();
+
+        let r2 = run_startup_cleanup(root, &root.join("logs/browser_profile"), false);
+        assert!(!old_m.exists());
+        assert!(r2.freed_bytes >= 32);
+        assert!(r2.removed_dirs.contains(&root.join("models/haas-ja")));
     }
 
     #[test]

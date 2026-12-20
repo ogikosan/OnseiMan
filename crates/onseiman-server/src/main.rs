@@ -1,8 +1,8 @@
 //! 認識役を起動する。
 //!
 //! ```text
-//! onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <OnseiMan のフォルダ>]
-//! onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <OnseiMan のフォルダ>]
+//! onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.5|cohere-transcribe-2.0] [--root <OnseiMan のフォルダ>]
+//! onseiman-server setup [--model haas-ja-v1.5|cohere-transcribe-2.0|all] [--root <OnseiMan のフォルダ>]
 //! onseiman-server set-passphrase [--root <OnseiMan のフォルダ>]   （合言葉を標準入力から 1 行読む。空なら外す）
 //! ```
 //!
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use onseiman_server::{
-    app, is_loopback_http_url, log, passphrase, AiConfig, AsrConfig, Config, Limits,
+    app_with_migration, is_loopback_http_url, log, passphrase, AiConfig, AsrConfig, Config, Limits,
 };
 use onseiman_speech::{setup, AsrModel, SpeechEngine};
 
@@ -101,9 +101,9 @@ fn parse_args() -> Result<Args, String> {
                 value("--provider")?;
             }
             "-h" | "--help" => {
-                println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.0|cohere-transcribe-2.0] [--root <フォルダ>]");
+                println!("onseiman-server [--host 0.0.0.0] [--port 8765] [--threads 4] [--device cpu|gpu] [--model haas-ja-v1.5|cohere-transcribe-2.0] [--root <フォルダ>]");
                 println!("                [--ai-model <モデル名>] [--ai-url http://127.0.0.1:11434] [--ai-keep-alive 30m] [--no-ai]");
-                println!("onseiman-server setup [--model haas-ja-v1.0|cohere-transcribe-2.0|all] [--root <フォルダ>]");
+                println!("onseiman-server setup [--model haas-ja-v1.5|cohere-transcribe-2.0|all] [--root <フォルダ>]");
                 println!("onseiman-server set-passphrase [--root <フォルダ>]  （合言葉を 1 行入れる。空のまま Enter で外す）");
                 std::process::exit(0);
             }
@@ -115,7 +115,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn resolve_setup_models(spec: Option<&str>) -> Result<Vec<AsrModel>, String> {
     let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(vec![AsrModel::HaasJa]);
+        return Ok(vec![AsrModel::HaasJaV15]);
     };
     if raw.eq_ignore_ascii_case("all") {
         return Ok(AsrModel::all().to_vec());
@@ -123,7 +123,7 @@ fn resolve_setup_models(spec: Option<&str>) -> Result<Vec<AsrModel>, String> {
     AsrModel::parse(raw)
         .map(|m| vec![m])
         .ok_or_else(|| {
-            format!("不明なモデル名です: {raw}（haas-ja-v1.0 / cohere-transcribe-2.0 / all を指定してください）")
+            format!("不明なモデル名です: {raw}（haas-ja-v1.5 / cohere-transcribe-2.0 / all を指定してください）")
         })
 }
 
@@ -154,6 +154,23 @@ fn run_setup(root: &std::path::Path, model_spec: Option<&str>) -> i32 {
             Err(e) => {
                 println!("用意できませんでした ({}): {e}", model.display_name());
                 return 1;
+            }
+        }
+    }
+    if setup::ready_for(root, AsrModel::HaasJaV15)
+        || setup::ready_for(root, AsrModel::CohereTranscribe2)
+    {
+        let freed = setup::remove_legacy_haas_v10(root);
+        if freed > 0 {
+            println!(
+                "旧モデル Haas-ja-v1.0 を片付けました（約 {:.0}MB 空きました）",
+                freed as f64 / (1024.0 * 1024.0)
+            );
+        }
+        let asr_cfg = root.join("server_data").join("asr_config.json");
+        if asr_cfg.is_file() {
+            if let Some(m) = AsrConfig::load_file(&asr_cfg) {
+                let _ = AsrConfig::save_model(&asr_cfg, m);
             }
         }
     }
@@ -286,12 +303,16 @@ fn main() {
     };
     let asr_cfg_path = data_dir.join("asr_config.json");
 
-    let startup_model = if let Some(ref raw) = args.model {
+    let (startup_model, migrate_root) = if let Some(ref raw) = args.model {
         let Some(m) = AsrModel::parse(raw) else {
-            eprintln!("不明なモデル名です: {raw}（haas-ja-v1.0 / cohere-transcribe-2.0 を指定してください）");
+            eprintln!("不明なモデル名です: {raw}（haas-ja-v1.5 / cohere-transcribe-2.0 を指定してください）");
             std::process::exit(2);
         };
-        if !setup::ready_for(&args.root, m) {
+        if let Some(eff) = setup::effective_model_for(&args.root, m) {
+            let mig = (eff == AsrModel::HaasJa && !args.root.join(".git").exists())
+                .then(|| args.root.clone());
+            (eff, mig)
+        } else {
             println!(
                 "聞き取りの部品がありません。「onseiman-server setup --model {}」で用意してください。",
                 m.id()
@@ -299,22 +320,46 @@ fn main() {
             println!("（さがした場所: {}）", args.root.display());
             std::process::exit(1);
         }
-        m
-    } else if let Some(saved) =
-        AsrConfig::load_file(&asr_cfg_path).filter(|&m| setup::ready_for(&args.root, m))
-    {
-        saved
+    } else if let Some(saved) = AsrConfig::load_file(&asr_cfg_path) {
+        if let Some(eff) = setup::effective_model_for(&args.root, saved) {
+            let mig = (eff == AsrModel::HaasJa && !args.root.join(".git").exists())
+                .then(|| args.root.clone());
+            (eff, mig)
+        } else if let Some(found) = AsrModel::all()
+            .iter()
+            .copied()
+            .find(|&m| setup::ready_for(&args.root, m))
+        {
+            (found, None)
+        } else {
+            println!("聞き取りの部品がありません。「onseiman-server setup」で用意してください。");
+            println!("（さがした場所: {}）", args.root.display());
+            std::process::exit(1);
+        }
     } else if let Some(found) = AsrModel::all()
         .iter()
         .copied()
         .find(|&m| setup::ready_for(&args.root, m))
     {
-        found
+        (found, None)
+    } else if setup::ready_for(&args.root, AsrModel::HaasJa) {
+        let mig = (!args.root.join(".git").exists()).then(|| args.root.clone());
+        (AsrModel::HaasJa, mig)
     } else {
         println!("聞き取りの部品がありません。「onseiman-server setup」で用意してください。");
         println!("（さがした場所: {}）", args.root.display());
         std::process::exit(1);
     };
+
+    if migrate_root.is_none() && !args.root.join(".git").exists() {
+        let freed = setup::remove_legacy_haas_v10(&args.root);
+        if freed > 0 {
+            log!(
+                "旧モデル Haas-ja-v1.0 を片付けました（約 {:.0}MB 空きました）",
+                freed as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
 
     let engine = Arc::new(SpeechEngine::new_with_model(
         &args.root,
@@ -402,7 +447,7 @@ fn main() {
         log!("合言葉: なし（同じネットワークのだれでも使えます）");
     }
     let provider = engine.active_provider();
-    let router = app(engine.clone(), cfg);
+    let router = app_with_migration(engine.clone(), cfg, migrate_root);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

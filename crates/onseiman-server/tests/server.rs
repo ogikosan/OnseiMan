@@ -189,8 +189,8 @@ fn health_and_unknown_paths() {
         (
             Some("ok"),
             Some("haas"),
-            Some("Haas-ja-v1.0"),
-            Some("haas-ja-v1.0"),
+            Some("Haas-ja-v1.5"),
+            Some("haas-ja-v1.5"),
             Some(true)
         )
     );
@@ -220,8 +220,8 @@ fn normal_audio_is_recognized() {
         ],
     );
     assert_eq!(status, 200, "{body}");
-    // 略語は大文字に直る（cpu → CPU）
-    assert_eq!(body["text"], "こんにちは CPU 1秒");
+    // 略語は大文字に直る（cpu → CPU）。既定の Haas-ja-v1.5 は mode=intended を送る
+    assert_eq!(body["text"], "こんにちは CPU 1秒 mode=intended");
     assert_eq!(body["provider"], "speech.cpp-cpu");
     assert!(body["elapsed_ms"].is_number());
 }
@@ -236,13 +236,13 @@ fn hotwords_and_readings_reach_the_worker() {
             ("keywords", r#"{"くっきり版": ["クッキリバン"]}"#),
         ],
     );
-    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり");
+    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり mode=intended");
     // 優先語が原因で断られたら、優先語なしでやり直す
     let s = start_with(&["refuse-keywords"], Limits::default());
     let (status, body) = s.post_audio(&wav(1.0), &[("hotwords", "くっきり版")]);
     assert_eq!(
         (status, body["text"].as_str()),
-        (200, Some("こんにちは CPU 1秒"))
+        (200, Some("こんにちは CPU 1秒 mode=intended"))
     );
     // keywords_alpha が worker に届き、非対応 worker では既定値へフォールバックして優先語は維持する
     let s = start();
@@ -251,7 +251,10 @@ fn hotwords_and_readings_reach_the_worker() {
         &[("hotwords", "くっきり版"), ("keywords_alpha", "1.5")],
     );
     assert_eq!(status, 200);
-    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり alpha=1.5");
+    assert_eq!(
+        body["text"],
+        "こんにちは CPU 1秒 優先語あり alpha=1.5 mode=intended"
+    );
 
     let s = start_with(&["refuse-keywords-alpha"], Limits::default());
     let (status, body) = s.post_audio(
@@ -259,7 +262,7 @@ fn hotwords_and_readings_reach_the_worker() {
         &[("hotwords", "くっきり版"), ("keywords_alpha", "1.5")],
     );
     assert_eq!(status, 200);
-    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり");
+    assert_eq!(body["text"], "こんにちは CPU 1秒 優先語あり mode=intended");
 }
 
 #[test]
@@ -268,7 +271,7 @@ fn worker_that_dies_is_restarted_once() {
     let (status, body) = s.post_audio(&wav(1.0), &[]);
     assert_eq!(
         (status, body["text"].as_str()),
-        (200, Some("こんにちは CPU 1秒"))
+        (200, Some("こんにちは CPU 1秒 mode=intended"))
     );
     assert!(s.dir.path().join("died").exists());
 }
@@ -362,7 +365,7 @@ fn long_audio_is_split_at_pauses() {
     let text = body["text"].as_str().unwrap();
     assert_eq!(text.matches("こんにちは").count(), 4, "{text}");
     assert!(text.contains("7秒"), "{text}");
-    assert!(text.contains("7秒。こんにちは"), "{text}");
+    assert!(text.contains("7秒 mode=intended。こんにちは"), "{text}");
 }
 
 #[test]
@@ -732,13 +735,58 @@ fn model_can_be_switched_and_cohere_sends_transcript_mode_without_keywords() {
     assert!(!text.contains("優先語あり"), "{text}");
     assert_eq!(tbody["model"], json!("cohere-transcribe-2.0"));
 
-    // Haas-ja-v1.0 へ戻せること
+    // Haas-ja-v1.5 へ切り替えると、優先語と transcript_mode（intended / verbatim）の両方が送られること
+    let (h15_status, h15_body) = TestServer::finish(
+        ureq::post(&s.url("/model"))
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "model": "haas-ja-v1.5" })),
+    );
+    assert_eq!(h15_status, 200, "{h15_body}");
+    assert_eq!(h15_body["model"], json!("Haas-ja-v1.5"));
+    assert_eq!(h15_body["model_id"], json!("haas-ja-v1.5"));
+    assert_eq!(h15_body["engine"], json!("haas"));
+    assert_eq!(h15_body["max_segment_sec"], json!(9.0));
+    assert_eq!(h15_body["supports_keywords"], json!(true));
+    let (h15_hs, h15_h) = s.get("/health");
+    assert_eq!(h15_hs, 200);
+    assert_eq!(h15_h["model"], json!("Haas-ja-v1.5"));
+    assert_eq!(h15_h["model_id"], json!("haas-ja-v1.5"));
+    assert_eq!(h15_h["engine"], json!("haas"));
+    assert_eq!(h15_h["max_segment_sec"], json!(9.0));
+    assert_eq!(h15_h["supports_keywords"], json!(true));
+    let saved15 = std::fs::read_to_string(s.dir.path().join("asr_config.json")).unwrap();
+    assert!(saved15.contains("haas-ja-v1.5"), "{saved15}");
+
+    let (t15s, t15b) = s.post_audio(
+        &wav(1.0),
+        &[
+            ("hotwords", "OnseiMan"),
+            ("keywords", r#"{"OnseiMan":["オンセイマン"]}"#),
+            ("transcript_mode", "clean"),
+        ],
+    );
+    assert_eq!(t15s, 200, "{t15b}");
+    let t15_text = t15b["text"].as_str().unwrap();
+    assert!(t15_text.contains("優先語あり"), "{t15_text}");
+    assert!(t15_text.contains("mode=intended"), "{t15_text}");
+    assert!(!t15_text.contains("lang="), "{t15_text}");
+
+    let (t15vs, t15vb) = s.post_audio(
+        &wav(1.0),
+        &[("hotwords", "OnseiMan"), ("transcript_mode", "verbatim")],
+    );
+    assert_eq!(t15vs, 200, "{t15vb}");
+    let t15v_text = t15vb["text"].as_str().unwrap();
+    assert!(t15v_text.contains("mode=verbatim"), "{t15v_text}");
+
+    // 旧名 haas-ja-v1.0 を指定しても Haas-ja-v1.5 として扱われること
     let (status2, body2) = TestServer::finish(
         ureq::post(&s.url("/model"))
             .set("Content-Type", "application/json")
             .send_json(json!({ "model": "haas-ja-v1.0" })),
     );
     assert_eq!(status2, 200, "{body2}");
+    assert_eq!(body2["model_id"], json!("haas-ja-v1.5"));
     assert_eq!(body2["engine"], json!("haas"));
     assert_eq!(body2["max_segment_sec"], json!(9.0));
 }

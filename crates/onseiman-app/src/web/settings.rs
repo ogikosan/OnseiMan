@@ -806,6 +806,30 @@ mod tests {
         let saved = ClientConfig::load(&ctx.config_path);
         assert_eq!(saved.local_model, "cohere-transcribe-2.0");
 
+        let resp15 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::HOST, "127.0.0.1:18765")
+                    .header(AUTH_TOKEN_HEADER, &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "recognition_place": "local",
+                            "local_model": "haas-ja-v1.5"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp15.status(), StatusCode::OK);
+        let saved15 = ClientConfig::load(&ctx.config_path);
+        assert_eq!(saved15.local_model, "haas-ja-v1.5");
+
         let bad = app
             .oneshot(
                 Request::builder()

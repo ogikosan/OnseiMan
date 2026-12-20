@@ -1,8 +1,8 @@
-//! speech.cpp の worker でローカル ASR モデル（Haas-ja / Cohere Transcribe 2.0）を動かす。
+//! speech.cpp の worker でローカル ASR モデル（Haas-ja-v1.5 / Haas-ja-v1.0 / Cohere Transcribe 2.0）を動かす。
 //!
 //! - やりとりは https://github.com/nyosegawa/speech.cpp/blob/main/docs/worker.md の protocol 4。
 //! - 各モデルは適切なセグメント長上限 `max_segment_sec()` を持つ（Haas は 9 秒、Cohere は 25 秒）。
-//! - Haas-ja のみ辞書の優先語を keywords（1 行に 1 語）で渡す。英字の略語は大文字に直す（cpu → CPU）。
+//! - Haas-ja（v1.0 / v1.5）は辞書の優先語を keywords（1 行に 1 語）で渡す。英字の略語は大文字に直す（cpu → CPU）。
 //! - worker が落ちたら、1 回だけ起動し直してやり直す。
 
 use std::borrow::Cow;
@@ -39,7 +39,7 @@ impl TranscriptMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "verbatim" => Some(Self::Verbatim),
-            "clean" => Some(Self::Clean),
+            "clean" | "intended" => Some(Self::Clean),
             _ => None,
         }
     }
@@ -171,7 +171,7 @@ pub struct SpeechEngine {
 impl SpeechEngine {
     /// `device`: "cpu" / "gpu"（空ならおまかせ）。`threads`: 0 ならおまかせ。
     pub fn new(root: &Path, device: &str, threads: u32) -> Self {
-        Self::new_with_model(root, AsrModel::HaasJa, device, threads)
+        Self::new_with_model(root, AsrModel::HaasJaV15, device, threads)
     }
 
     pub fn new_with_model(root: &Path, model: AsrModel, device: &str, threads: u32) -> Self {
@@ -263,10 +263,7 @@ impl SpeechEngine {
             Some(c) => c.clone(),
             None => {
                 if !setup::tool_supports(&self.root, model) {
-                    return Err(EngineError(format!(
-                        "{} を使うには speech.cpp v0.14.0 以上が必要です",
-                        model.ui_label()
-                    )));
+                    return Err(min_version_error(model));
                 }
                 let exe = setup::find_exe(&self.root);
                 let model_file = setup::model_path_for(&self.root, model);
@@ -394,10 +391,7 @@ impl SpeechEngine {
             return Ok(());
         }
         if self.command.is_none() && !setup::tool_supports(&self.root, target) {
-            return Err(EngineError(format!(
-                "{} を使うには speech.cpp v0.14.0 以上が必要です",
-                target.ui_label()
-            )));
+            return Err(min_version_error(target));
         }
         self.ensure_model_verified(&mut inner, target)?;
         let prev = inner.model;
@@ -505,6 +499,14 @@ impl SpeechEngine {
     }
 }
 
+fn min_version_error(model: AsrModel) -> EngineError {
+    let (maj, min, pat) = model.min_speech_cpp_version();
+    EngineError(format!(
+        "{} を使うには speech.cpp v{maj}.{min}.{pat} 以上が必要です",
+        model.ui_label()
+    ))
+}
+
 fn alive(worker: &mut Option<Worker>) -> bool {
     match worker {
         Some(w) => matches!(w.child.try_wait(), Ok(None)),
@@ -531,6 +533,21 @@ pub fn build_transcribe_request(
                     req["keywords_alpha"] = json!(a);
                 }
             }
+        }
+        AsrModel::HaasJaV15 => {
+            if !words.is_empty() {
+                req["keywords"] = Value::String(words.join("\n"));
+                // 辞書語を丸ごと含む変更だけを採用し、無関係な語の誤変換を防ぐ
+                req["keywords_guard"] = Value::Bool(true);
+                if let Some(a) = keywords_alpha {
+                    req["keywords_alpha"] = json!(a);
+                }
+            }
+            let mode = match transcript_mode.unwrap_or(TranscriptMode::Clean) {
+                TranscriptMode::Clean => "intended",
+                TranscriptMode::Verbatim => "verbatim",
+            };
+            req["transcript_mode"] = Value::String(mode.to_string());
         }
         AsrModel::CohereTranscribe2 => {
             req["language"] = Value::String("ja".to_string());
@@ -690,6 +707,42 @@ mod tests {
         assert_eq!(haas["keywords_alpha"], 2.0);
         assert!(haas.get("transcript_mode").is_none());
         assert!(haas.get("language").is_none());
+
+        assert_eq!(TranscriptMode::parse("intended"), Some(TranscriptMode::Clean));
+
+        let haas15_clean = build_transcribe_request(
+            "r1b",
+            16000,
+            AsrModel::HaasJaV15,
+            &words,
+            Some(2.0),
+            Some(TranscriptMode::Clean),
+        );
+        assert_eq!(haas15_clean["keywords"], "OnseiMan=オンセイマン");
+        assert_eq!(haas15_clean["keywords_guard"], true);
+        assert_eq!(haas15_clean["keywords_alpha"], 2.0);
+        assert_eq!(haas15_clean["transcript_mode"], "intended");
+        assert!(haas15_clean.get("language").is_none());
+
+        let haas15_verbatim = build_transcribe_request(
+            "r1c",
+            16000,
+            AsrModel::HaasJaV15,
+            &words,
+            None,
+            Some(TranscriptMode::Verbatim),
+        );
+        assert_eq!(haas15_verbatim["transcript_mode"], "verbatim");
+
+        let haas15_default = build_transcribe_request(
+            "r1d",
+            16000,
+            AsrModel::HaasJaV15,
+            &words,
+            None,
+            None,
+        );
+        assert_eq!(haas15_default["transcript_mode"], "intended");
 
         let cohere_clean = build_transcribe_request(
             "r2",

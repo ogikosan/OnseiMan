@@ -462,6 +462,37 @@ async fn main() {
     // 辞書の共有（別のパソコンに預ける）を選んでいるときは、自動で合わせる
     onseiman_app::dict_share::spawn_auto_sync(ctx.clone());
 
+    // 旧設定 `haas-ja-v1.0` を `haas-ja-v1.5` に整え、未取得なら裏で自動移行する（完了までは旧モデルで入力継続）
+    if !ctx.is_dev {
+        let local_model = ctx.config.lock().map(|c| c.local_model.clone()).unwrap_or_default();
+        if local_model == "haas-ja-v1.0" {
+            let _ = ctx.try_update_config(|cfg| {
+                if cfg.local_model == "haas-ja-v1.0" {
+                    cfg.local_model = onseiman_speech::AsrModel::HaasJaV15.id().to_string();
+                }
+                Ok::<(), ()>(())
+            });
+        }
+        let want = onseiman_speech::AsrModel::from_config(&local_model);
+        if want == onseiman_speech::AsrModel::HaasJaV15
+            && !onseiman_speech::setup::ready_for(&ctx.root_dir, onseiman_speech::AsrModel::HaasJaV15)
+            && onseiman_speech::setup::has_legacy_haas_v10_files(&ctx.root_dir)
+        {
+            let ctx_mig = ctx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                append_log(
+                    &ctx_mig.root_dir,
+                    "旧モデル Haas-ja-v1.0 から Haas-ja-v1.5 への自動移行を裏で開始します（完了までは旧モデルでそのまま入力できます）",
+                );
+                let _ = onseiman_app::web::start_local_model_setup(
+                    &ctx_mig,
+                    onseiman_speech::AsrModel::HaasJaV15,
+                );
+            });
+        }
+    }
+
     // 起動時と 24 時間ごとに新しい版の有無をバックグラウンドで確認する
     {
         let ctx_upd = ctx.clone();

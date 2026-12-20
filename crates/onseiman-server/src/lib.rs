@@ -1407,6 +1407,16 @@ async fn refine(State(st): State<Shared>, body: Result<Bytes, BytesRejection>) -
 
 /// 受け口を組み立てる。
 pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
+    app_with_migration(engine, cfg, None)
+}
+
+/// 受け口を組み立てる。`migrate_root` が `Some` のときは、旧 `Haas-ja-v1.0` で受け付け続けながら
+/// 裏で `Haas-ja-v1.5` と `speech.cpp` を取得し、完了後に切り替えて旧データを消す。
+pub fn app_with_migration(
+    engine: Arc<SpeechEngine>,
+    cfg: Config,
+    migrate_root: Option<PathBuf>,
+) -> Router {
     let limits = cfg.limits.clone();
     let state: Shared = Arc::new(AppState {
         engine,
@@ -1422,6 +1432,63 @@ pub fn app(engine: Arc<SpeechEngine>, cfg: Config) -> Router {
         auth_failures: passphrase::FailureLimiter::default(),
         cfg,
     });
+    if let Some(root) = migrate_root {
+        let st = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("asr-migrate".into())
+            .spawn(move || {
+                log!("旧モデル Haas-ja-v1.0 から Haas-ja-v1.5 への自動移行を裏で開始します");
+                let mut last = (String::new(), u64::MAX);
+                let mut show = |label: &str, done: u64, total: u64| {
+                    let pct = (done * 100).checked_div(total).unwrap_or(0);
+                    if label != last.0 || pct / 20 != last.1 / 20 {
+                        last = (label.to_string(), pct);
+                        log!("自動移行: {label} {pct}%");
+                    }
+                };
+                let mut switch_guard = None;
+                let res = onseiman_speech::setup::ensure_for_with_before_swap(
+                    &root,
+                    AsrModel::HaasJaV15,
+                    &mut show,
+                    &mut || {
+                        switch_guard = Some(
+                            st.model_switch_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
+                        st.engine.stop_worker();
+                    },
+                );
+                match res {
+                    Ok(true) => {
+                        if switch_guard.is_none() {
+                            switch_guard = Some(
+                                st.model_switch_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
+                        }
+                        match st.engine.switch_model(AsrModel::HaasJaV15) {
+                            Ok(()) => {
+                                if let Some(ref p) = st.cfg.asr_config_path {
+                                    let _ = AsrConfig::save_model(p, AsrModel::HaasJaV15);
+                                }
+                                let freed = onseiman_speech::setup::remove_legacy_haas_v10(&root);
+                                log!(
+                                    "Haas-ja-v1.5 への自動移行が完了しました（旧モデル削除: 約 {:.1}MB）",
+                                    freed as f64 / (1024.0 * 1024.0)
+                                );
+                            }
+                            Err(e) => log!("Haas-ja-v1.5 への切替に失敗しました: {e}"),
+                        }
+                    }
+                    Ok(false) => log!("この環境では Haas-ja-v1.5 の自動移行に対応していません"),
+                    Err(e) => log!("Haas-ja-v1.5 の自動移行に失敗しました（旧モデルのまま動きます）: {e}"),
+                }
+                drop(switch_guard);
+            });
+    }
     Router::new()
         .route("/health", get(health))
         .route("/auth/check", get(auth_check))
